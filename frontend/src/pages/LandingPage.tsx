@@ -167,7 +167,7 @@ export function LandingPage() {
                   <div className="flex items-center gap-2 pt-2 text-xs text-slate-400">
                     <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                     <span>
-                      PostgreSQL-backed accounts with bcrypt password security
+                      PostgreSQL-backed accounts with Argon2id password security
                       and JWT access control.
                     </span>
                   </div>

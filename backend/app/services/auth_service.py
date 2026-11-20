@@ -8,7 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import (
+    create_access_token,
+    hash_password,
+    password_needs_rehash,
+    verify_password,
+)
 from app.models import BuyerProfile, RevokedToken, Role, RoleName, SupplierProfile, User
 from app.schemas.auth import (
     BuyerRegisterRequest,
@@ -168,6 +173,9 @@ def authenticate_user(db: Session, payload: LoginRequest) -> TokenResponse:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This account has been deactivated. Contact platform support.",
         )
+
+    if password_needs_rehash(user.password_hash):
+        user.password_hash = hash_password(payload.password)
 
     user.last_login_at = datetime.now(timezone.utc)
     db.commit()

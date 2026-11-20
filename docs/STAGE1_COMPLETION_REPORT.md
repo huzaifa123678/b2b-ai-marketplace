@@ -36,7 +36,7 @@ All files below were created in Stage 1 on a freshly initialized repository (no 
   - `backend/requirements.txt`, `backend/pyproject.toml`, `backend/alembic.ini`
   - `backend/alembic/env.py`, `backend/alembic/script.py.mako`, `backend/alembic/versions/0001_stage1_foundation.py`
   - `backend/app/main.py`
-  - `backend/app/core/config.py`, `backend/app/core/security.py`, `backend/app/core/logging_config.py`
+  - `backend/app/core/config.py`, `backend/app/core/security.py`, `backend/app/core/validation.py`, `backend/app/core/logging_config.py`
   - `backend/app/db/base.py`, `backend/app/db/session.py`
 - **Backend Models, Schemas, Services & API:**
   - `backend/app/models/{__init__,role,user,buyer_profile,supplier_profile,revoked_token}.py`
@@ -46,7 +46,7 @@ All files below were created in Stage 1 on a freshly initialized repository (no 
   - `backend/app/api/v1/{__init__,router,health,auth,buyer,supplier,admin}.py`
   - `backend/scripts/bootstrap_admin.py`
 - **Backend Tests:**
-  - `backend/tests/{conftest,test_auth,test_rbac_and_profiles,test_admin_bootstrap}.py`
+  - `backend/tests/{conftest,test_auth,test_rbac_and_profiles,test_admin_bootstrap,test_security_regressions}.py`
 - **Frontend Application & Tests:**
   - `frontend/{index.html,package.json,package-lock.json,tsconfig.json,tsconfig.app.json,tsconfig.node.json,vite.config.ts,vitest.config.ts,tailwind.config.js,postcss.config.js}`
   - `frontend/src/{main.tsx,App.tsx,index.css,vite-env.d.ts}`
@@ -78,7 +78,8 @@ All files below were created in Stage 1 on a freshly initialized repository (no 
 
 ## 5. Authentication and Authorization Details
 
-- **Password Security:** `bcrypt` (`gensalt(rounds=12)`) via `backend/app/core/security.py`. Plaintext passwords are never persisted or logged. Strong password validation enforced in Pydantic (8–128 chars, uppercase, lowercase, digit).
+- **Password Security:** `Argon2id` (`argon2-cffi`, `time_cost=3`, `memory_cost=65536`, `parallelism=4`) via `backend/app/core/security.py`, supporting full 128-character ASCII and multi-byte Unicode passwords without silent 72-byte truncation. Legacy `bcrypt` hashes remain verifiable (explicitly rejecting >72 UTF-8 byte candidates to prevent truncation collisions) and are transparently upgraded to `Argon2id` upon successful login. Plaintext passwords are never persisted or logged. Strong password validation enforced in Pydantic (8–128 chars, uppercase, lowercase, digit).
+- **Sanitized Validation Errors & Log Redaction:** Custom FastAPI `RequestValidationError` handler in `backend/app/main.py` using `backend/app/core/validation.py` strips raw `input` and `ctx` values from all HTTP 422 responses, normalizes malformed JSON errors, and keeps only safe field locations (`loc`), error types (`type`), and static messages (`msg`). `SensitiveDataFilter` in `backend/app/core/logging_config.py` redacts Bearer tokens and password/secret key-value pairs in application logs.
 - **JWT Lifecycle:** Signed with `HS256` using `JWT_SECRET_KEY` (minimum 32 characters from `.env`), containing `sub`, `role`, `jti` (UUID4), `type="access"`, `iat`, and `exp`.
 - **Logout Enforcement:** `POST /api/v1/auth/logout` inserts the token's `jti` into PostgreSQL `revoked_tokens`. `get_token_payload` checks revocation on every authenticated request and returns `401 Unauthorized` if revoked.
 - **Public Admin Restriction:** Public registration routes (`/register/buyer`, `/register/supplier`) always assign `BUYER`/`SUPPLIER` server-side and enforce `extra="forbid"`, rejecting any `role: "ADMIN"` payload with `422 Unprocessable Entity`. No public admin registration route exists.
@@ -119,17 +120,17 @@ Base prefix: `/api/v1`
 
 ## 7. Test Execution Results
 
-All test suites were executed directly in this environment; zero tests were skipped:
+All test suites were executed directly in this environment (updated after Stage 1 Codex P2 fixes); zero tests were skipped:
 
 | Suite | Exact Command | Result |
 | --- | --- | --- |
-| **Alembic Migration Round-Trip** | `cd backend && .\.venv\Scripts\alembic.exe upgrade head && alembic downgrade base && alembic upgrade head` | **PASS** (`0001_stage1_foundation (head)`) |
-| **Backend Pytest (PostgreSQL)** | `cd backend && .\.venv\Scripts\pytest.exe -v` | **14 passed, 0 failed** (9.03s) |
-| **Frontend Vitest + Testing Library** | `cd frontend && npm test` | **6 passed, 0 failed** across 2 test files (6.45s) |
-| **Frontend TypeScript + Vite Production Build** | `cd frontend && npm run build` | **PASS** (`tsc -b` + `vite build`, 0 errors, built in 5.41s) |
-| **Playwright E2E Browser Tests (Chrome)** | `cd tests/e2e && PLAYWRIGHT_CHANNEL=chrome npx playwright test` (against live FastAPI + Vite + PostgreSQL) | **2 passed, 0 failed** (8.9s) |
+| **Alembic Migration Round-Trip (Test DB)** | `cd backend && $env:DATABASE_URL=$testDbUrl; .\.venv\Scripts\alembic.exe upgrade head && alembic downgrade base && alembic upgrade head && alembic current` | **PASS** (`0001_stage1_foundation (head)`) |
+| **Backend Pytest (PostgreSQL Test DB)** | `cd backend && .\.venv\Scripts\pytest.exe -v` | **21 passed, 0 failed** (5.49s) — includes 7 new P2 security regression tests |
+| **Frontend Vitest + Testing Library** | `cd frontend && npm test` | **6 passed, 0 failed** across 2 test files (5.46s) |
+| **Frontend TypeScript + Vite Production Build** | `cd frontend && npm run build` | **PASS** (`tsc -b` + `vite build`, 0 errors, built in 3.60s) |
+| **Playwright E2E Browser Tests (Chrome)** | `cd tests/e2e && PLAYWRIGHT_CHANNEL=chrome npx playwright test` (against live FastAPI + Vite + PostgreSQL test DB) | **2 passed, 0 failed** (5.3s) |
 
-**Total Automated Tests Executed & Passed:** **22 / 22** (14 Pytest + 6 Vitest + 2 Playwright E2E) + Alembic migration check + TypeScript production build.
+**Total Automated Tests Executed & Passed:** **29 / 29** (21 Pytest + 6 Vitest + 2 Playwright E2E) + Alembic migration check + TypeScript production build.
 
 ---
 
@@ -138,14 +139,18 @@ All test suites were executed directly in this environment; zero tests were skip
 - `.env` is excluded via `.gitignore` and verified absent from Git staging and commits.
 - No hardcoded passwords, database credentials, or JWT signing keys exist in source code (verified via repository regex scan).
 - CORS restricted to `CORS_ORIGINS` (`http://localhost:5173,http://127.0.0.1:5173`), disallowing wildcards when credentials are enabled; verified by automated Pytest CORS test.
-- SQLAlchemy engine query logging suppressed (`WARNING`) so parameter values (emails/hashes) are not logged.
-- Passwords hashed with `bcrypt` (12 rounds); tokens strictly validated (`sub`, `role`, `jti`, `exp`, `iat`, `type`) and matched against DB role and `revoked_tokens`.
+- FastAPI `RequestValidationError` responses are sanitized globally via `backend/app/core/validation.py` so raw `input` and `ctx` values are never returned; verified with regression tests confirming unique passwords never appear in HTTP 422 responses or logs.
+- `SensitiveDataFilter` redacts Bearer tokens and password/secret key-value pairs in application logs, and SQLAlchemy engine query logging stays at `WARNING`.
+- Passwords hashed with `Argon2id` (`argon2-cffi`) with zero 72-byte truncation across ASCII and multi-byte Unicode inputs up to 128 characters; legacy `bcrypt` hashes verify safely (rejecting >72 UTF-8 byte inputs) and transparently rehash to `Argon2id` on login.
 - Public admin registration blocked both by route absence (`404`) and strict schema validation (`422`).
 - Cross-user IDOR protection verified via dedicated Pytest tests (`403 Forbidden`).
 
 ---
 
 ## 9. Known Defects and Limitations
+
+- **Codex P2 Fixes Applied:** Both targeted P2 findings (validation error password exposure and bcrypt 72-byte truncation) have been resolved and verified; see `docs/STAGE1_P2_FIX_REPORT.md` for detailed remediation evidence.
+- **Additional Review Notes Deferred / Out of Scope for This Targeted Fix Pass:** Other lower-priority or hardening observations noted in `docs/STAGE1_CODEX_REVIEW.md` (placeholder JWT key rejection, application-level login throttling, frontend logout revocation error surfacing, explicit local env guard for bootstrap, and test DB server/name identity validation) remain documented for future hardening or follow-up approval so this pass stays strictly scoped to the two requested P2 fixes.
 
 - **Stage 1 Scope Boundaries (Intentional):** Marketplace product catalog, bulk pricing tiers, RFQs/quotations, order workflows, payments, and AI integrations belong to Stages 2–5 and are intentionally not implemented in Stage 1. Order/product dashboard counters currently display honest `0` values while user/profile/directory counts are queried live from PostgreSQL.
 - **Token Storage:** Frontend stores the JWT access token in `localStorage` for Stage 1 SPA simplicity; migrating to `HttpOnly; SameSite=Lax` cookies with CSRF protection can be considered in hardening (Stage 5).

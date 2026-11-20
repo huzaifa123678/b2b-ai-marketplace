@@ -1,13 +1,19 @@
 """FastAPI application entrypoint."""
 
-from fastapi import FastAPI
+import logging
+
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging
+from app.core.validation import sanitize_validation_errors
 
 configure_logging()
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
@@ -19,6 +25,24 @@ def create_app() -> FastAPI:
         docs_url="/docs" if settings.APP_ENV != "production" else None,
         redoc_url="/redoc" if settings.APP_ENV != "production" else None,
     )
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        sanitized = sanitize_validation_errors(exc.errors())
+        failed_fields = [".".join(str(part) for part in item["loc"]) for item in sanitized]
+        logger.warning(
+            "Request validation failed on %s %s (fields=%s)",
+            request.method,
+            request.url.path,
+            failed_fields,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": sanitized},
+        )
 
     application.add_middleware(
         CORSMiddleware,

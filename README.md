@@ -9,7 +9,7 @@ Full-stack multi-vendor B2B wholesale marketplace connecting wholesale buyers, s
 - **Frontend:** React 19, Vite, TypeScript, Tailwind CSS
 - **Backend:** Python 3.12, FastAPI, SQLAlchemy 2.0, Alembic, Pydantic v2
 - **Database:** PostgreSQL
-- **Authentication & Security:** JWT (`HS256` with server-side `jti` revocation on logout), `bcrypt` password hashing, strict RBAC (`BUYER`, `SUPPLIER`, `ADMIN`)
+- **Authentication & Security:** JWT (`HS256` with server-side `jti` revocation on logout), `Argon2id` password hashing (with safe legacy `bcrypt` verification and transparent rehash), strict RBAC (`BUYER`, `SUPPLIER`, `ADMIN`)
 - **Testing:** Pytest (backend), Vitest + Testing Library (frontend), Playwright (end-to-end browser tests)
 
 ## Project Structure

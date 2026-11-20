@@ -41,7 +41,7 @@ def test_buyer_registration_hashes_password_and_creates_profile(
     user = db_session.scalar(select(User).where(User.email == "buyer.one@acmeretail.com"))
     assert user is not None
     assert user.password_hash != payload["password"]
-    assert user.password_hash.startswith("$2")
+    assert user.password_hash.startswith("$argon2id$")
     assert verify_password(payload["password"], user.password_hash)
     assert not verify_password("WrongPassword123", user.password_hash)
 
