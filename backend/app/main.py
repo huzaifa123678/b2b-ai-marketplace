@@ -33,10 +33,12 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         sanitized = sanitize_validation_errors(exc.errors())
         failed_fields = [".".join(str(part) for part in item["loc"]) for item in sanitized]
+        route = request.scope.get("route")
+        route_template = getattr(route, "path", "<unmatched>")
         logger.warning(
             "Request validation failed on %s %s (fields=%s)",
             request.method,
-            request.url.path,
+            route_template,
             failed_fields,
         )
         return JSONResponse(

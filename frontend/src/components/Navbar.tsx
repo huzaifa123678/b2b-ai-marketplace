@@ -71,6 +71,38 @@ export function Navbar() {
                 >
                   Dashboard
                 </Link>
+                {user.role === "BUYER" && (
+                  <Link
+                    to="/marketplace"
+                    className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    Marketplace
+                  </Link>
+                )}
+                {user.role === "SUPPLIER" && (
+                  <>
+                    <Link
+                      to="/supplier/products"
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Products
+                    </Link>
+                    <Link
+                      to="/supplier/inventory"
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Inventory
+                    </Link>
+                  </>
+                )}
+                {user.role === "ADMIN" && (
+                  <Link
+                    to="/admin/catalog"
+                    className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    Catalog &amp; Categories
+                  </Link>
+                )}
                 {user.role !== "ADMIN" && (
                   <Link
                     to="/profile"
@@ -157,6 +189,42 @@ export function Navbar() {
                   >
                     Dashboard
                   </Link>
+                  {user.role === "BUYER" && (
+                    <Link
+                      to="/marketplace"
+                      onClick={() => setMobileOpen(false)}
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Marketplace
+                    </Link>
+                  )}
+                  {user.role === "SUPPLIER" && (
+                    <>
+                      <Link
+                        to="/supplier/products"
+                        onClick={() => setMobileOpen(false)}
+                        className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        My Products
+                      </Link>
+                      <Link
+                        to="/supplier/inventory"
+                        onClick={() => setMobileOpen(false)}
+                        className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Inventory
+                      </Link>
+                    </>
+                  )}
+                  {user.role === "ADMIN" && (
+                    <Link
+                      to="/admin/catalog"
+                      onClick={() => setMobileOpen(false)}
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Catalog &amp; Categories
+                    </Link>
+                  )}
                   {user.role !== "ADMIN" && (
                     <Link
                       to="/profile"

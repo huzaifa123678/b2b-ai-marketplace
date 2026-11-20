@@ -1,14 +1,21 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import { AuthProvider } from "./context/AuthContext";
+import { AdminCatalogPage } from "./pages/AdminCatalogPage";
 import { AdminDashboardPage } from "./pages/AdminDashboardPage";
 import { BuyerDashboardPage } from "./pages/BuyerDashboardPage";
 import { LandingPage } from "./pages/LandingPage";
 import { LoginPage } from "./pages/LoginPage";
+import { MarketplaceCatalogPage } from "./pages/MarketplaceCatalogPage";
+import { ProductDetailPage } from "./pages/ProductDetailPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { RegisterBuyerPage } from "./pages/RegisterBuyerPage";
 import { RegisterSupplierPage } from "./pages/RegisterSupplierPage";
 import { SupplierDashboardPage } from "./pages/SupplierDashboardPage";
+import { SupplierInventoryPage } from "./pages/SupplierInventoryPage";
+import { SupplierProductFormPage } from "./pages/SupplierProductFormPage";
+import { SupplierProductsPage } from "./pages/SupplierProductsPage";
+import { SupplierStorefrontPage } from "./pages/SupplierStorefrontPage";
 import { UnauthorizedPage } from "./pages/UnauthorizedPage";
 
 export function AppRoutes() {
@@ -20,6 +27,7 @@ export function AppRoutes() {
       <Route path="/register/supplier" element={<RegisterSupplierPage />} />
       <Route path="/unauthorized" element={<UnauthorizedPage />} />
 
+      {/* Buyer Routes */}
       <Route
         path="/buyer/dashboard"
         element={
@@ -29,6 +37,32 @@ export function AppRoutes() {
         }
       />
       <Route
+        path="/marketplace"
+        element={
+          <ProtectedRoute allowedRoles={["BUYER", "SUPPLIER", "ADMIN"]}>
+            <MarketplaceCatalogPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/marketplace/products/:productId"
+        element={
+          <ProtectedRoute allowedRoles={["BUYER", "SUPPLIER", "ADMIN"]}>
+            <ProductDetailPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/marketplace/suppliers/:supplierId"
+        element={
+          <ProtectedRoute allowedRoles={["BUYER", "SUPPLIER", "ADMIN"]}>
+            <SupplierStorefrontPage />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Supplier Routes */}
+      <Route
         path="/supplier/dashboard"
         element={
           <ProtectedRoute allowedRoles={["SUPPLIER"]}>
@@ -37,6 +71,40 @@ export function AppRoutes() {
         }
       />
       <Route
+        path="/supplier/products"
+        element={
+          <ProtectedRoute allowedRoles={["SUPPLIER"]}>
+            <SupplierProductsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supplier/products/new"
+        element={
+          <ProtectedRoute allowedRoles={["SUPPLIER"]}>
+            <SupplierProductFormPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supplier/products/:productId/edit"
+        element={
+          <ProtectedRoute allowedRoles={["SUPPLIER"]}>
+            <SupplierProductFormPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supplier/inventory"
+        element={
+          <ProtectedRoute allowedRoles={["SUPPLIER"]}>
+            <SupplierInventoryPage />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Admin Routes */}
+      <Route
         path="/admin/dashboard"
         element={
           <ProtectedRoute allowedRoles={["ADMIN"]}>
@@ -44,6 +112,16 @@ export function AppRoutes() {
           </ProtectedRoute>
         }
       />
+      <Route
+        path="/admin/catalog"
+        element={
+          <ProtectedRoute allowedRoles={["ADMIN"]}>
+            <AdminCatalogPage />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Shared Profile Route */}
       <Route
         path="/profile"
         element={

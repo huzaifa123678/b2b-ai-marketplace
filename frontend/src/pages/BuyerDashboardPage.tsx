@@ -129,13 +129,22 @@ export function BuyerDashboardPage() {
                   </p>
                 </div>
               </div>
-              <Link
-                to="/profile"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800"
-              >
-                <UserCog className="h-4 w-4" />
-                Edit Buyer Profile
-              </Link>
+              <div className="flex flex-wrap gap-2">
+                <Link
+                  to="/marketplace"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800"
+                >
+                  <Store className="h-4 w-4" />
+                  Browse Marketplace
+                </Link>
+                <Link
+                  to="/profile"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+                >
+                  <UserCog className="h-4 w-4" />
+                  Edit Buyer Profile
+                </Link>
+              </div>
             </div>
 
             <dl className="mt-5 grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">

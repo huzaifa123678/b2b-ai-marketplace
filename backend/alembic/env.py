@@ -10,6 +10,11 @@ from app.core.config import get_settings
 from app.db.base import Base
 from app.models import (  # noqa: F401 - register models with Base.metadata
     BuyerProfile,
+    Category,
+    InventoryRecord,
+    Product,
+    ProductImage,
+    ProductPricingTier,
     RevokedToken,
     Role,
     SupplierProfile,

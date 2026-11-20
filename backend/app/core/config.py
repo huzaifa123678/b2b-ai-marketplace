@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=60, ge=1, le=1440)
 
     CORS_ORIGINS: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
+    UPLOAD_DIR: str = Field(default=str(PROJECT_ROOT / "backend" / "storage" / "uploads"))
+    MAX_IMAGE_UPLOAD_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
 
     @field_validator("JWT_ALGORITHM")
     @classmethod

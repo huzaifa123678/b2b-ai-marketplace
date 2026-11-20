@@ -39,3 +39,8 @@ class SupplierProfile(Base, TimestampMixin):
     )
 
     user = relationship("User", back_populates="supplier_profile")
+    products = relationship(
+        "Product",
+        back_populates="supplier",
+        cascade="all, delete-orphan",
+    )

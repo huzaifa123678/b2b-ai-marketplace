@@ -1,6 +1,14 @@
 import React from "react";
 import { NavLink } from "react-router-dom";
-import { LayoutDashboard, ShieldCheck, UserCircle2 } from "lucide-react";
+import {
+  Boxes,
+  FolderTree,
+  LayoutDashboard,
+  Package,
+  ShieldCheck,
+  ShoppingBag,
+  UserCircle2,
+} from "lucide-react";
 import { getDashboardPathForRole, useAuth } from "../context/AuthContext";
 import { Navbar } from "./Navbar";
 
@@ -17,6 +25,13 @@ export function DashboardLayout({
 }: DashboardLayoutProps) {
   const { user } = useAuth();
 
+  const navLinkClass = ({ isActive }: { isActive: boolean }) =>
+    `flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
+      isActive
+        ? "bg-brand-700 text-white shadow-sm"
+        : "text-slate-700 hover:bg-slate-100"
+    }`;
+
   return (
     <div className="min-h-screen bg-slate-50">
       <Navbar />
@@ -30,29 +45,38 @@ export function DashboardLayout({
               {user && (
                 <NavLink
                   to={getDashboardPathForRole(user.role)}
-                  className={({ isActive }) =>
-                    `flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
-                      isActive
-                        ? "bg-brand-700 text-white shadow-sm"
-                        : "text-slate-700 hover:bg-slate-100"
-                    }`
-                  }
+                  className={navLinkClass}
                 >
                   <LayoutDashboard className="h-4 w-4" aria-hidden="true" />
                   Dashboard Overview
                 </NavLink>
               )}
+              {user?.role === "BUYER" && (
+                <NavLink to="/marketplace" className={navLinkClass}>
+                  <ShoppingBag className="h-4 w-4" aria-hidden="true" />
+                  Marketplace Catalog
+                </NavLink>
+              )}
+              {user?.role === "SUPPLIER" && (
+                <>
+                  <NavLink to="/supplier/products" className={navLinkClass}>
+                    <Package className="h-4 w-4" aria-hidden="true" />
+                    My Products
+                  </NavLink>
+                  <NavLink to="/supplier/inventory" className={navLinkClass}>
+                    <Boxes className="h-4 w-4" aria-hidden="true" />
+                    Inventory Manager
+                  </NavLink>
+                </>
+              )}
+              {user?.role === "ADMIN" && (
+                <NavLink to="/admin/catalog" className={navLinkClass}>
+                  <FolderTree className="h-4 w-4" aria-hidden="true" />
+                  Products &amp; Categories
+                </NavLink>
+              )}
               {user && user.role !== "ADMIN" && (
-                <NavLink
-                  to="/profile"
-                  className={({ isActive }) =>
-                    `flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition ${
-                      isActive
-                        ? "bg-brand-700 text-white shadow-sm"
-                        : "text-slate-700 hover:bg-slate-100"
-                    }`
-                  }
-                >
+                <NavLink to="/profile" className={navLinkClass}>
                   <UserCircle2 className="h-4 w-4" aria-hidden="true" />
                   {user.role === "SUPPLIER" ? "Company Profile" : "My Profile"}
                 </NavLink>

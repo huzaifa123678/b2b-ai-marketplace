@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import BuyerProfile, RoleName, SupplierProfile, User
+from app.models import BuyerProfile, Product, RoleName, SupplierProfile, User
 from app.schemas.buyer import (
     BuyerDashboardMetrics,
     BuyerDashboardResponse,
@@ -263,6 +263,9 @@ def get_supplier_dashboard(db: Session, current_user: User) -> SupplierDashboard
         )
 
     buyers_count = db.scalar(select(func.count(BuyerProfile.id))) or 0
+    listed_products_count = (
+        db.scalar(select(func.count(Product.id)).where(Product.supplier_id == profile.id)) or 0
+    )
     completion = _compute_completion_percent(
         [
             profile.company_name,
@@ -289,7 +292,7 @@ def get_supplier_dashboard(db: Session, current_user: User) -> SupplierDashboard
             profile_completion_percent=completion,
             verification_status=profile.verification_status,
             registered_buyers_count=int(buyers_count),
-            total_listed_products=0,
+            total_listed_products=int(listed_products_count),
             pending_quotations=0,
             total_received_orders=0,
         ),
