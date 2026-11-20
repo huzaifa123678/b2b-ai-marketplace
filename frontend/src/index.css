@@ -1,0 +1,15 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-slate-50 text-slate-900 font-sans;
+  }
+
+  input,
+  select,
+  textarea {
+    @apply focus:outline-none focus:ring-2 focus:ring-brand-500/40 focus:border-brand-600;
+  }
+}

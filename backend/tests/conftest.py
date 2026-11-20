@@ -1,0 +1,86 @@
+"""Pytest fixtures wired exclusively to the dedicated PostgreSQL test database."""
+
+from collections.abc import Generator
+import os
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine, delete
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import get_settings
+from app.db.session import get_db
+from app.main import app
+from app.models import BuyerProfile, RevokedToken, SupplierProfile, User
+
+settings = get_settings()
+TEST_DB_URL = settings.TEST_DATABASE_URL
+if not TEST_DB_URL:
+    raise RuntimeError("TEST_DATABASE_URL must be configured in .env before running pytest.")
+if TEST_DB_URL == settings.DATABASE_URL:
+    raise RuntimeError("TEST_DATABASE_URL must point to a separate test database, not DATABASE_URL.")
+
+test_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
+TestingSessionLocal = sessionmaker(
+    bind=test_engine,
+    autoflush=False,
+    autocommit=False,
+    expire_on_commit=False,
+    class_=Session,
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def apply_test_migrations() -> Generator[None, None, None]:
+    """Run Alembic migrations on the dedicated test database once per test session."""
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+
+    original_db_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = TEST_DB_URL
+    try:
+        command.upgrade(alembic_cfg, "head")
+    finally:
+        if original_db_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = original_db_url
+
+    yield
+    test_engine.dispose()
+
+
+@pytest.fixture()
+def db_session() -> Generator[Session, None, None]:
+    """Provide a clean database session per test while keeping seeded roles intact."""
+    db = TestingSessionLocal()
+    try:
+        db.execute(delete(RevokedToken))
+        db.execute(delete(BuyerProfile))
+        db.execute(delete(SupplierProfile))
+        db.execute(delete(User))
+        db.commit()
+        yield db
+    finally:
+        db.rollback()
+        db.execute(delete(RevokedToken))
+        db.execute(delete(BuyerProfile))
+        db.execute(delete(SupplierProfile))
+        db.execute(delete(User))
+        db.commit()
+        db.close()
+
+
+@pytest.fixture()
+def client(db_session: Session) -> Generator[TestClient, None, None]:
+    def _override_get_db() -> Generator[Session, None, None]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()

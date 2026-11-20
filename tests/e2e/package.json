@@ -1,0 +1,12 @@
+{
+  "name": "b2b-ai-marketplace-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0",
+    "typescript": "^5.7.2"
+  }
+}
