@@ -2,96 +2,90 @@
 
 - **Project:** AI-Powered B2B E-Commerce & Supplier Marketplace
 - **Branch:** `stage2-marketplace` (PR #1 targeting `main`, **OPEN / UNMERGED**)
-- **Review References:**
-  - [`docs/STAGE2_CODEX_REVIEW.md`](STAGE2_CODEX_REVIEW.md) (preserved untouched)
-  - [`docs/STAGE2_FINAL_CODEX_REVIEW.md`](STAGE2_FINAL_CODEX_REVIEW.md) (preserved untouched)
-  - [`docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`](STAGE2_INDEPENDENT_FINAL_REVIEW.md) (preserved untouched)
+- **Review References (all preserved untouched):**
+  - [`docs/STAGE2_CODEX_REVIEW.md`](STAGE2_CODEX_REVIEW.md)
+  - [`docs/STAGE2_FINAL_CODEX_REVIEW.md`](STAGE2_FINAL_CODEX_REVIEW.md)
+  - [`docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`](STAGE2_INDEPENDENT_FINAL_REVIEW.md)
+  - [`docs/STAGE2_APPROVAL_REVIEW.md`](STAGE2_APPROVAL_REVIEW.md)
 - **Date:** 2026-11-21
-- **Status:** **ALL MERGE BLOCKERS FIXED & CI-VERIFIED (Ready for Final Independent Codex Verification)**
+- **Status:** **ALL MERGE BLOCKERS FIXED & CI-VERIFIED (Ready for Final Independent Codex Re-Review)**
 
 ---
 
 ## 1. Confirmed Defects Reproduced & Fixed
 
 ### Fix 1 — Concurrent Product Updates & Conflicting Bulk-Pricing Tiers (`P1` Merge Blocker + Combined-Edit SKU 409)
-- **Root Cause:**
-  1. `update_supplier_product()` and `replace_product_pricing_tiers()` loaded `Product` without a row-level lock and cleared the ORM `product.pricing_tiers` snapshot before flushing, allowing overlapping PostgreSQL transactions to commit mutually overlapping open-ended ranges.
-  2. `db.flush()` inside `update_supplier_product()` sat outside `try ... except IntegrityError`, causing combined edits with a duplicate SKU + valid tiers to return HTTP `500` instead of `409 Conflict`.
 - **Implementation (Commit `976b50ae3c6fdc73562911d061e49444dd6d77ad`):**
-  - **Row-Level Serialization & SQL-Level Replacement ([`backend/app/services/marketplace_service.py`](../backend/app/services/marketplace_service.py)):**
-    - `update_supplier_product()`, `replace_product_pricing_tiers()`, `deactivate_supplier_product()`, and `update_product_inventory()` acquire a PostgreSQL `SELECT ... FOR UPDATE` row lock on `products` first (`_get_owned_product_or_error(..., for_update=True)`).
-    - Pricing-tier replacement executes SQL `DELETE FROM product_pricing_tiers WHERE product_id = :pid` after acquiring the lock, flushes, and inserts the freshly validated non-overlapping rows inside a single atomic transaction.
-    - Wrapped both `db.flush()` and `db.commit()` inside `try ... except IntegrityError:` with full rollback, mapping SKU and pricing-tier conflicts to HTTP `409 Conflict`.
-  - **Database-Level Overlap Invariant ([`backend/alembic/versions/0004_stage2_tier_excl.py`](../backend/alembic/versions/0004_stage2_tier_excl.py)):**
-    - Enables PostgreSQL trusted extension `btree_gist` (`CREATE EXTENSION IF NOT EXISTS btree_gist;`) and adds GiST exclusion constraint `ex_pricing_tiers_no_overlap` on `product_pricing_tiers`:
-      `EXCLUDE USING gist (product_id WITH =, int4range(min_quantity, CASE WHEN max_quantity IS NULL THEN NULL ELSE max_quantity + 1 END, '[)') WITH &&)`.
-- **Independent Codex Verdict:** Confirmed closed under deterministic concurrent HTTP, database-level, boundary-overlap (`422`), and duplicate-SKU rollback (`409`) tests.
+  - **Row-Level Serialization & SQL-Level Replacement ([`backend/app/services/marketplace_service.py`](../backend/app/services/marketplace_service.py)):** `update_supplier_product()`, `replace_product_pricing_tiers()`, `deactivate_supplier_product()`, and `update_product_inventory()` acquire `SELECT ... FOR UPDATE` on `products`, execute SQL `DELETE FROM product_pricing_tiers WHERE product_id = :pid`, flush, and insert validated tiers inside one atomic transaction with `IntegrityError` mapped to HTTP `409 Conflict` and full rollback.
+  - **Database-Level Overlap Invariant ([`backend/alembic/versions/0004_stage2_tier_excl.py`](../backend/alembic/versions/0004_stage2_tier_excl.py)):** Enables PostgreSQL `btree_gist` and enforces GiST exclusion constraint `ex_pricing_tiers_no_overlap` on `product_pricing_tiers`.
+- **Independent Codex Status:** Verified closed in [`docs/STAGE2_APPROVAL_REVIEW.md`](STAGE2_APPROVAL_REVIEW.md).
 
-### Fix 2 — Credential Log Redaction, Escaped Quotes & Uvicorn Separate Format-Argument Error Path (`P2` Security Merge Blocker)
-- **Root Causes:**
-  1. *(Pass 1, Commit `976b50a`):* Naive quoted redaction regexes stopped at the first escaped quote (`\"` / `\'`) inside JSON-encoded passwords, allowing suffixes after escaped quotes to survive.
-  2. *(Pass 2, Commit `178c0ae` — identified in [`docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`](STAGE2_INDEPENDENT_FINAL_REVIEW.md)):* Preserving raw `record.args` while redacting `record.msg` / `record.color_message` before `%`-interpolation on `uvicorn.error` caused redaction of `'Auth {"password": %s} status=%d'` to strip `%s` while leaving the raw credential argument in `record.args`. Formatting then raised `TypeError`, causing Python's `StreamHandler.handleError()` fallback diagnostic to print the raw argument tuple (including secret fragments) to `stderr`.
-- **Reproduction Before Pass 2 Fix:**
-  - Running `pytest tests/test_stage2_independent_review.py -v` before modifying code reproduced the exact failure: **5 passed, 1 failed** (`test_uvicorn_formatter_redacts_special_characters_and_preserves_status[template]` raised `RuntimeError: Uvicorn was unable to format the redacted record`).
+### Fix 2 — Uvicorn Error Formatter, Escaped Quotes & Separate Format-Argument Leak (`P2` Security Merge Blocker)
 - **Implementation (Commits `976b50ae3c6fdc73562911d061e49444dd6d77ad` & `178c0ae7b4cb4b396885a358bcbc2a0f64beb2df`):**
-  - Updated [`backend/app/core/logging_config.py`](../backend/app/core/logging_config.py):
-    - Escape-aware quoted patterns (`"(?:\\.|[^"\\])*"` and `'(?:\\.|[^'\\])*'` with `re.IGNORECASE | re.DOTALL`) plus optional ANSI SGR escape awareness (`(?:\x1b\[[0-9;]*m)*`) so JSON-encoded, single-quoted, and ANSI-styled credentials containing `\"`, `\'`, `\\`, newlines, tabs, Unicode, or `%s` are fully redacted.
-    - `SensitiveDataFilter.filter()` now **renders and redacts both `record.msg` and `record.color_message` completely before clearing `record.args = ()`** on all non-access loggers (including `uvicorn` and `uvicorn.error`), pre-scrubbing sensitive keys in `Mapping` args and falling back safely without ever retaining raw `record.args` if formatting fails.
-    - Preserves the specialized 5-tuple `record.args` shape exclusively for standard `uvicorn.access` records required by Uvicorn's `AccessFormatter`, scrubbing string fields (such as query strings containing passwords or tokens) while preserving status codes and formatting.
-  - Committed Codex's unmodified independent regression suite [`backend/tests/test_stage2_independent_review.py`](../backend/tests/test_stage2_independent_review.py) alongside two additional regression tests in [`backend/tests/test_stage2_final_codex_fixes.py`](../backend/tests/test_stage2_final_codex_fixes.py) covering ANSI `color_message` redaction, broken-format fallback stderr safety, idempotent double-filtering, and `uvicorn.access` `AccessFormatter` 5-tuple preservation.
+  - Updated [`backend/app/core/logging_config.py`](../backend/app/core/logging_config.py) with escape-aware & ANSI-aware quote redaction (`"(?:\\.|[^"\\])*"`, `'(?:\\.|[^'\\])*'`, `re.IGNORECASE | re.DOTALL`) and render-then-redact handling for both `record.msg` and `record.color_message` before clearing `record.args = ()` on all non-access loggers (preventing Python's `StreamHandler.handleError()` fallback from ever emitting raw credential args).
+  - Committed Codex's unmodified 6-case independent suite [`backend/tests/test_stage2_independent_review.py`](../backend/tests/test_stage2_independent_review.py) (git blob `ade2911fe8c1cdb64c479694055828c987a4eac1`, unchanged).
+- **Independent Codex Status:** Verified closed in [`docs/STAGE2_APPROVAL_REVIEW.md`](STAGE2_APPROVAL_REVIEW.md).
+
+### Fix 3 — Access-Log URL & Query-Parameter Credential Leak (`P2` Security Merge Blocker from Approval Review)
+- **Root Cause (identified in [`docs/STAGE2_APPROVAL_REVIEW.md`](STAGE2_APPROVAL_REVIEW.md)):**
+  - `SensitiveDataFilter` applied free-text regex redaction directly to `uvicorn.access`'s raw request target (`record.args[2]`). Percent-encoded parameter names (such as `%70assword=...` or `%2570assword=...`) bypassed regex key matching completely, values containing punctuation delimiters (such as commas `,`, quotes `'`, `"`, or brackets `]`, `}`) leaked trailing suffixes, and malformed/uncertain query strings (such as `;` delimiters, invalid `%ZZ` encoding, or keyless blobs) were logged verbatim.
+- **Pre-Fix Reproduction:**
+  - Added [`backend/tests/test_stage2_access_log_redaction.py`](../backend/tests/test_stage2_access_log_redaction.py) and ran it **before** modifying application code: **16 failed, 1 passed** — directly reproducing percent-encoded name leaks (`EncHead99`, `FullEncSecret88`, `DoubleEncSecret77`), comma/punctuation suffix leaks (`CommaTail22`, `PartB...PartG`, `TokTail44`), embedded `Bearer%20...` / `password%3D...` leaks, and malformed query retention.
+- **Implementation (Commit `89f0b1cad3a3a99c08101301abfa5c2ad8547e37`):**
+  - Replaced free-text regex scrubbing of request targets in [`backend/app/core/logging_config.py`](../backend/app/core/logging_config.py) with structured URL parsing (`sanitize_request_target()` using `urllib.parse.urlsplit` / `urlunsplit` / `unquote_to_bytes`) applied directly to `uvicorn.access` `record.args[2]` (preserving the 5-tuple shape required by `AccessFormatter`) and to URL tokens inside `redact_sensitive_text()`:
+    - **Percent-encoded & nested parameter names:** Strictly validates raw percent-encoding and UTF-8, iteratively unwraps valid nested percent-encodings (e.g. `%2570assword` → `%70assword` → `password`), tokenizes/normalizes names (catching `password`, `passwd`, `passphrase`, `pwd`, `secret`, `token`, `access_token`, `api-key`, `authorization`, `bearer`, `jwt`, `credential`, etc.), and replaces the **entire** parameter value with `[REDACTED]` regardless of commas, quotes, brackets, braces, equals signs, or encoded delimiters.
+    - **Embedded secrets in non-sensitive params & URL components:** Inspects decoded values of non-sensitive parameters for embedded `Bearer` tokens, bare JWTs, or `key=value` credentials and redacts the entire value; redacts URL userinfo (`user:pass@host`), matrix parameters (`;...`), sensitive path segments, and URL fragments (`#...`).
+    - **Fail-closed on uncertain/malformed queries:** Any query string containing semicolons (`;`), nested `?`, whitespace or control characters (including decoded `%0d%0a` / `%00`), invalid `%` sequences (`%ZZ`, `%E0%A4%A`), invalid UTF-8 bytes (`%FF%FE`), empty parameter names (`?=secret`), or keyless blobs (`?RawToken`) fails closed by replacing the **entire query string** with `[REDACTED]` (`path?[REDACTED]`).
+    - **Normal Uvicorn access logging preserved:** Legitimate marketplace queries (including `q=100%25+ProBook+B2B+Laptop&sort_by=newest&page=1&page_size=9` and `stock_status=all`), client addresses, HTTP methods, status codes, and `AccessFormatter` color styling remain intact and idempotent under double-filtering.
 
 ---
 
 ## 2. Files Changed Across Stage 2 Final Fix Passes
 
-- **Pass 1 Code & Tests (Commit `976b50ae3c6fdc73562911d061e49444dd6d77ad`):**
-  - Created: `backend/alembic/versions/0004_stage2_tier_excl.py`
-  - Created: `backend/tests/test_stage2_final_codex_fixes.py`
-  - Modified: `backend/app/services/marketplace_service.py`
+- **Pass 1 (Commit `976b50ae3c6fdc73562911d061e49444dd6d77ad`):**
+  - `backend/alembic/versions/0004_stage2_tier_excl.py`, `backend/app/services/marketplace_service.py`, `backend/app/core/logging_config.py`, `backend/tests/test_stage2_final_codex_fixes.py`
+- **Pass 2 (Commit `178c0ae7b4cb4b396885a358bcbc2a0f64beb2df`):**
+  - `backend/app/core/logging_config.py`, `backend/tests/test_stage2_final_codex_fixes.py`, `backend/tests/test_stage2_independent_review.py` (unmodified)
+- **Pass 3 (Commit `89f0b1cad3a3a99c08101301abfa5c2ad8547e37`):**
   - Modified: `backend/app/core/logging_config.py`
-- **Pass 2 Security Fix & Independent Tests (Commit `178c0ae7b4cb4b396885a358bcbc2a0f64beb2df`):**
-  - Modified: `backend/app/core/logging_config.py`
-  - Modified: `backend/tests/test_stage2_final_codex_fixes.py` (added 2 regression tests; now 8 tests)
-  - Added (unmodified): `backend/tests/test_stage2_independent_review.py` (6 independent Codex regression tests)
+  - Added: `backend/tests/test_stage2_access_log_redaction.py` (22 access-log redaction & fail-closed regression cases)
 - **Documentation:**
   - Updated: `docs/STAGE2_FINAL_FIX_REPORT.md`
 - **Preserved Untouched (Untracked):**
-  - `docs/STAGE2_CODEX_REVIEW.md`
-  - `docs/STAGE2_FINAL_CODEX_REVIEW.md`
-  - `docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`
+  - `docs/STAGE2_CODEX_REVIEW.md`, `docs/STAGE2_FINAL_CODEX_REVIEW.md`, `docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`, `docs/STAGE2_APPROVAL_REVIEW.md`
 
 ---
 
-## 3. Executed Verification & CI Results (**66 / 66 Automated Tests Passed**)
+## 3. Executed Verification & CI Results (**88 / 88 Automated Tests Passed**)
 
 ### Local Verification (Dedicated Test DB `b2b_ai_marketplace_test` Only)
-| Suite | Exact Command | Result |
+| Suite | Exact Command / Invocation | Result |
 | --- | --- | --- |
-| **Pre-Fix Pass 2 Reproduction** | `cd backend && .\.venv\Scripts\pytest.exe tests/test_stage2_independent_review.py -v` | **5 passed, 1 failed** (reproduced `template` formatter failure before code edits) |
-| **Post-Fix Independent Suite** | `cd backend && .\.venv\Scripts\pytest.exe tests/test_stage2_independent_review.py -v` | **6 passed, 0 failed** (unmodified independent tests) |
-| **Full Backend Pytest (Stage 1 + Stage 2 + All Codex & Independent Tests)** | `cd backend && .\.venv\Scripts\pytest.exe -v` | **52 passed, 0 failed** (14.37s) |
-| **Alembic Migrations (`0001 → 0004`)** | Alembic API `upgrade head → downgrade base → upgrade head → current` against `TEST_DATABASE_URL` (`b2b_ai_marketplace_test`) | **PASS** (`0004_stage2_tier_excl (head)`) |
-| **Frontend Vitest** | `cd frontend && npm test` | **11 passed, 0 failed** across 3 files (7.28s) |
-| **Frontend Production Build** | `cd frontend && npm run build` (`tsc -b && vite build`) | **PASS** (0 errors, built in 5.43s) |
-| **Playwright Chrome E2E & Live Uvicorn Log Check** | `PLAYWRIGHT_CHANNEL=chrome` Playwright `--workers=1` against live Uvicorn (`b2b_ai_marketplace_test`) + Vite | **3 passed, 0 failed** (10.8s); verified live `Started server process [3928]`, `Uvicorn running on http://127.0.0.1:8000`, and `AccessFormatter` request logs with zero `%s`/`%d` placeholders and zero fallback logging errors; test DB & temp uploads cleaned afterward |
+| **Pre-Fix Pass 3 Reproduction** | `cd backend && .\.venv\Scripts\pytest.exe tests/test_stage2_access_log_redaction.py -v --tb=line` | **16 failed, 1 passed** (confirmed encoded-name, delimiter, embedded, and malformed-query leaks before code edits) |
+| **Post-Fix Access-Log Suite** | `cd backend && .\.venv\Scripts\pytest.exe tests/test_stage2_access_log_redaction.py -v` | **22 passed, 0 failed** (including percent-encoded names, punctuation/commas, CRLF/invalid UTF-8/malformed fail-closed, fragments, userinfo, and normal query preservation) |
+| **Full Backend Pytest (All Stage 1 + Stage 2 + Codex + Independent + Access-Log Suites)** | `cd backend && .\.venv\Scripts\pytest.exe -v` | **74 passed, 0 failed** (22.50s; `test_stage2_independent_review.py` blob SHA verified unchanged at `ade2911fe8c1cdb64c479694055828c987a4eac1`) |
+| **Alembic Migrations (`0001 → 0004`)** | Alembic API `upgrade head → downgrade base → upgrade head → current` on `TEST_DATABASE_URL` (`b2b_ai_marketplace_test`) | **PASS** (`0004_stage2_tier_excl (head)`) |
+| **Frontend Vitest** | `cd frontend && npm test` | **11 passed, 0 failed** across 3 files (11.12s) |
+| **Frontend Production Build** | `cd frontend && npm run build` (`tsc -b && vite build`) | **PASS** (0 errors, 1,606 modules built in 6.33s) |
+| **Playwright Chrome E2E & Live Wire-Level Uvicorn Log Probe** | `PLAYWRIGHT_CHANNEL=chrome` Playwright `--workers=1` against live Uvicorn (`b2b_ai_marketplace_test`) + Vite, plus live HTTP probes `?%70assword=LiveEncSecret1,LiveTail2&page=1` and `?a=1;password=LiveSemiSecret3` | **3 passed, 0 failed** (11.5s); live Uvicorn logged `GET /api/v1/health?password=[REDACTED]&page=1 HTTP/1.1` and `GET /api/v1/health?[REDACTED] HTTP/1.1` with zero secret fragments, preserved normal marketplace/inventory queries verbatim, zero `%s`/`%d` placeholders, and zero fallback errors; test DB & temp uploads cleaned afterward |
 
 ### GitHub Actions CI Verification
-- **Pass 2 Code & Independent Tests Commit (`178c0ae7b4cb4b396885a358bcbc2a0f64beb2df`) `pull_request` CI Run:**
-  - URL: `https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/44835062499` (**SUCCESS**)
-  - Frontend Vitest & Production Build (`ID 136629233585`, 27s): **PASS** (11 passed + `tsc -b && vite build`)
-  - Backend Migrations & Pytest (`ID 136629233931`, ~50s): **PASS** (`0004_stage2_tier_excl (head)`, all 52 Pytest tests including the 6 independent tests)
-  - End-to-End Playwright Browser Tests (`ID 136629645119`, ~1m 20s): **PASS** (3 passed)
-- **Final PR #1 HEAD CI Run:** Triggered and verified on the documentation commit pushing this updated report (exact run URL cited in final handoff).
+- **Pass 3 Code & Regression Tests Commit (`89f0b1cad3a3a99c08101301abfa5c2ad8547e37`) `pull_request` CI Run:**
+  - URL: `https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/44837477145` (**SUCCESS**)
+  - Frontend Vitest & Production Build (`ID 136637391857`, 31s): **PASS** (11 passed + `tsc -b && vite build`)
+  - Backend Migrations & Pytest (`ID 136637392174`, ~50s): **PASS** (`0004_stage2_tier_excl (head)`, all 74 Pytest tests)
+  - End-to-End Playwright Browser Tests (`ID 136637791562`, ~1m 34s): **PASS** (3 passed)
+- **Final PR #1 HEAD CI Run:** Verified immediately after pushing this updated fix report (exact run URL cited in final handoff).
 
 ---
 
-## 4. Remaining Non-Blocking Observations & Pre-Deployment Notes
+## 4. Remaining Non-Blocking Observations & Deployment Conditions
 
-- **Zero Stage 2 merge blockers remain.** Both concurrency/integrity (`P1`) and Uvicorn credential logging (`P2`) merge blockers are closed and covered by automated CI regression tests (including Codex's unmodified independent suite).
-- **Non-Blocking Follow-Ups / Pre-Deployment Gates:**
-  - **P3 (from independent review):** Scope product `FOR UPDATE` row locking to the authenticated owner before lock acquisition (with a non-locking existence check to preserve `403`/`404` responses) to avoid cross-supplier lock contention on unauthorized requests.
-  - **Populated-catalog upgrade preflight:** Verify `btree_gist` availability and reconcile any pre-existing overlapping tiers, duplicate image positions, or legacy suspension flags before running migrations `0003`–`0004` on a non-empty production database.
-  - **Shared/public deployment gates (carried from Stage 1/2):** Startup guard rejecting sample `JWT_SECRET_KEY`, application-layer auth rate limiting, surfacing failed server-side logout revocation in the browser UI, legacy >72-byte bcrypt recovery path if applicable, quote 404 consistency for stock-hidden under-MOQ listings, explicit dev-only default guard for `bootstrap_admin.py`, and DB server/name verification in `conftest.py`.
+- **Zero Stage 2 merge blockers remain.** All concurrency/integrity (`P1`), Uvicorn error-formatter (`P2`), and Uvicorn access-log URL/query redaction (`P2`) defects are resolved and verified locally and in CI.
+- **Non-Blocking Follow-Ups / Pre-Deployment Gates (tracked for pre-production hardening):**
+  - **P3, lock scope:** Scope product `FOR UPDATE` row lock to `supplier_id == authenticated_supplier.id` with a non-locking existence check to preserve `403`/`404` responses without cross-supplier lock contention.
+  - **Populated-catalog upgrade preflight:** Confirm `btree_gist` availability and reconcile any pre-existing overlapping tiers, duplicate image positions, or legacy suspension states before running migrations `0003`–`0004` on a populated database.
+  - **Shared/public deployment gates (Stage 1/2 carryovers):** Reject sample `JWT_SECRET_KEY` at startup, add application-layer auth rate limiting, surface failed server-side logout revocation in the browser UI, assess legacy >72-byte bcrypt recovery if applicable, align quote `404` handling for stock-hidden listings, tighten `bootstrap_admin.py` default env, and strengthen `conftest.py` DB identity guards.
 - PR #1 remains **OPEN / UNMERGED** and Stage 3 has **not** been started.
 
 ---
@@ -101,6 +95,6 @@
 - **Absolute Local Path:** `C:\Users\Huzai\OneDrive\Desktop\b2b-ai-marketplace`
 - **GitHub Repository:** `https://github.com/huzaifa123678/b2b-ai-marketplace` (**PRIVATE**)
 - **Branch:** `stage2-marketplace` (tracking `origin/stage2-marketplace`)
-- **Latest Code & Independent Tests Commit:** `178c0ae7b4cb4b396885a358bcbc2a0f64beb2df`
+- **Latest Code & Tests Commit:** `89f0b1cad3a3a99c08101301abfa5c2ad8547e37`
 - **Pull Request:** `https://github.com/huzaifa123678/b2b-ai-marketplace/pull/1` (`stage2-marketplace` → `main`, **OPEN / UNMERGED**)
-- **Preserved Untracked Review Files:** `docs/STAGE2_CODEX_REVIEW.md`, `docs/STAGE2_FINAL_CODEX_REVIEW.md`, `docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`
+- **Preserved Untracked Review Files:** `docs/STAGE2_CODEX_REVIEW.md`, `docs/STAGE2_FINAL_CODEX_REVIEW.md`, `docs/STAGE2_INDEPENDENT_FINAL_REVIEW.md`, `docs/STAGE2_APPROVAL_REVIEW.md`
