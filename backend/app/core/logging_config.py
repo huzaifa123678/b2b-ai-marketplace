@@ -1,4 +1,4 @@
-"""Safe application logging setup that scrubs credentials and bearer tokens."""
+"""Safe application logging setup that scrubs credentials, escaped JSON strings, and bearer tokens."""
 
 import logging
 import re
@@ -8,27 +8,29 @@ _SENSITIVE_KEYS = (
     r"jwt_secret_key|secret|authorization|api_key|token"
 )
 
+_SENSITIVE_KEY_EXACT_RE = re.compile(rf"^(?:{_SENSITIVE_KEYS})$", re.IGNORECASE)
+
 _REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # Bearer JWT or opaque bearer tokens (inside quotes or unquoted)
-    (
-        re.compile(r"(Bearer\s+)[^\s\"',}\]]+", re.IGNORECASE),
-        r"\1[REDACTED]",
-    ),
-    # Double-quoted values for sensitive keys, including whitespace inside quotes
+    # Escape-aware double-quoted values for sensitive keys (handles \", \\, whitespace, JSON)
     (
         re.compile(
-            rf'((?:["\']?(?:{_SENSITIVE_KEYS})["\']?)\s*[:=]\s*)"[^"]*"',
+            rf'((?:["\']?(?:{_SENSITIVE_KEYS})["\']?)\s*[:=]\s*)"(?:\\.|[^"\\])*"',
             re.IGNORECASE,
         ),
         r'\1"[REDACTED]"',
     ),
-    # Single-quoted values for sensitive keys, including whitespace inside quotes
+    # Escape-aware single-quoted values for sensitive keys (handles \', \\, whitespace)
     (
         re.compile(
-            rf"((?:[\"']?(?:{_SENSITIVE_KEYS})[\"']?)\s*[:=]\s*)'[^']*'",
+            rf"((?:[\"']?(?:{_SENSITIVE_KEYS})[\"']?)\s*[:=]\s*)'(?:\\.|[^'\\])*'",
             re.IGNORECASE,
         ),
         r"\1'[REDACTED]'",
+    ),
+    # Bearer JWT or opaque bearer tokens (inside quotes or unquoted)
+    (
+        re.compile(r"(Bearer\s+)[^\s\"',}\]]+", re.IGNORECASE),
+        r"\1[REDACTED]",
     ),
     # Unquoted values for sensitive keys
     (
@@ -49,17 +51,31 @@ def redact_sensitive_text(text: str) -> str:
 
 
 class SensitiveDataFilter(logging.Filter):
-    """Logging filter that redacts credentials and bearer tokens from log records."""
+    """Logging filter that redacts credentials and bearer tokens while preserving formatter templates."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        # Preserve uvicorn.access's 5-tuple args shape required by AccessFormatter
-        if record.name == "uvicorn.access" and isinstance(record.args, tuple):
-            record.args = tuple(
-                redact_sensitive_text(arg) if isinstance(arg, str) else arg
-                for arg in record.args
-            )
+        # Preserve tuple/dict args shape for Uvicorn loggers so AccessFormatter & DefaultFormatter
+        # (including `color_message`) stay synchronized without `%s` placeholder corruption.
+        if record.name.startswith("uvicorn"):
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_sensitive_text(arg) if isinstance(arg, str) else arg
+                    for arg in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (
+                        "[REDACTED]"
+                        if _SENSITIVE_KEY_EXACT_RE.match(str(k))
+                        else (redact_sensitive_text(v) if isinstance(v, str) else v)
+                    )
+                    for k, v in record.args.items()
+                }
             if isinstance(record.msg, str):
                 record.msg = redact_sensitive_text(record.msg)
+            color_msg = getattr(record, "color_message", None)
+            if isinstance(color_msg, str):
+                record.color_message = redact_sensitive_text(color_msg)
             return True
 
         try:
@@ -69,6 +85,8 @@ class SensitiveDataFilter(logging.Filter):
         scrubbed = redact_sensitive_text(rendered)
         record.msg = scrubbed
         record.args = ()
+        if hasattr(record, "color_message"):
+            record.color_message = scrubbed
         return True
 
 

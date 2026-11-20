@@ -6,7 +6,7 @@ import re
 from uuid import UUID
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
@@ -613,10 +613,12 @@ def update_supplier_product(
 ) -> ProductDetailResponse:
     """Atomically update product details, optional inventory, and optional pricing tiers.
 
-    Enforces that suppliers can never reactivate an admin-suspended product.
+    Serializes concurrent writes per product via PostgreSQL `SELECT ... FOR UPDATE`,
+    prevents supplier reactivation of admin-suspended listings, and maps constraint
+    conflicts cleanly to HTTP 409 with full transaction rollback.
     """
     supplier = _get_supplier_profile_or_404(db, current_user)
-    product = _get_owned_product_or_error(db, product_id, supplier)
+    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
 
     update_data = payload.model_dump(exclude_unset=True)
 
@@ -660,45 +662,61 @@ def update_supplier_product(
             setattr(product, field_name, field_value)
 
     if inventory_fields:
-        if product.inventory is None:
-            product.inventory = InventoryRecord(
-                product_id=product.id,
-                available_quantity=inventory_fields.get("available_quantity") or 0,
-                reserved_quantity=0,
-                low_stock_threshold=(
-                    inventory_fields["low_stock_threshold"]
-                    if inventory_fields.get("low_stock_threshold") is not None
-                    else 10
-                ),
+        inv = db.scalar(
+            select(InventoryRecord).where(InventoryRecord.product_id == product.id)
+        )
+        if inv is None:
+            db.add(
+                InventoryRecord(
+                    product_id=product.id,
+                    available_quantity=inventory_fields.get("available_quantity") or 0,
+                    reserved_quantity=0,
+                    low_stock_threshold=(
+                        inventory_fields["low_stock_threshold"]
+                        if inventory_fields.get("low_stock_threshold") is not None
+                        else 10
+                    ),
+                )
             )
         else:
             if inventory_fields.get("available_quantity") is not None:
-                product.inventory.available_quantity = inventory_fields["available_quantity"]
+                inv.available_quantity = inventory_fields["available_quantity"]
             if inventory_fields.get("low_stock_threshold") is not None:
-                product.inventory.low_stock_threshold = inventory_fields["low_stock_threshold"]
-
-    if validated_tiers is not None:
-        product.pricing_tiers.clear()
-        db.flush()
-        for tier in validated_tiers:
-            product.pricing_tiers.append(
-                ProductPricingTier(
-                    product_id=product.id,
-                    min_quantity=tier.min_quantity,
-                    max_quantity=tier.max_quantity,
-                    unit_price_pkr=_quantize_pkr(tier.unit_price_pkr),
-                )
-            )
+                inv.low_stock_threshold = inventory_fields["low_stock_threshold"]
 
     try:
+        if validated_tiers is not None:
+            # SQL-level delete after FOR UPDATE lock guarantees no stale ORM snapshot overlap
+            db.execute(
+                delete(ProductPricingTier).where(ProductPricingTier.product_id == product.id)
+            )
+            db.flush()
+            db.add_all(
+                [
+                    ProductPricingTier(
+                        product_id=product.id,
+                        min_quantity=tier.min_quantity,
+                        max_quantity=tier.max_quantity,
+                        unit_price_pkr=_quantize_pkr(tier.unit_price_pkr),
+                    )
+                    for tier in validated_tiers
+                ]
+            )
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
+        err_text = str(exc.orig or exc).lower()
+        if "uq_products_supplier_sku" in err_text or "sku" in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A product with this SKU already exists in your catalog.",
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A product with this SKU already exists in your catalog.",
+            detail="Conflicting product or pricing-tier update detected. Please retry.",
         )
 
+    db.expire_all()
     refreshed = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product.id)
     )
@@ -712,10 +730,11 @@ def deactivate_supplier_product(
     product_id: UUID,
 ) -> ProductDetailResponse:
     supplier = _get_supplier_profile_or_404(db, current_user)
-    product = _get_owned_product_or_error(db, product_id, supplier)
+    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
     product.is_active = False
     db.commit()
 
+    db.expire_all()
     refreshed = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product.id)
     )
@@ -730,23 +749,34 @@ def replace_product_pricing_tiers(
     tiers: list[PricingTierInput],
 ) -> ProductDetailResponse:
     supplier = _get_supplier_profile_or_404(db, current_user)
-    product = _get_owned_product_or_error(db, product_id, supplier)
     validated_tiers = validate_pricing_tiers(tiers)
+    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
 
-    product.pricing_tiers.clear()
-    db.flush()
-
-    for tier in validated_tiers:
-        product.pricing_tiers.append(
-            ProductPricingTier(
-                product_id=product.id,
-                min_quantity=tier.min_quantity,
-                max_quantity=tier.max_quantity,
-                unit_price_pkr=_quantize_pkr(tier.unit_price_pkr),
-            )
+    try:
+        db.execute(
+            delete(ProductPricingTier).where(ProductPricingTier.product_id == product.id)
+        )
+        db.flush()
+        db.add_all(
+            [
+                ProductPricingTier(
+                    product_id=product.id,
+                    min_quantity=tier.min_quantity,
+                    max_quantity=tier.max_quantity,
+                    unit_price_pkr=_quantize_pkr(tier.unit_price_pkr),
+                )
+                for tier in validated_tiers
+            ]
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Conflicting or overlapping pricing tiers detected. Please retry.",
         )
 
-    db.commit()
+    db.expire_all()
     refreshed = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product.id)
     )
@@ -761,21 +791,25 @@ def update_product_inventory(
     payload: InventoryUpdateRequest,
 ) -> ProductDetailResponse:
     supplier = _get_supplier_profile_or_404(db, current_user)
-    product = _get_owned_product_or_error(db, product_id, supplier)
+    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
 
-    if product.inventory is None:
-        product.inventory = InventoryRecord(
-            product_id=product.id,
-            available_quantity=payload.available_quantity,
-            reserved_quantity=0,
-            low_stock_threshold=payload.low_stock_threshold if payload.low_stock_threshold is not None else 10,
+    inv = db.scalar(select(InventoryRecord).where(InventoryRecord.product_id == product.id))
+    if inv is None:
+        db.add(
+            InventoryRecord(
+                product_id=product.id,
+                available_quantity=payload.available_quantity,
+                reserved_quantity=0,
+                low_stock_threshold=payload.low_stock_threshold if payload.low_stock_threshold is not None else 10,
+            )
         )
     else:
-        product.inventory.available_quantity = payload.available_quantity
+        inv.available_quantity = payload.available_quantity
         if payload.low_stock_threshold is not None:
-            product.inventory.low_stock_threshold = payload.low_stock_threshold
+            inv.low_stock_threshold = payload.low_stock_threshold
 
     db.commit()
+    db.expire_all()
     refreshed = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product.id)
     )
