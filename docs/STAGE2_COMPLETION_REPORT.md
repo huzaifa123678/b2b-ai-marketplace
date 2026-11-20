@@ -1,46 +1,54 @@
 # Stage 2 Completion Report — Product Marketplace & Inventory
 
-**Project:** AI-Powered B2B E-Commerce & Supplier Marketplace  
-**Stage:** Stage 2 — Product Marketplace & Inventory  
-**Date:** 2026-11-21  
-**Status:** **COMPLETE & CI-VERIFIED (PR Open — Awaiting Independent Codex Review Before Merge)**
+- **Project:** AI-Powered B2B E-Commerce & Supplier Marketplace
+- **Stage:** Stage 2 — Product Marketplace & Inventory (including Codex Review Fixes)
+- **Date:** 2026-11-21
+- **Status:** **COMPLETE & CI-VERIFIED (PR #1 Open & Unmerged — Ready for Independent Codex Re-Review)**
 
 ---
 
 ## 1. Implemented Features
 
-### A. Supplier Product Management
-- Full product creation, editing, listing, and safe deactivation (`is_active = False` via `DELETE`) persisted in PostgreSQL.
-- Product name, description, SKU (unique per supplier), unit of measure, category & subcategory selection, PKR base price (`NUMERIC(12, 2)`), minimum order quantity, and initial available stock + low-stock threshold.
-- Strict backend ownership enforcement: `product.supplier_id == current_supplier.id` on every supplier read/write/pricing/inventory/image endpoint. Cross-supplier access attempts return `403 Forbidden`.
-- Supplier dashboard (`/api/v1/supplier/dashboard`) updated to report live PostgreSQL `total_listed_products`.
+### A. Supplier Product Management & Separated Admin Moderation
+- Full product creation, atomic editing, listing, and safe supplier deactivation (`is_active = False` via `DELETE`) persisted in PostgreSQL.
+- **Separated Moderation Controls:** `Product.is_active` controls supplier publication, while `Product.is_admin_suspended` + `Product.admin_suspension_reason` are controlled exclusively by Administrators (`PATCH /api/v1/admin/products/{product_id}/status`).
+- Suppliers can **never** reactivate an admin-suspended product: backend `PUT /api/v1/supplier/products/{product_id}` returns `403 Forbidden` if a supplier attempts `is_active: true` on a suspended product, rejects `is_admin_suspended` via `extra="forbid"` (`422`), and the supplier UI replaces the Reactivate button with a `"Locked by Admin"` indicator.
+- **Atomic Updates & Safe Create-with-Images:** `PUT /api/v1/supplier/products/{product_id}` atomically updates product details, inventory quantities, and pricing tiers inside one PostgreSQL transaction; invalid tiers roll back the entire request. Product creation retains the created product ID before uploading optional images so upload retries never duplicate listings.
+- Strict cross-supplier ownership enforcement (`403 Forbidden` for any other supplier's product).
 
-### B. Categories, Subcategories, Search & Pagination
-- 2-level B2B category hierarchy (`categories` with self-referential `parent_id`), seeded in migration `0002_stage2_marketplace` with 4 top-level categories and 9 subcategories (*Electronics & IT*, *Construction & Materials*, *Office & Industrial Supplies*, *Textiles & Apparel*).
-- Backend validation ensures `category_id` is an active top-level category and `subcategory_id` belongs to `category_id`.
-- Buyer catalog (`GET /api/v1/marketplace/products`) strictly filters to active products with `available_quantity > 0` and active categories.
-- Supports keyword search (`q` across name, description, SKU, supplier company), `category_id`, `subcategory_id`, PKR `min_price`/`max_price` range validation, `supplier_id`, sorting (`newest`, `price_asc`, `price_desc`, `name_asc`), and pagination (`page`, `page_size`, `total`, `total_pages`).
-- Public-safe supplier storefronts (`GET /api/v1/marketplace/suppliers/{supplier_id}`) display verified supplier overview and active in-stock products without exposing private tax/registration numbers.
+### B. Unified Buyer Visibility, Categories, Search & Pagination
+- 2-level B2B category hierarchy (`categories` with self-referential `parent_id`), seeded in `0002_stage2_marketplace` with 4 top-level categories and 9 subcategories.
+- **Single Unified Buyer Visibility Predicate:** Applied consistently across catalog browsing, product detail, bulk price calculator, supplier directory counts, supplier storefront, and public image delivery:
+  1. `Product.is_active == True`
+  2. `Product.is_admin_suspended == False`
+  3. `InventoryRecord.available_quantity >= Product.min_order_quantity` (and `> 0`)
+  4. Parent category is active (`ParentCategory.is_active == True`)
+  5. Subcategory (when assigned) is active (`SubCategory.is_active == True`)
+- Supports keyword search (`q`), `category_id`, `subcategory_id`, PKR `min_price`/`max_price` range validation, `supplier_id`, sorting, pagination (`page`, `page_size`, `total`, `total_pages`), and public-safe supplier storefronts (never exposing private tax/registration numbers).
 
-### C. Quantity-Based Bulk Pricing (Exact Backend Decimal PKR)
+### C. Quantity-Based Bulk Pricing (Exact Backend Decimal PKR & Strict Integers)
 - Suppliers configure ordered quantity-based pricing tiers (e.g., `1–49: Rs. 25,000`, `50–99: Rs. 23,500`, `100+: Rs. 22,000`).
-- Strict backend validation prevents overlapping intervals, tiers after an open-ended (`max_quantity = null`) tier, negative or zero prices, and invalid ranges (`max < min` or `min < 1`).
-- Backend endpoint `POST /api/v1/marketplace/products/{product_id}/calculate-price` computes unit price, total amount, and bulk savings exclusively in Python `Decimal` (`ROUND_HALF_UP`, 2 decimal places) — never JavaScript floating-point arithmetic — and rejects quantities below MOQ or above `available_quantity`.
+- Rejects overlapping intervals, tiers after open-ended (`max_quantity = null`) tiers, negative/zero prices, and invalid ranges.
+- All quantity, stock, threshold, MOQ, and tier bound fields enforce `StrictInt` in Pydantic so JSON booleans (`true`/`false`) and fractional floats (`2.5`) are rejected with `422`.
+- `POST /api/v1/marketplace/products/{product_id}/calculate-price` computes unit price, total amount, and bulk savings exclusively in Python `Decimal` (`ROUND_HALF_UP`, 2 decimal places) and rejects quantities below MOQ or exceeding `available_quantity`.
 
 ### D. Inventory Management (PostgreSQL-Backed & Stage-3-Ready)
-- Dedicated `inventory_records` table tracking `available_quantity`, `reserved_quantity` (prepared for Stage 3 orders without implementing orders yet), and `low_stock_threshold`, backed by PostgreSQL `CHECK` constraints preventing negative values.
-- Automatic stock status computation: `IN_STOCK`, `LOW_STOCK`, `OUT_OF_STOCK`.
-- Dedicated Supplier Inventory Dashboard (`GET /api/v1/supplier/inventory`, `/supplier/inventory`) with live metrics, status filters, and inline stock/threshold updates.
-- Out-of-stock (`available_quantity = 0`) products are automatically hidden from buyer catalog/detail (`404`) and rejected by the price calculator (`400`).
+- Dedicated `inventory_records` table tracking `available_quantity`, `reserved_quantity` (prepared for Stage 3 orders), and `low_stock_threshold`, backed by PostgreSQL `CHECK` constraints preventing negative stock.
+- Automatic status calculation: `IN_STOCK`, `LOW_STOCK`, `OUT_OF_STOCK`.
+- Dedicated Supplier Inventory Dashboard (`GET /api/v1/supplier/inventory`, `/supplier/inventory`) with live PostgreSQL metrics and inline stock updates.
 
-### E. Secure Product Image Uploads
-- Dedicated `product_images` metadata table and server-side validation module [`backend/app/core/uploads.py`](../backend/app/core/uploads.py).
-- Allows only `image/jpeg`, `image/png`, and `image/webp` up to `5 MB` (enforced chunk-by-chunk), verified both by MIME header and Pillow binary decoding (`Image.open(...).verify()`), rejecting SVG, scripts, disguised files, and MIME/binary mismatches.
-- Generates random server-side UUID filenames (ignoring client paths/extensions) stored inside `UPLOAD_DIR` (gitignored `backend/storage/uploads`), served strictly by UUID at `GET /api/v1/marketplace/images/{image_id}` with `X-Content-Type-Options: nosniff` and safe `Content-Disposition`.
+### E. Hardened Product Image Uploads, Concurrency Safety & Takedown Visibility
+- Server-side validation in [`backend/app/core/uploads.py`](../backend/app/core/uploads.py):
+  - Strictly allows `JPEG`, `PNG`, and `WEBP` up to `5 MB`, max `4096x4096`px, max `16,000,000` pixels, single-frame only (`n_frames <= 1`).
+  - Fully decodes pixels (`img.load()`), catches `Image.DecompressionBombError` and truncated/corrupted inputs as controlled HTTP `400` (never `500`), and **re-encodes** clean image bytes stripping EXIF/metadata/trailing payloads.
+  - Serializes per-product image uploads & deletions in PostgreSQL using `SELECT ... FOR UPDATE` row locks on the owning product, reinforced by DB-level `uq_product_images_product_sort_order` and partial unique index `ix_product_images_one_primary_per_product`.
+- **Visibility-Enforced Image Delivery:**
+  - Public `GET /api/v1/marketplace/images/{image_id}` serves an image ONLY when its owning product satisfies the unified buyer visibility predicate, with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` so takedowns/suspensions take effect immediately.
+  - Protected owner/admin preview routes (`GET /api/v1/supplier/products/{product_id}/images/{image_id}/content` and `GET /api/v1/admin/products/{product_id}/images/{image_id}/content`) serve previews using JWT authentication (`Cache-Control: private, no-store`).
 
 ### F. Admin Catalog & Category Controls
-- Admin overview (`GET /api/v1/admin/products`) across all vendors with KPIs (total/active/inactive/low-stock/out-of-stock/categories), search/status filters, and Activate/Suspend moderation (`PATCH /api/v1/admin/products/{product_id}/status`).
-- Full category & subcategory creation and active/inactive administration (`GET/POST/PUT /api/v1/admin/categories`).
+- Admin overview (`GET /api/v1/admin/products`) across all vendors with live counts (total, active, supplier-inactive, admin-suspended, out-of-stock, categories) and `PATCH /api/v1/admin/products/{product_id}/status` (`is_suspended`, `reason`).
+- Full category & subcategory creation and activation management (`GET/POST/PUT /api/v1/admin/categories`).
 
 ---
 
@@ -52,86 +60,49 @@
 | `GET` | `/api/v1/supplier/products` | `SUPPLIER` | List own products with search, status, stock filters, pagination |
 | `POST` | `/api/v1/supplier/products` | `SUPPLIER` | Create product + inventory + optional bulk pricing tiers |
 | `GET` | `/api/v1/supplier/products/{product_id}` | `SUPPLIER` (owner) | View own product detail (`403` for other suppliers) |
-| `PUT` | `/api/v1/supplier/products/{product_id}` | `SUPPLIER` (owner) | Edit own product details |
+| `PUT` | `/api/v1/supplier/products/{product_id}` | `SUPPLIER` (owner) | Atomic update of details, inventory & tiers (`403` on admin-suspended reactivation) |
 | `DELETE` | `/api/v1/supplier/products/{product_id}` | `SUPPLIER` (owner) | Deactivate own product (hides from buyers) |
 | `PUT` | `/api/v1/supplier/products/{product_id}/pricing-tiers` | `SUPPLIER` (owner) | Replace bulk pricing tiers with non-overlap validation |
 | `PUT` | `/api/v1/supplier/products/{product_id}/inventory` | `SUPPLIER` (owner) | Update available quantity & low-stock threshold |
 | `GET` | `/api/v1/supplier/inventory` | `SUPPLIER` | Supplier inventory KPIs & filterable stock list |
-| `POST` | `/api/v1/supplier/products/{product_id}/images` | `SUPPLIER` (owner) | Upload validated JPEG/PNG/WEBP product image |
+| `POST` | `/api/v1/supplier/products/{product_id}/images` | `SUPPLIER` (owner) | Upload validated, re-encoded JPEG/PNG/WEBP product image |
+| `GET` | `/api/v1/supplier/products/{product_id}/images/{image_id}/content` | `SUPPLIER` (owner) | Protected owner-only image preview (`private, no-store`) |
 | `DELETE` | `/api/v1/supplier/products/{product_id}/images/{image_id}` | `SUPPLIER` (owner) | Delete own product image & stored file |
-| `GET` | `/api/v1/marketplace/products` | Authenticated | Browse/search/filter/paginate active in-stock products |
-| `GET` | `/api/v1/marketplace/products/{product_id}` | Authenticated | View active in-stock product detail |
+| `GET` | `/api/v1/marketplace/products` | Authenticated | Browse/search/filter/paginate buyer-visible products |
+| `GET` | `/api/v1/marketplace/products/{product_id}` | Authenticated | View buyer-visible product detail |
 | `POST` | `/api/v1/marketplace/products/{product_id}/calculate-price` | Authenticated | Exact backend `Decimal` PKR bulk price quote |
-| `GET` | `/api/v1/marketplace/suppliers` | Authenticated | Public supplier summary list for filtering |
-| `GET` | `/api/v1/marketplace/suppliers/{supplier_id}` | Authenticated | Public-safe supplier storefront & active catalog |
-| `GET` | `/api/v1/marketplace/images/{image_id}` | Public (UUID-scoped) | Path-safe image streaming with `nosniff` header |
+| `GET` | `/api/v1/marketplace/suppliers` | Authenticated | Public supplier summary list with unified visible counts |
+| `GET` | `/api/v1/marketplace/suppliers/{supplier_id}` | Authenticated | Public-safe supplier storefront & visible catalog |
+| `GET` | `/api/v1/marketplace/images/{image_id}` | Buyer-visible listings | Path-safe image streaming enforcing takedowns (`no-store`) |
 | `GET` | `/api/v1/admin/products` | `ADMIN` | Multi-vendor product catalog overview & metrics |
-| `PATCH` | `/api/v1/admin/products/{product_id}/status` | `ADMIN` | Suspend or activate any product listing |
+| `PATCH` | `/api/v1/admin/products/{product_id}/status` | `ADMIN` | Admin moderation suspend / lift suspension (`is_suspended`, `reason`) |
+| `GET` | `/api/v1/admin/products/{product_id}/images/{image_id}/content` | `ADMIN` | Protected admin-only image preview (`private, no-store`) |
 | `GET` | `/api/v1/admin/categories` | `ADMIN` | List all categories (including inactive) |
 | `POST` | `/api/v1/admin/categories` | `ADMIN` | Create top-level category or subcategory |
 | `PUT` | `/api/v1/admin/categories/{category_id}` | `ADMIN` | Edit or toggle category/subcategory |
-
-*(All Stage 1 authentication, profile, and dashboard endpoints remain intact and regression-tested.)*
 
 ---
 
 ## 3. Database Changes & Migrations
 
-- **New Alembic Revision:** [`0002_stage2_marketplace`](../backend/alembic/versions/0002_stage2_marketplace.py) (revises `0001_stage1_foundation`, now `head`).
-- **New Tables:**
-  1. `categories` (`id`, `name`, `slug` UNIQUE, `parent_id` FK `categories.id`, `description`, `is_active`, unique `(parent_id, name)`). Seeded with 4 top-level categories + 9 subcategories.
-  2. `products` (`id`, `supplier_id` FK `supplier_profiles.id`, `category_id` FK `categories.id`, `subcategory_id` FK `categories.id`, `sku`, `name`, `description`, `unit_of_measure`, `currency = 'PKR'`, `base_price_pkr NUMERIC(12,2) > 0`, `min_order_quantity >= 1`, `is_active`, unique `(supplier_id, sku)`).
-  3. `inventory_records` (`id`, `product_id` UNIQUE FK `products.id`, `available_quantity >= 0`, `reserved_quantity >= 0`, `low_stock_threshold >= 0`).
-  4. `product_pricing_tiers` (`id`, `product_id` FK `products.id`, `min_quantity >= 1`, `max_quantity >= min_quantity`, `unit_price_pkr NUMERIC(12,2) > 0`, unique `(product_id, min_quantity)`).
-  5. `product_images` (`id`, `product_id` FK `products.id`, `storage_filename` UNIQUE, `original_filename`, `content_type`, `file_size_bytes > 0`, `is_primary`, `sort_order`).
-- **Verification:** Verified full `upgrade head → downgrade base → upgrade head → current` on both local `b2b_ai_marketplace_test` and GitHub Actions CI PostgreSQL (`0002_stage2_marketplace (head)`), plus upgraded local `b2b_ai_marketplace_dev`.
+- **Revision 1 (Stage 2 base):** [`0002_stage2_marketplace`](../backend/alembic/versions/0002_stage2_marketplace.py) — adds `categories` (seeded), `products`, `inventory_records`, `product_pricing_tiers`, `product_images`.
+- **Revision 2 (Codex review fixes):** [`0003_stage2_moderation`](../backend/alembic/versions/0003_stage2_moderation_and_invariants.py) — adds `products.is_admin_suspended` (indexed boolean, default `false`), `products.admin_suspension_reason` (`TEXT`), `uq_product_images_product_sort_order`, and partial unique index `ix_product_images_one_primary_per_product` (`WHERE is_primary IS TRUE`).
+- **Verification:** Full `upgrade head → downgrade base → upgrade head → current` verified on both local `b2b_ai_marketplace_test` and GitHub Actions CI PostgreSQL (`0003_stage2_moderation (head)`).
 
 ---
 
-## 4. Frontend Pages Implemented
+## 4. Frontend Pages & Components
 
-- **Buyer:**
-  - [`MarketplaceCatalogPage.tsx`](../frontend/src/pages/MarketplaceCatalogPage.tsx) (`/marketplace`) — Search, category/subcategory, supplier, PKR min/max price, sort, and pagination.
-  - [`ProductDetailPage.tsx`](../frontend/src/pages/ProductDetailPage.tsx) (`/marketplace/products/:productId`) — Image gallery, pricing tiers table, interactive quantity selector wired live to backend exact PKR calculator.
-  - [`SupplierStorefrontPage.tsx`](../frontend/src/pages/SupplierStorefrontPage.tsx) (`/marketplace/suppliers/:supplierId`) — Public supplier profile and active products.
-- **Supplier:**
-  - [`SupplierProductsPage.tsx`](../frontend/src/pages/SupplierProductsPage.tsx) (`/supplier/products`) — Supplier product listing, search/status/stock filters, edit & deactivate/reactivate actions.
-  - [`SupplierProductFormPage.tsx`](../frontend/src/pages/SupplierProductFormPage.tsx) (`/supplier/products/new`, `/supplier/products/:productId/edit`) — Unified Add/Edit product form, bulk pricing tier editor, inventory controls, and image upload/delete manager.
-  - [`SupplierInventoryPage.tsx`](../frontend/src/pages/SupplierInventoryPage.tsx) (`/supplier/inventory`) — Real-time inventory KPIs, low-stock/out-of-stock filters, and inline stock & threshold editor.
-- **Admin:**
-  - [`AdminCatalogPage.tsx`](../frontend/src/pages/AdminCatalogPage.tsx) (`/admin/catalog`) — Multi-vendor products moderation & category/subcategory administration.
-- **Updated Navigation & Dashboards:** `Navbar.tsx`, `DashboardLayout.tsx`, `BuyerDashboardPage.tsx`, `SupplierDashboardPage.tsx`, and `App.tsx`.
+- **Buyer:** `MarketplaceCatalogPage.tsx`, `ProductDetailPage.tsx`, `SupplierStorefrontPage.tsx`.
+- **Supplier:** `SupplierProductsPage.tsx` (shows `"Suspended by Admin"` & locks Reactivate), `SupplierProductFormPage.tsx` (atomic single-PUT edits, safe image upload retry without duplicate creation), `SupplierInventoryPage.tsx`.
+- **Admin:** `AdminCatalogPage.tsx` (Suspend / Lift Suspension controls, suspended count KPI & filter, category management).
+- **Shared Component:** [`AuthenticatedImage.tsx`](../frontend/src/components/AuthenticatedImage.tsx) for JWT-protected supplier image previews.
 
 ---
 
 ## 5. Files Changed in Stage 2
 
-No pre-existing uncommitted files existed on `main` prior to branching `stage2-marketplace`. All changes below belong strictly to Stage 2:
-
-- **Created (24 files):**
-  - `backend/alembic/versions/0002_stage2_marketplace.py`
-  - `backend/app/core/uploads.py`
-  - `backend/app/models/{category,product,inventory,pricing_tier,product_image}.py`
-  - `backend/app/schemas/marketplace.py`
-  - `backend/app/services/marketplace_service.py`
-  - `backend/app/api/v1/{categories,marketplace}.py`
-  - `backend/tests/test_stage2_marketplace.py`
-  - `frontend/src/types/marketplace.ts`, `frontend/src/lib/format.ts`
-  - `frontend/src/pages/{MarketplaceCatalogPage,ProductDetailPage,SupplierStorefrontPage,SupplierProductsPage,SupplierProductFormPage,SupplierInventoryPage,AdminCatalogPage}.tsx`
-  - `frontend/src/__tests__/Stage2Marketplace.test.tsx`
-  - `tests/e2e/stage2.spec.ts`
-  - `docs/STAGE2_COMPLETION_REPORT.md`
-- **Modified (21 files):**
-  - `.env.example`, `.gitignore`, `.github/workflows/ci.yml`
-  - `backend/requirements.txt`, `backend/alembic/env.py`, `backend/app/main.py`
-  - `backend/app/core/{config,validation}.py`
-  - `backend/app/models/{__init__,supplier_profile}.py`
-  - `backend/app/services/profile_service.py`
-  - `backend/app/api/v1/{admin,router,supplier}.py`
-  - `backend/tests/conftest.py`
-  - `frontend/src/{App.tsx,lib/api.ts}`
-  - `frontend/src/components/{DashboardLayout,Navbar}.tsx`
-  - `frontend/src/pages/{BuyerDashboardPage,SupplierDashboardPage}.tsx`
+See commit log on `stage2-marketplace` (`b7689ab`, `bc37fee`, `6ab8083`) and [`docs/STAGE2_FIX_REPORT.md`](STAGE2_FIX_REPORT.md) for the complete file-by-file breakdown. Pre-existing untracked review report [`docs/STAGE2_CODEX_REVIEW.md`](STAGE2_CODEX_REVIEW.md) was preserved untouched.
 
 ---
 
@@ -140,28 +111,31 @@ No pre-existing uncommitted files existed on `main` prior to branching `stage2-m
 ### Local Execution (Dedicated Test DB `b2b_ai_marketplace_test` Only)
 | Suite | Exact Command | Result |
 | --- | --- | --- |
-| **Alembic Migrations** | `cd backend && $env:DATABASE_URL=$testDbUrl; .\.venv\Scripts\alembic.exe upgrade head && alembic downgrade base && alembic upgrade head && alembic current` | **PASS** (`0002_stage2_marketplace (head)`) |
-| **Backend Pytest (Stage 1 + Stage 2)** | `cd backend && .\.venv\Scripts\pytest.exe -v` | **28 passed, 0 failed** (8.33s) |
-| **Frontend Vitest (Stage 1 + Stage 2)** | `cd frontend && npm test` | **9 passed, 0 failed** across 3 files (6.57s) |
-| **Frontend Production Build** | `cd frontend && npm run build` | **PASS** (`tsc -b && vite build`, 0 errors, 4.42s) |
-| **Playwright Chrome E2E (Stage 1 + Stage 2)** | `cd tests/e2e && PLAYWRIGHT_CHANNEL=chrome npx playwright test --workers=1` | **3 passed, 0 failed** (8.3s; test DB & temp uploads cleaned afterward) |
+| **Alembic Migrations** | `cd backend && $env:DATABASE_URL=$testDbUrl; .\.venv\Scripts\alembic.exe upgrade head && alembic downgrade base && alembic upgrade head && alembic current` | **PASS** (`0003_stage2_moderation (head)`) |
+| **Backend Pytest (Stage 1 + Stage 2 + Codex Fixes)** | `cd backend && .\.venv\Scripts\pytest.exe -v` | **38 passed, 0 failed** (21.87s) |
+| **Frontend Vitest (Stage 1 + Stage 2 + Codex Fixes)** | `cd frontend && npm test` | **11 passed, 0 failed** across 3 files (9.62s) |
+| **Frontend Production Build** | `cd frontend && npm run build` | **PASS** (`tsc -b && vite build`, 0 errors, 6.07s) |
+| **Playwright Chrome E2E (Stage 1 + Stage 2)** | `cd tests/e2e && PLAYWRIGHT_CHANNEL=chrome npx playwright test --workers=1` | **3 passed, 0 failed** (11.9s; test DB & temp uploads cleaned afterward) |
 
 ### GitHub Actions CI Verification (Temporary CI PostgreSQL Containers)
-- **CI Run URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/44824405556` (Run ID `44824405556`, Commit `b7689ab580fc86fc39dde78f0b77ba69b0abab61`)
-- **Overall Result:** **SUCCESS (40 / 40 automated tests passed, 0 failures, 0 skipped)**
-  - **Frontend Vitest & Production Build** (`ID 136593192133`, 30s): Vitest **9 passed (3 files)**; `tsc -b && vite build` → `✓ built in 3.56s`.
-  - **Backend Migrations & Pytest** (`ID 136593192533`, 47s): Alembic round-trip `0002_stage2_marketplace (head)`; Pytest **28 passed (7.75s)**.
-  - **End-to-End Playwright Browser Tests** (`ID 136593592834`, 7m 10s): Playwright Chromium against live FastAPI + Vite + CI PostgreSQL → **3 passed (6.8s)**.
+- **Verified Code Commit:** `6ab8083678c12bae0d8011e45dc41efd32a45ee2`
+- **Pull Request CI Run URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/44828855904` (**SUCCESS**)
+- **Push CI Run URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/44828846132` (**SUCCESS**)
+  - **Backend Migrations & Pytest** (`ID 136608281520`, 54s): Alembic `0003_stage2_moderation (head)`; Pytest **38 passed (14.77s)**.
+  - **Frontend Vitest & Production Build** (`ID 136608282063`, 25s): Vitest **11 passed (3 files)**; `tsc -b && vite build` → `✓ built in 3.25s`.
+  - **End-to-End Playwright Browser Tests** (`ID 136608717147`, 1m 27s): Playwright Chromium → **3 passed (7.0s)** with zero logging errors.
+- **Total Automated Tests Passed in CI:** **52 / 52** (38 Pytest + 11 Vitest + 3 Playwright E2E) + Alembic round-trip + TypeScript production build.
 
 ---
 
 ## 7. Security Checks
 
-- **Cross-Supplier Ownership Isolation:** Tested and verified (`403 Forbidden`) across GET, PUT, DELETE, pricing tiers, inventory updates, and image uploads.
-- **Image Upload Hardening:** Strictly restricted to `JPEG`/`PNG`/`WEBP` up to `5 MB`; validated via Pillow binary decoding and MIME match; SVG/PHP/fake binaries rejected (`400`); oversized files rejected (`413`); stored under server-generated UUID filenames inside `UPLOAD_DIR` and served only by UUID with `X-Content-Type-Options: nosniff`.
-- **Decimal Financial Safety & Stock Guards:** All PKR pricing calculations happen on the backend using Python `Decimal` (`NUMERIC(12,2)` in PostgreSQL). Negative prices, overlapping tiers, negative stock (enforced at both Pydantic and PostgreSQL `CHECK` constraint level), and quantities exceeding available stock are rejected.
-- **Validation Error & Log Hardening:** Tightened `backend/app/core/validation.py` to sanitize `loc` segments to safe identifier tokens and updated `backend/app/main.py` to log route templates rather than raw request paths (addressing the Stage 1 final review validation-location note).
-- **Repository Hygiene & Privacy:** Verified `huzaifa123678/b2b-ai-marketplace` remains **`PRIVATE`** (`isPrivate: true`). Confirmed zero `.env`, PDF, or credential files staged or committed.
+- Admin moderation bypass closed (DB column separation + backend `403` guard + frontend UI lock).
+- Unified buyer visibility enforced across catalog, detail, quotes, storefronts, supplier counts, and public image delivery (`Cache-Control: no-store`).
+- Image uploads fully decoded, dimension/pixel/frame bounded, re-encoded cleanly, and serialized under PostgreSQL `FOR UPDATE` locks + unique constraints.
+- Validation error sanitizer (`backend/app/core/validation.py`) now enforces a strict allowlist of known API schema locations (`ALLOWED_LOC_SEGMENTS`), masking arbitrary client-supplied keys to `"unknown_field"` in both HTTP `422` responses and route-template warning logs.
+- Log redaction filter (`backend/app/core/logging_config.py`) now redacts single- and double-quoted credentials containing whitespace as well as Bearer tokens, while preserving `uvicorn.access` tuple formatting.
+- Verified `huzaifa123678/b2b-ai-marketplace` remains **`PRIVATE`** (`isPrivate: true`), zero `.env` or PDF files tracked.
 
 ---
 
@@ -169,38 +143,31 @@ No pre-existing uncommitted files existed on `main` prior to branching `stage2-m
 
 - **Absolute Local Repository Path:** `C:\Users\Huzai\OneDrive\Desktop\b2b-ai-marketplace`
 - **GitHub Repository URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace` (**PRIVATE**)
-- **Feature Branch:** `stage2-marketplace` (branched from `main` at `5dd8ae901d6c6eda5ae2722fd033f57a3a0df9af`)
-- **Stage 2 Implementation Commit:** `b7689ab580fc86fc39dde78f0b77ba69b0abab61`
-- **Verified CI Run URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/44824405556` (**SUCCESS**)
-- **Pull Request URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace/pull/1` (`stage2-marketplace` → `main`, **OPEN / UNMERGED** awaiting Codex review and owner approval)
+- **Feature Branch:** `stage2-marketplace` (from `main` at `5dd8ae901d6c6eda5ae2722fd033f57a3a0df9af`)
+- **Stage 2 Fix Implementation Commit:** `6ab8083678c12bae0d8011e45dc41efd32a45ee2`
+- **Verified CI Runs:** PR Run `44828855904` & Push Run `44828846132` (**SUCCESS**)
+- **Pull Request URL:** `https://github.com/huzaifa123678/b2b-ai-marketplace/pull/1` (`stage2-marketplace` → `main`, **OPEN / UNMERGED**)
 
 ---
 
 ## 9. Known Limitations
 
-- **Stage 3–5 Scope Deferred Intentionally:** RFQs, supplier quotations, order placement/tracking (including decrementing `reserved_quantity`), payments, notifications, and AI search/matching belong to Stages 3–5 and were intentionally not started.
-- **Image Storage Backend:** Product images are stored on validated local filesystem (`UPLOAD_DIR`) for local dev/CI; optional cloud object storage (e.g., Cloudinary/S3) can be plugged into `backend/app/core/uploads.py` in later deployment hardening.
-- **Stage 1 Residual Hardening Observations:** Items documented in `docs/STAGE1_FINAL_REVIEW.md` outside Stage 2 scope (placeholder JWT key rejection, application-level login throttling, frontend logout revocation error surfacing) remain tracked for dedicated hardening.
+- Stage 3–5 scope (RFQs, quotations, order placement/tracking, payments, notifications, AI features) intentionally deferred.
+- Shared/public deployment hardening items tracked in Stage 1 final review (placeholder `JWT_SECRET_KEY` startup rejection, application-layer login throttling, surfacing logout revocation failures in `AuthContext.tsx`, explicit local bootstrap env guard, and DB server/name identity verification in `conftest.py`) remain documented as pre-deployment hardening items.
 
 ---
 
 ## 10. Exact Instructions for Running the Marketplace Locally
 
-### 1. Apply Database Migrations & Start Backend API
 ```powershell
+# Terminal 1 — Backend API
 cd C:\Users\Huzai\OneDrive\Desktop\b2b-ai-marketplace\backend
 .\.venv\Scripts\alembic.exe upgrade head
 .\.venv\Scripts\uvicorn.exe app.main:app --reload --host 127.0.0.1 --port 8000
-```
 
-### 2. Start Frontend Development Server
-```powershell
+# Terminal 2 — Frontend Dev Server
 cd C:\Users\Huzai\OneDrive\Desktop\b2b-ai-marketplace\frontend
 npm run dev
 ```
 
-### 3. Access the Application
-- Open `http://127.0.0.1:5173` (or `http://localhost:5173`).
-- Register a **Supplier** → open **My Products** (`/supplier/products`) → **Add New Product** (set PKR price, stock, bulk tiers, upload JPEG/PNG/WEBP image) → manage stock in **Inventory Manager** (`/supplier/inventory`).
-- Register a **Buyer** → open **Marketplace Catalog** (`/marketplace`) → search/filter products → open any product to calculate live backend PKR bulk pricing and inspect the Supplier Storefront.
-- Log in as a bootstrapped **Admin** → open **Products & Categories** (`/admin/catalog`) to moderate listings and manage categories.
+Open `http://127.0.0.1:5173`.
