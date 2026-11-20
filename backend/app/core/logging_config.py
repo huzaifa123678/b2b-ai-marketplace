@@ -1,7 +1,9 @@
 """Safe application logging setup that scrubs credentials, escaped JSON strings, and bearer tokens."""
 
+from collections.abc import Mapping
 import logging
 import re
+from typing import Any
 
 _SENSITIVE_KEYS = (
     r"password|passwd|passphrase|access_token|refresh_token|"
@@ -9,33 +11,34 @@ _SENSITIVE_KEYS = (
 )
 
 _SENSITIVE_KEY_EXACT_RE = re.compile(rf"^(?:{_SENSITIVE_KEYS})$", re.IGNORECASE)
+_ANSI_SGR = r"(?:\x1b\[[0-9;]*m)*"
 
 _REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # Escape-aware double-quoted values for sensitive keys (handles \", \\, whitespace, JSON)
+    # Escape-aware double-quoted values for sensitive keys (handles \", \\, whitespace, ANSI, JSON)
     (
         re.compile(
-            rf'((?:["\']?(?:{_SENSITIVE_KEYS})["\']?)\s*[:=]\s*)"(?:\\.|[^"\\])*"',
-            re.IGNORECASE,
+            rf'((?:["\']?(?:{_SENSITIVE_KEYS})["\']?){_ANSI_SGR}\s*[:=]\s*{_ANSI_SGR})"(?:\\.|[^"\\])*"',
+            re.IGNORECASE | re.DOTALL,
         ),
         r'\1"[REDACTED]"',
     ),
-    # Escape-aware single-quoted values for sensitive keys (handles \', \\, whitespace)
+    # Escape-aware single-quoted values for sensitive keys (handles \', \\, whitespace, ANSI)
     (
         re.compile(
-            rf"((?:[\"']?(?:{_SENSITIVE_KEYS})[\"']?)\s*[:=]\s*)'(?:\\.|[^'\\])*'",
-            re.IGNORECASE,
+            rf"((?:[\"']?(?:{_SENSITIVE_KEYS})[\"']?){_ANSI_SGR}\s*[:=]\s*{_ANSI_SGR})'(?:\\.|[^'\\])*'",
+            re.IGNORECASE | re.DOTALL,
         ),
         r"\1'[REDACTED]'",
     ),
     # Bearer JWT or opaque bearer tokens (inside quotes or unquoted)
     (
-        re.compile(r"(Bearer\s+)[^\s\"',}\]]+", re.IGNORECASE),
+        re.compile(rf"(Bearer\s+{_ANSI_SGR})[^\s\"',}}\]]+", re.IGNORECASE),
         r"\1[REDACTED]",
     ),
     # Unquoted values for sensitive keys
     (
         re.compile(
-            rf'((?:["\']?(?:{_SENSITIVE_KEYS})["\']?)\s*[:=]\s*)([^\s"\',}}\]]+)',
+            rf'((?:["\']?(?:{_SENSITIVE_KEYS})["\']?){_ANSI_SGR}\s*[:=]\s*{_ANSI_SGR})([^\s"\',}}\]]+)',
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
@@ -50,43 +53,74 @@ def redact_sensitive_text(text: str) -> str:
     return redacted
 
 
+def _scrub_mapping_args(args: Mapping[Any, Any]) -> dict[Any, Any]:
+    return {
+        k: (
+            "[REDACTED]"
+            if _SENSITIVE_KEY_EXACT_RE.match(str(k))
+            else (redact_sensitive_text(v) if isinstance(v, str) else v)
+        )
+        for k, v in args.items()
+    }
+
+
+def _render_template(template: Any, args: Any) -> str:
+    text = str(template)
+    if args:
+        return text % args
+    return text
+
+
+def _is_uvicorn_access_record(record: logging.LogRecord) -> bool:
+    """Return True only for standard 5-tuple uvicorn.access records whose AccessFormatter unpacks args."""
+    return (
+        record.name == "uvicorn.access"
+        and isinstance(record.args, tuple)
+        and len(record.args) == 5
+        and isinstance(record.msg, str)
+        and redact_sensitive_text(record.msg) == record.msg
+    )
+
+
 class SensitiveDataFilter(logging.Filter):
-    """Logging filter that redacts credentials and bearer tokens while preserving formatter templates."""
+    """Logging filter that renders and redacts credentials while keeping Uvicorn formatters safe."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        # Preserve tuple/dict args shape for Uvicorn loggers so AccessFormatter & DefaultFormatter
-        # (including `color_message`) stay synchronized without `%s` placeholder corruption.
-        if record.name.startswith("uvicorn"):
-            if isinstance(record.args, tuple):
-                record.args = tuple(
-                    redact_sensitive_text(arg) if isinstance(arg, str) else arg
-                    for arg in record.args
-                )
-            elif isinstance(record.args, dict):
-                record.args = {
-                    k: (
-                        "[REDACTED]"
-                        if _SENSITIVE_KEY_EXACT_RE.match(str(k))
-                        else (redact_sensitive_text(v) if isinstance(v, str) else v)
-                    )
-                    for k, v in record.args.items()
-                }
-            if isinstance(record.msg, str):
-                record.msg = redact_sensitive_text(record.msg)
-            color_msg = getattr(record, "color_message", None)
-            if isinstance(color_msg, str):
-                record.color_message = redact_sensitive_text(color_msg)
+        # Preserve the 5-tuple args shape required by Uvicorn's AccessFormatter while scrubbing
+        # each string element (e.g. query parameters containing tokens or passwords).
+        if _is_uvicorn_access_record(record):
+            record.args = tuple(
+                redact_sensitive_text(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+            color_msg = record.__dict__.get("color_message")
+            if isinstance(color_msg, str) and redact_sensitive_text(color_msg) != color_msg:
+                record.color_message = record.msg
             return True
 
+        original_args = record.args
+        render_args = (
+            _scrub_mapping_args(original_args)
+            if isinstance(original_args, Mapping)
+            else original_args
+        )
+
         try:
-            rendered = record.getMessage()
+            rendered_msg = _render_template(record.msg, render_args)
         except Exception:
-            rendered = str(record.msg)
-        scrubbed = redact_sensitive_text(rendered)
-        record.msg = scrubbed
+            rendered_msg = str(record.msg)
+        scrubbed_msg = redact_sensitive_text(rendered_msg)
+
+        if "color_message" in record.__dict__ and isinstance(record.__dict__["color_message"], str):
+            try:
+                rendered_color = _render_template(record.__dict__["color_message"], render_args)
+                scrubbed_color = redact_sensitive_text(rendered_color)
+            except Exception:
+                scrubbed_color = scrubbed_msg
+            record.color_message = scrubbed_color
+
+        record.msg = scrubbed_msg
         record.args = ()
-        if hasattr(record, "color_message"):
-            record.color_message = scrubbed
         return True
 
 

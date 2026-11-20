@@ -349,3 +349,113 @@ def test_postgres_exclusion_constraint_blocks_overlapping_tiers_at_database_leve
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+def test_uvicorn_error_formatter_redacts_ansi_and_never_leaks_to_fallback_stderr(
+    capsys,
+) -> None:
+    """Uvicorn DefaultFormatter must never leak secrets via ANSI color_message or fallback handleError."""
+    from io import StringIO
+    from uvicorn.logging import DefaultFormatter
+
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(DefaultFormatter(fmt="%(levelprefix)s %(message)s", use_colors=True))
+    handler.addFilter(SensitiveDataFilter())
+
+    # 1. Valid record with ANSI styling around a separate password argument
+    secret_encoded = json.dumps('AnsiStart"AnsiTail\\end%s')
+    rec_ok = logging.LogRecord(
+        name="uvicorn.error",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg='Auth {"password": %s} status=%d',
+        args=(secret_encoded, 401),
+        exc_info=None,
+    )
+    rec_ok.color_message = 'Auth {"password": \x1b[1m%s\x1b[0m} status=\x1b[31m%d\x1b[0m'
+    handler.handle(rec_ok)
+
+    # 2. Malformed format string with secret positional argument must NEVER fall back to printing raw args
+    rec_bad = logging.LogRecord(
+        name="uvicorn.error",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=2,
+        msg='Broken status=%d {"password": %s}',
+        args=("not-an-int", '"FallbackLeakSecret99"'),
+        exc_info=None,
+    )
+    rec_bad.color_message = rec_bad.msg
+    handler.handle(rec_bad)
+
+    # 3. Idempotent double filtering with literal %s must not raise formatting errors
+    rec_double = logging.LogRecord(
+        name="uvicorn.error",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=3,
+        msg="Literal %%s user=%(user)s sent %(password)s",
+        args={"user": "alice", "password": "DictSecretValue77"},
+        exc_info=None,
+    )
+    rec_double.color_message = rec_double.msg
+    SensitiveDataFilter().filter(rec_double)
+    handler.handle(rec_double)
+
+    captured_err = capsys.readouterr().err
+    logged = stream.getvalue()
+
+    assert captured_err == ""
+    assert "401" in logged
+    assert "[REDACTED]" in logged
+    assert "AnsiStart" not in logged and "AnsiTail" not in logged
+    assert "FallbackLeakSecret99" not in logged and "FallbackLeakSecret99" not in captured_err
+    assert "DictSecretValue77" not in logged
+    assert "alice" in logged
+
+
+def test_uvicorn_access_formatter_preserves_tuple_shape_and_redacts_query_secrets(
+    capsys,
+) -> None:
+    """Uvicorn AccessFormatter requires a 5-tuple args shape and must redact sensitive query params."""
+    from io import StringIO
+    from uvicorn.logging import AccessFormatter
+
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(
+        AccessFormatter(
+            fmt='%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s',
+            use_colors=True,
+        )
+    )
+    handler.addFilter(SensitiveDataFilter())
+
+    record = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=(
+            "127.0.0.1:54321",
+            "GET",
+            "/api/v1/auth/login?password=QuerySecret99&token=QueryTok88",
+            "1.1",
+            401,
+        ),
+        exc_info=None,
+    )
+    handler.handle(record)
+
+    captured_err = capsys.readouterr().err
+    logged = stream.getvalue()
+
+    assert captured_err == ""
+    assert "127.0.0.1:54321" in logged
+    assert "401 Unauthorized" in logged
+    assert "[REDACTED]" in logged
+    assert "QuerySecret99" not in logged
+    assert "QueryTok88" not in logged
