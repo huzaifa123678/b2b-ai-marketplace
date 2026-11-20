@@ -400,11 +400,15 @@ export const api = {
       { method: "GET", auth: true }
     ),
 
-  adminToggleProductStatus: (productId: string, is_active: boolean) =>
+  adminToggleProductStatus: (
+    productId: string,
+    is_suspended: boolean,
+    reason?: string | null
+  ) =>
     apiRequest<ProductDetail>(`/admin/products/${productId}/status`, {
       method: "PATCH",
       auth: true,
-      body: JSON.stringify({ is_active }),
+      body: JSON.stringify({ is_suspended, reason: reason ?? null }),
     }),
 
   getAdminCategories: () =>

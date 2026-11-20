@@ -1,9 +1,10 @@
-"""Secure product image upload validation, storage, and path-safe retrieval."""
+"""Secure product image upload validation, full pixel decode, re-encoding, and path-safe storage."""
 
 from io import BytesIO
 from pathlib import Path
 import re
 from uuid import uuid4
+import warnings
 
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image, UnidentifiedImageError
@@ -23,6 +24,14 @@ ALLOWED_CONTENT_TYPES: set[str] = {
 }
 
 CHUNK_SIZE = 64 * 1024
+MAX_IMAGE_WIDTH = 4096
+MAX_IMAGE_HEIGHT = 4096
+MAX_IMAGE_PIXELS = 16_000_000
+MAX_IMAGE_FRAMES = 1
+
+# Guard Pillow globally against decompression bombs
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -40,11 +49,13 @@ def sanitize_display_filename(filename: str | None) -> str:
     return cleaned[:200] or "product-image"
 
 
-async def save_validated_product_image(upload: UploadFile) -> tuple[str, str, str, int]:
-    """Validate an uploaded image strictly by MIME, size, and Pillow image decoding.
+async def validate_and_reencode_product_image(
+    upload: UploadFile,
+) -> tuple[bytes, str, str, str]:
+    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode.
 
-    Returns (storage_filename, sanitized_original_name, canonical_content_type, size_bytes).
-    Never trusts client-provided filenames or extensions for filesystem paths.
+    Returns (reencoded_bytes, sanitized_original_name, canonical_content_type, safe_ext).
+    Converts truncated images and decompression bombs into HTTP 400 (never 500).
     """
     settings = get_settings()
     max_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
@@ -76,30 +87,94 @@ async def save_validated_product_image(upload: UploadFile) -> tuple[str, str, st
 
     raw_bytes = bytes(buffer)
 
-    # Verify actual image binary structure using Pillow (blocks SVG/HTML/JS/renamed executables)
     try:
-        with Image.open(BytesIO(raw_bytes)) as img:
-            detected_format = (img.format or "").upper()
-            img.verify()
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(raw_bytes)) as img:
+                detected_format = (img.format or "").upper()
+                if detected_format not in ALLOWED_IMAGE_FORMATS:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Unsupported image format. Only JPEG, PNG, and WEBP images are permitted.",
+                    )
+
+                canonical_mime, safe_ext = ALLOWED_IMAGE_FORMATS[detected_format]
+                if raw_content_type != canonical_mime:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Image Content-Type does not match actual image binary format.",
+                    )
+
+                width, height = img.size
+                if (
+                    width <= 0
+                    or height <= 0
+                    or width > MAX_IMAGE_WIDTH
+                    or height > MAX_IMAGE_HEIGHT
+                    or (width * height) > MAX_IMAGE_PIXELS
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"Image dimensions exceed maximum allowed limits "
+                            f"({MAX_IMAGE_WIDTH}x{MAX_IMAGE_HEIGHT}px / {MAX_IMAGE_PIXELS:,} pixels)."
+                        ),
+                    )
+
+                if getattr(img, "n_frames", 1) > MAX_IMAGE_FRAMES:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Animated or multi-frame images are not permitted.",
+                    )
+
+                # Fully decode pixels (catches truncated/corrupt payloads)
+                img.load()
+
+                # Re-encode into clean image bytes (strips metadata/EXIF/trailing payloads)
+                out = BytesIO()
+                if detected_format == "JPEG":
+                    clean_img = img.convert("RGB")
+                    clean_img.save(out, format="JPEG", quality=90, optimize=True)
+                elif detected_format == "PNG":
+                    clean_img = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+                    clean_img.save(out, format="PNG", optimize=True)
+                else:
+                    clean_img = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+                    clean_img.save(out, format="WEBP", quality=90)
+
+                reencoded_bytes = out.getvalue()
+    except HTTPException:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        UnidentifiedImageError,
+        OSError,
+        SyntaxError,
+        ValueError,
+        EOFError,
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is not a valid image.",
+            detail="Uploaded file is corrupted, truncated, or exceeds safe image decoding limits.",
         )
 
-    if detected_format not in ALLOWED_IMAGE_FORMATS:
+    if len(reencoded_bytes) > max_bytes:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported image format. Only JPEG, PNG, and WEBP images are permitted.",
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Processed image exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
         )
 
-    canonical_mime, safe_ext = ALLOWED_IMAGE_FORMATS[detected_format]
-    if raw_content_type != canonical_mime:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Image Content-Type does not match actual image binary format.",
-        )
+    return (
+        reencoded_bytes,
+        sanitize_display_filename(upload.filename),
+        canonical_mime,
+        safe_ext,
+    )
 
+
+def write_validated_image_bytes(image_bytes: bytes, safe_ext: str) -> str:
+    """Persist already-validated image bytes under a random UUID filename inside UPLOAD_DIR."""
     storage_filename = f"{uuid4().hex}{safe_ext}"
     upload_dir = get_upload_dir()
     target_path = (upload_dir / storage_filename).resolve()
@@ -110,13 +185,8 @@ async def save_validated_product_image(upload: UploadFile) -> tuple[str, str, st
             detail="Invalid storage target path.",
         )
 
-    target_path.write_bytes(raw_bytes)
-    return (
-        storage_filename,
-        sanitize_display_filename(upload.filename),
-        canonical_mime,
-        len(raw_bytes),
-    )
+    target_path.write_bytes(image_bytes)
+    return storage_filename
 
 
 def resolve_stored_image_path(storage_filename: str) -> Path:

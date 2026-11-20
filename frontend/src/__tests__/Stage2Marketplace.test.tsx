@@ -46,6 +46,8 @@ const sampleProduct = {
   lowest_unit_price_pkr: "22000.00",
   min_order_quantity: 1,
   is_active: true,
+  is_admin_suspended: false,
+  admin_suspension_reason: null,
   inventory: {
     available_quantity: 150,
     reserved_quantity: 0,
@@ -310,5 +312,126 @@ describe("Stage 2 Marketplace & Inventory UI workflows", () => {
           String(u).includes("/inventory") && i?.method === "PUT"
       )
     ).toBe(true);
+  });
+
+  it("hides Reactivate button and displays Suspended by Admin for admin-moderated listings", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "supplier-token");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "s1",
+          email: "sales@techsource.com",
+          full_name: "Bilal Ahmed",
+          role: "SUPPLIER",
+          is_active: true,
+          created_at: "2026-11-21T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.includes("/supplier/products")) {
+        return mockJsonResponse({
+          items: [
+            {
+              ...sampleProduct,
+              is_active: true,
+              is_admin_suspended: true,
+              admin_suspension_reason: "Compliance review",
+            },
+          ],
+          total: 1,
+          page: 1,
+          page_size: 30,
+          total_pages: 1,
+        });
+      }
+      return mockJsonResponse({ detail: "Not found" }, 404);
+    });
+
+    renderApp(["/supplier/products"]);
+
+    expect(
+      await screen.findByText("Suspended by Admin")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Locked by Admin")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Reactivate/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it("submits product details, stock, and pricing tiers in one atomic PUT on edit", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "supplier-token");
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/auth/me")) {
+          return mockJsonResponse({
+            id: "s1",
+            email: "sales@techsource.com",
+            full_name: "Bilal Ahmed",
+            role: "SUPPLIER",
+            is_active: true,
+            created_at: "2026-11-21T00:00:00Z",
+            last_login_at: null,
+          });
+        }
+        if (url.endsWith("/categories")) {
+          return mockJsonResponse([
+            {
+              id: sampleProduct.category_id,
+              name: "Electronics & IT",
+              slug: "electronics-it",
+              parent_id: null,
+              description: null,
+              is_active: true,
+              subcategories: [
+                {
+                  id: sampleProduct.subcategory_id,
+                  name: "Business Laptops",
+                  slug: "business-laptops",
+                  parent_id: sampleProduct.category_id,
+                  description: null,
+                  is_active: true,
+                },
+              ],
+            },
+          ]);
+        }
+        if (url.endsWith(`/supplier/products/${sampleProduct.id}`)) {
+          if (init?.method === "PUT") {
+            return mockJsonResponse({
+              ...sampleProduct,
+              name: "Atomic Updated Laptop",
+            });
+          }
+          return mockJsonResponse(sampleProduct);
+        }
+        return mockJsonResponse({ detail: "Not found" }, 404);
+      });
+
+    const user = userEvent.setup();
+    renderApp([`/supplier/products/${sampleProduct.id}/edit`]);
+
+    const nameInput = await screen.findByLabelText(/Product Name/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Atomic Updated Laptop");
+
+    await user.click(
+      screen.getByRole("button", { name: /Save Product Changes/i })
+    );
+
+    expect(
+      await screen.findByText(/saved atomically to PostgreSQL/i)
+    ).toBeInTheDocument();
+
+    const putCalls = fetchMock.mock.calls.filter(
+      ([, init]) => init?.method === "PUT"
+    );
+    expect(putCalls).toHaveLength(1);
+    const sentBody = JSON.parse(String(putCalls[0][1]?.body));
+    expect(sentBody.name).toBe("Atomic Updated Laptop");
+    expect(sentBody.available_quantity).toBe(150);
+    expect(Array.isArray(sentBody.pricing_tiers)).toBe(true);
   });
 });

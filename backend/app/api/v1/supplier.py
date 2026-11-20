@@ -3,9 +3,11 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
+from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
 from app.models import RoleName, User
 from app.schemas.marketplace import (
@@ -181,6 +183,28 @@ async def upload_product_image(
     db: Session = Depends(get_db),
 ) -> ProductImageResponse:
     return await marketplace_service.upload_supplier_product_image(db, current_user, product_id, file)
+
+
+@router.get("/products/{product_id}/images/{image_id}/content")
+def preview_own_product_image(
+    product_id: UUID,
+    image_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Protected owner-only image preview (works even when listing is inactive, OOS, or suspended)."""
+    image = marketplace_service.get_supplier_owned_image(db, current_user, product_id, image_id)
+    file_path = resolve_stored_image_path(image.storage_filename)
+    ext = file_path.suffix or ".bin"
+    return FileResponse(
+        path=file_path,
+        media_type=image.content_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="product-{image.id}{ext}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.delete(

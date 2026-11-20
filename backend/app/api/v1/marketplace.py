@@ -3,15 +3,14 @@
 from decimal import Decimal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import ProductImage, User
+from app.models import User
 from app.schemas.marketplace import (
     PaginatedProductsResponse,
     PriceCalculationRequest,
@@ -102,11 +101,11 @@ def serve_product_image(
     image_id: UUID,
     db: Session = Depends(get_db),
 ) -> FileResponse:
-    """Serve a validated product image strictly by UUID with nosniff headers."""
-    image = db.scalar(select(ProductImage).where(ProductImage.id == image_id))
-    if image is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    """Serve a validated product image strictly by UUID only when its listing is buyer-visible.
 
+    Uses `Cache-Control: no-store` so takedowns/suspensions take effect immediately.
+    """
+    image = marketplace_service.get_buyer_visible_image(db, image_id)
     file_path = resolve_stored_image_path(image.storage_filename)
     ext = file_path.suffix or ".bin"
     return FileResponse(
@@ -115,6 +114,6 @@ def serve_product_image(
         headers={
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": f'inline; filename="product-{image.id}{ext}"',
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "no-store",
         },
     )

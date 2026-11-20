@@ -54,18 +54,26 @@ export function AdminCatalogPage() {
     void loadAll();
   }, [loadAll]);
 
-  const handleToggleProduct = async (productId: string, isActive: boolean) => {
+  const handleToggleProduct = async (productId: string, isSuspended: boolean) => {
     setError(null);
     setSuccess(null);
     try {
-      await api.adminToggleProductStatus(productId, !isActive);
-      setSuccess("Product visibility updated.");
+      await api.adminToggleProductStatus(
+        productId,
+        !isSuspended,
+        !isSuspended ? "Suspended by administrator" : null
+      );
+      setSuccess(
+        !isSuspended
+          ? "Product suspended by administrator."
+          : "Admin suspension lifted."
+      );
       await loadAll();
     } catch (err) {
       setError(
         err instanceof ApiError
           ? err.message
-          : "Failed to update product status."
+          : "Failed to update product moderation status."
       );
     }
   };
@@ -123,7 +131,7 @@ export function AdminCatalogPage() {
 
       {overview && (
         <div className="space-y-6">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
               <p className="text-xs font-medium uppercase text-slate-500">
                 Total Products
@@ -142,17 +150,25 @@ export function AdminCatalogPage() {
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
               <p className="text-xs font-medium uppercase text-slate-500">
-                Inactive
+                Supplier Inactive
               </p>
               <p className="mt-2 text-2xl font-bold text-slate-600">
                 {overview.metrics.inactive_products}
+              </p>
+            </div>
+            <div className="rounded-xl border border-red-200 bg-red-50/40 p-4 shadow-sm">
+              <p className="text-xs font-medium uppercase text-red-700">
+                Admin Suspended
+              </p>
+              <p className="mt-2 text-2xl font-bold text-red-700">
+                {overview.metrics.suspended_products}
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
               <p className="text-xs font-medium uppercase text-slate-500">
                 Out of Stock
               </p>
-              <p className="mt-2 text-2xl font-bold text-red-700">
+              <p className="mt-2 text-2xl font-bold text-amber-700">
                 {overview.metrics.out_of_stock_products}
               </p>
             </div>
@@ -220,7 +236,8 @@ export function AdminCatalogPage() {
                   >
                     <option value="all">All</option>
                     <option value="active">Active</option>
-                    <option value="inactive">Inactive</option>
+                    <option value="inactive">Supplier Inactive</option>
+                    <option value="suspended">Admin Suspended</option>
                   </select>
                 </div>
               )}
@@ -273,20 +290,42 @@ export function AdminCatalogPage() {
                             {product.inventory.available_quantity}
                           </td>
                           <td className="px-5 py-3.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleToggleProduct(product.id, product.is_active)
-                              }
-                              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                                product.is_active
-                                  ? "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
-                                  : "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                              }`}
-                            >
-                              <Power className="h-3.5 w-3.5" />
-                              {product.is_active ? "Suspend" : "Activate"}
-                            </button>
+                            <div className="inline-flex items-center gap-2">
+                              <span
+                                className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                  product.is_admin_suspended
+                                    ? "bg-red-100 text-red-800"
+                                    : product.is_active
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : "bg-slate-200 text-slate-700"
+                                }`}
+                              >
+                                {product.is_admin_suspended
+                                  ? "Suspended"
+                                  : product.is_active
+                                    ? "Live"
+                                    : "Supplier Off"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleProduct(
+                                    product.id,
+                                    product.is_admin_suspended
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                                  product.is_admin_suspended
+                                    ? "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                    : "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                                }`}
+                              >
+                                <Power className="h-3.5 w-3.5" />
+                                {product.is_admin_suspended
+                                  ? "Lift Suspension"
+                                  : "Suspend"}
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))

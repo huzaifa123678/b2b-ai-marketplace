@@ -9,9 +9,10 @@ import {
   Search,
 } from "lucide-react";
 import { AlertBanner } from "../components/AlertBanner";
+import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
-import { api, ApiError, resolveMediaUrl } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { PaginatedProductsResponse } from "../types/marketplace";
 
@@ -160,10 +161,9 @@ export function SupplierProductsPage() {
                           <div className="flex items-center gap-3">
                             <div className="h-11 w-14 shrink-0 overflow-hidden rounded-lg bg-slate-100">
                               {product.images[0] ? (
-                                <img
-                                  src={resolveMediaUrl(product.images[0].url)}
+                                <AuthenticatedImage
+                                  apiPath={`/supplier/products/${product.id}/images/${product.images[0].id}/content`}
                                   alt={product.name}
-                                  className="h-full w-full object-cover"
                                 />
                               ) : (
                                 <div className="flex h-full w-full items-center justify-center text-slate-400">
@@ -219,15 +219,28 @@ export function SupplierProductsPage() {
                           </span>
                         </td>
                         <td className="px-5 py-4">
-                          <span
-                            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                              product.is_active
-                                ? "bg-emerald-100 text-emerald-800"
-                                : "bg-slate-200 text-slate-700"
-                            }`}
-                          >
-                            {product.is_active ? "Active" : "Inactive"}
-                          </span>
+                          {product.is_admin_suspended ? (
+                            <div>
+                              <span className="inline-flex rounded-full bg-red-100 px-2.5 py-0.5 text-xs font-semibold text-red-800">
+                                Suspended by Admin
+                              </span>
+                              {product.admin_suspension_reason && (
+                                <p className="mt-1 max-w-[180px] truncate text-[11px] text-red-700">
+                                  {product.admin_suspension_reason}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span
+                              className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                                product.is_active
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : "bg-slate-200 text-slate-700"
+                              }`}
+                            >
+                              {product.is_active ? "Active" : "Inactive"}
+                            </span>
+                          )}
                         </td>
                         <td className="px-5 py-4 text-right">
                           <div className="inline-flex items-center gap-2">
@@ -238,21 +251,27 @@ export function SupplierProductsPage() {
                               <Edit3 className="h-3.5 w-3.5" />
                               Edit
                             </Link>
-                            <button
-                              type="button"
-                              disabled={actionBusyId === product.id}
-                              onClick={() =>
-                                toggleProductActive(product.id, product.is_active)
-                              }
-                              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
-                                product.is_active
-                                  ? "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
-                                  : "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                              }`}
-                            >
-                              <Power className="h-3.5 w-3.5" />
-                              {product.is_active ? "Deactivate" : "Reactivate"}
-                            </button>
+                            {product.is_admin_suspended ? (
+                              <span className="inline-flex items-center rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700">
+                                Locked by Admin
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={actionBusyId === product.id}
+                                onClick={() =>
+                                  toggleProductActive(product.id, product.is_active)
+                                }
+                                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                                  product.is_active
+                                    ? "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                                    : "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                                }`}
+                              >
+                                <Power className="h-3.5 w-3.5" />
+                                {product.is_active ? "Deactivate" : "Reactivate"}
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

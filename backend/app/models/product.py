@@ -76,6 +76,14 @@ class Product(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
+    is_admin_suspended: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+        index=True,
+    )
+    admin_suspension_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     supplier = relationship("SupplierProfile", back_populates="products")
     category = relationship("Category", foreign_keys=[category_id])

@@ -315,10 +315,10 @@ def test_category_validation_and_admin_category_controls(
     suspend = client.patch(
         f"/api/v1/admin/products/{created['id']}/status",
         headers=admin_headers,
-        json={"is_active": False},
+        json={"is_suspended": True, "reason": "Policy review"},
     )
     assert suspend.status_code == 200
-    assert suspend.json()["is_active"] is False
+    assert suspend.json()["is_admin_suspended"] is True
 
 
 def test_bulk_pricing_decimal_boundaries_and_invalid_overlapping_tiers(

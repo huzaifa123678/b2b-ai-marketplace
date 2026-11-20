@@ -2,11 +2,17 @@
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from app.schemas.auth import normalize_optional_str
+
+# Strict integer types reject JSON booleans (true/false) and fractional floats
+PositiveStrictInt = Annotated[StrictInt, Field(ge=1, le=1_000_000)]
+NonNegativeStrictInt = Annotated[StrictInt, Field(ge=0, le=10_000_000)]
+ThresholdStrictInt = Annotated[StrictInt, Field(ge=0, le=1_000_000)]
 
 
 # ---------------------------------------------------------------------------
@@ -82,15 +88,15 @@ class CategoryUpdateRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Bulk Pricing Tiers (Exact Decimal PKR Arithmetic)
+# Bulk Pricing Tiers (Exact Decimal PKR Arithmetic, Strict Integer Quantities)
 # ---------------------------------------------------------------------------
 
 
 class PricingTierInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    min_quantity: int = Field(..., ge=1, le=1_000_000)
-    max_quantity: int | None = Field(default=None, ge=1, le=1_000_000)
+    min_quantity: PositiveStrictInt
+    max_quantity: PositiveStrictInt | None = None
     unit_price_pkr: Decimal = Field(..., gt=Decimal("0"), max_digits=12, decimal_places=2)
 
     @model_validator(mode="after")
@@ -119,7 +125,7 @@ class PricingTiersReplaceRequest(BaseModel):
 class PriceCalculationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    quantity: int = Field(..., ge=1, le=1_000_000)
+    quantity: PositiveStrictInt
 
 
 class PriceCalculationResponse(BaseModel):
@@ -165,8 +171,8 @@ class InventoryResponse(BaseModel):
 class InventoryUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    available_quantity: int = Field(..., ge=0, le=10_000_000)
-    low_stock_threshold: int | None = Field(default=None, ge=0, le=1_000_000)
+    available_quantity: NonNegativeStrictInt
+    low_stock_threshold: ThresholdStrictInt | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -184,9 +190,9 @@ class ProductCreateRequest(BaseModel):
     sku: str | None = Field(default=None, max_length=80)
     unit_of_measure: str = Field(default="unit", min_length=1, max_length=40)
     base_price_pkr: Decimal = Field(..., gt=Decimal("0"), max_digits=12, decimal_places=2)
-    min_order_quantity: int = Field(default=1, ge=1, le=1_000_000)
-    available_quantity: int = Field(..., ge=0, le=10_000_000)
-    low_stock_threshold: int = Field(default=10, ge=0, le=1_000_000)
+    min_order_quantity: PositiveStrictInt = 1
+    available_quantity: NonNegativeStrictInt
+    low_stock_threshold: ThresholdStrictInt = 10
     pricing_tiers: list[PricingTierInput] = Field(default_factory=list, max_length=20)
 
     @field_validator("name", "description", "unit_of_measure")
@@ -204,6 +210,11 @@ class ProductCreateRequest(BaseModel):
 
 
 class ProductUpdateRequest(BaseModel):
+    """Atomic supplier product update supporting details, inventory, and bulk pricing together.
+
+    Never exposes admin moderation flags (`is_admin_suspended`).
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=2, max_length=200)
@@ -218,8 +229,11 @@ class ProductUpdateRequest(BaseModel):
         max_digits=12,
         decimal_places=2,
     )
-    min_order_quantity: int | None = Field(default=None, ge=1, le=1_000_000)
+    min_order_quantity: PositiveStrictInt | None = None
     is_active: bool | None = None
+    available_quantity: NonNegativeStrictInt | None = None
+    low_stock_threshold: ThresholdStrictInt | None = None
+    pricing_tiers: list[PricingTierInput] | None = Field(default=None, max_length=20)
 
     @field_validator("name", "description", "unit_of_measure")
     @classmethod
@@ -263,6 +277,8 @@ class ProductDetailResponse(BaseModel):
     lowest_unit_price_pkr: Decimal
     min_order_quantity: int
     is_active: bool
+    is_admin_suspended: bool
+    admin_suspension_reason: str | None = None
     inventory: InventoryResponse
     pricing_tiers: list[PricingTierResponse] = Field(default_factory=list)
     images: list[ProductImageResponse] = Field(default_factory=list)
@@ -297,6 +313,7 @@ class SupplierInventoryItem(BaseModel):
     sku: str | None = None
     category_name: str
     is_active: bool
+    is_admin_suspended: bool
     base_price_pkr: Decimal
     available_quantity: int
     reserved_quantity: int
@@ -339,20 +356,29 @@ class PublicSupplierStorefrontResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Admin Catalog Overview
+# Admin Catalog Moderation & Overview
 # ---------------------------------------------------------------------------
 
 
 class AdminProductStatusUpdateRequest(BaseModel):
+    """Explicit admin moderation payload, completely separated from supplier is_active."""
+
     model_config = ConfigDict(extra="forbid")
 
-    is_active: bool
+    is_suspended: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def clean_reason(cls, value: str | None) -> str | None:
+        return normalize_optional_str(value)
 
 
 class AdminCatalogMetrics(BaseModel):
     total_products: int
     active_products: int
     inactive_products: int
+    suspended_products: int
     low_stock_products: int
     out_of_stock_products: int
     total_categories: int

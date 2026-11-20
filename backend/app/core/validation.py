@@ -1,7 +1,6 @@
 """Sanitization helpers for FastAPI/Pydantic validation errors."""
 
 from collections.abc import Sequence
-import re
 from typing import Any
 
 SENSITIVE_FIELD_TOKENS = (
@@ -16,6 +15,68 @@ SENSITIVE_FIELD_TOKENS = (
     "credential",
 )
 
+# Explicit allowlist of known API schema / parameter locations.
+# Any client-supplied key not in this set is masked to "unknown_field".
+ALLOWED_LOC_SEGMENTS: set[str] = {
+    "body",
+    "query",
+    "path",
+    "header",
+    "cookie",
+    # Auth & profile fields
+    "email",
+    "password",
+    "full_name",
+    "company_name",
+    "industry",
+    "phone",
+    "city",
+    "country",
+    "website",
+    "tax_id",
+    "address",
+    "procurement_notes",
+    "business_type",
+    "registration_number",
+    "contact_email",
+    "description",
+    "user_id",
+    "search",
+    # Stage 2 marketplace fields
+    "name",
+    "slug",
+    "parent_id",
+    "category_id",
+    "subcategory_id",
+    "product_id",
+    "supplier_id",
+    "image_id",
+    "sku",
+    "unit_of_measure",
+    "base_price_pkr",
+    "min_order_quantity",
+    "available_quantity",
+    "low_stock_threshold",
+    "is_active",
+    "is_suspended",
+    "reason",
+    "pricing_tiers",
+    "tiers",
+    "min_quantity",
+    "max_quantity",
+    "unit_price_pkr",
+    "quantity",
+    "q",
+    "min_price",
+    "max_price",
+    "sort_by",
+    "status_filter",
+    "stock_status",
+    "page",
+    "page_size",
+    "file",
+}
+
 SAFE_SENSITIVE_ERROR_TYPES = {
     "missing": "Field required",
     "string_type": "Input should be a valid string",
@@ -24,22 +85,33 @@ SAFE_SENSITIVE_ERROR_TYPES = {
     "value_error": None,
 }
 
-# Only allow safe schema-like identifier segments or list indexes in error locations
-_SAFE_LOC_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+STATIC_GENERIC_MESSAGES: dict[str, str] = {
+    "extra_forbidden": "Unexpected field is not permitted.",
+    "json_invalid": "Request body must be valid JSON.",
+    "missing": "Field required.",
+    "int_type": "Input must be a valid integer.",
+    "int_parsing": "Input must be a valid integer.",
+    "decimal_type": "Input must be a valid decimal amount.",
+    "decimal_parsing": "Input must be a valid decimal amount.",
+    "bool_type": "Input must be a valid boolean.",
+    "uuid_parsing": "Input must be a valid UUID.",
+}
 
 
-def _sanitize_loc(raw_loc: Sequence[Any]) -> list[str | int]:
+def _sanitize_loc(raw_loc: Sequence[Any]) -> tuple[list[str | int], bool]:
     cleaned: list[str | int] = []
+    had_unknown = False
     for part in raw_loc:
         if isinstance(part, int) and part >= 0:
             cleaned.append(part)
         else:
             text = str(part)
-            if _SAFE_LOC_SEGMENT_RE.match(text):
+            if text in ALLOWED_LOC_SEGMENTS:
                 cleaned.append(text)
             else:
-                cleaned.append("field")
-    return cleaned
+                cleaned.append("unknown_field")
+                had_unknown = True
+    return cleaned, had_unknown
 
 
 def _is_sensitive_location(loc: Sequence[Any]) -> bool:
@@ -65,17 +137,19 @@ def _sanitize_sensitive_message(err_type: str, raw_msg: str) -> str:
 
 
 def sanitize_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
-    """Strip raw submitted inputs, unsafe context, and untrusted location strings."""
+    """Strip raw inputs, unsafe context, and untrusted location keys from validation errors."""
     sanitized: list[dict[str, Any]] = []
     for err in errors:
         err_dict = dict(err) if isinstance(err, dict) else {}
         raw_loc = list(err_dict.get("loc", []))
-        loc = _sanitize_loc(raw_loc)
+        loc, had_unknown = _sanitize_loc(raw_loc)
         err_type = str(err_dict.get("type", "value_error"))
         raw_msg = str(err_dict.get("msg", "Invalid value."))
 
-        if err_type == "json_invalid":
-            msg = "Request body must be valid JSON."
+        if err_type in STATIC_GENERIC_MESSAGES:
+            msg = STATIC_GENERIC_MESSAGES[err_type]
+        elif had_unknown:
+            msg = "Invalid request field."
         elif _is_sensitive_location(raw_loc) or _is_sensitive_location(loc):
             msg = _sanitize_sensitive_message(err_type, raw_msg)
         else:

@@ -87,6 +87,8 @@ export interface ProductDetail {
   lowest_unit_price_pkr: string;
   min_order_quantity: number;
   is_active: boolean;
+  is_admin_suspended: boolean;
+  admin_suspension_reason: string | null;
   inventory: InventoryInfo;
   pricing_tiers: PricingTier[];
   images: ProductImage[];
@@ -126,6 +128,9 @@ export interface ProductUpdatePayload {
   base_price_pkr?: string;
   min_order_quantity?: number;
   is_active?: boolean;
+  available_quantity?: number;
+  low_stock_threshold?: number;
+  pricing_tiers?: PricingTierInput[];
 }
 
 export interface SupplierInventoryItem {
@@ -134,6 +139,7 @@ export interface SupplierInventoryItem {
   sku: string | null;
   category_name: string;
   is_active: boolean;
+  is_admin_suspended: boolean;
   base_price_pkr: string;
   available_quantity: number;
   reserved_quantity: number;
@@ -181,6 +187,7 @@ export interface AdminCatalogOverview {
     total_products: number;
     active_products: number;
     inactive_products: number;
+    suspended_products: number;
     low_stock_products: number;
     out_of_stock_products: number;
     total_categories: number;

@@ -8,10 +8,14 @@ from uuid import UUID
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.core.config import get_settings
-from app.core.uploads import delete_stored_image, save_validated_product_image
+from app.core.uploads import (
+    delete_stored_image,
+    validate_and_reencode_product_image,
+    write_validated_image_bytes,
+)
 from app.models import (
     Category,
     InventoryRecord,
@@ -71,6 +75,52 @@ def _format_tier_label(min_qty: int, max_qty: int | None) -> str:
 def _image_url(image_id: UUID) -> str:
     prefix = get_settings().API_V1_PREFIX.rstrip("/")
     return f"{prefix}/marketplace/images/{image_id}"
+
+
+def _buyer_visible_products_query():
+    """Single source of truth for buyer product visibility across catalog, detail, storefront, counts, and quotes.
+
+    A product is available to buyers if and only if:
+    1. Supplier published it (`is_active == True`),
+    2. Platform admin has NOT suspended it (`is_admin_suspended == False`),
+    3. Available inventory satisfies minimum order quantity (`available_quantity >= min_order_quantity` and `> 0`),
+    4. Its parent category is active (`ParentCategory.is_active == True`), and
+    5. If assigned a subcategory, that subcategory is also active (`SubCategory.is_active == True`).
+    """
+    parent_cat = aliased(Category)
+    sub_cat = aliased(Category)
+    return (
+        select(Product)
+        .join(InventoryRecord, InventoryRecord.product_id == Product.id)
+        .join(SupplierProfile, SupplierProfile.id == Product.supplier_id)
+        .join(parent_cat, parent_cat.id == Product.category_id)
+        .outerjoin(sub_cat, sub_cat.id == Product.subcategory_id)
+        .where(
+            Product.is_active.is_(True),
+            Product.is_admin_suspended.is_(False),
+            InventoryRecord.available_quantity > 0,
+            InventoryRecord.available_quantity >= Product.min_order_quantity,
+            parent_cat.is_active.is_(True),
+            or_(Product.subcategory_id.is_(None), sub_cat.is_active.is_(True)),
+        )
+    )
+
+
+def _is_product_buyer_visible(product: Product) -> bool:
+    if not product.is_active or product.is_admin_suspended:
+        return False
+    if product.inventory is None:
+        return False
+    if product.inventory.available_quantity <= 0:
+        return False
+    if product.inventory.available_quantity < product.min_order_quantity:
+        return False
+    if product.category is None or not product.category.is_active:
+        return False
+    if product.subcategory_id is not None:
+        if product.subcategory is None or not product.subcategory.is_active:
+            return False
+    return True
 
 
 def validate_pricing_tiers(tiers: list[PricingTierInput]) -> list[PricingTierInput]:
@@ -135,9 +185,7 @@ def _serialize_product(product: Product) -> ProductDetailResponse:
     ]
 
     base_price = _quantize_pkr(Decimal(product.base_price_pkr))
-    lowest_price = min(
-        [base_price, *[t.unit_price_pkr for t in tier_responses]],
-    )
+    lowest_price = min([base_price, *[t.unit_price_pkr for t in tier_responses]])
 
     sorted_images = sorted(product.images, key=lambda img: (not img.is_primary, img.sort_order))
     image_responses = [
@@ -177,6 +225,8 @@ def _serialize_product(product: Product) -> ProductDetailResponse:
         lowest_unit_price_pkr=lowest_price,
         min_order_quantity=product.min_order_quantity,
         is_active=product.is_active,
+        is_admin_suspended=product.is_admin_suspended,
+        admin_suspension_reason=product.admin_suspension_reason,
         inventory=InventoryResponse(
             available_quantity=available_qty,
             reserved_quantity=reserved_qty,
@@ -215,10 +265,15 @@ def _get_owned_product_or_error(
     db: Session,
     product_id: UUID,
     supplier: SupplierProfile,
+    *,
+    for_update: bool = False,
 ) -> Product:
-    product = db.scalar(
-        select(Product).options(*_product_eager_options()).where(Product.id == product_id)
-    )
+    if for_update:
+        product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
+    else:
+        product = db.scalar(
+            select(Product).options(*_product_eager_options()).where(Product.id == product_id)
+        )
     if product is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -413,7 +468,7 @@ def update_category(
 
 
 # ---------------------------------------------------------------------------
-# Supplier Product Management
+# Supplier Product Management (Atomic Updates & Strict Moderation Separation)
 # ---------------------------------------------------------------------------
 
 
@@ -438,6 +493,7 @@ def create_supplier_product(
         base_price_pkr=_quantize_pkr(payload.base_price_pkr),
         min_order_quantity=payload.min_order_quantity,
         is_active=True,
+        is_admin_suspended=False,
     )
     inventory = InventoryRecord(
         product=product,
@@ -501,9 +557,11 @@ def list_supplier_products(
             )
         )
     if status_filter == "active":
-        base_stmt = base_stmt.where(Product.is_active.is_(True))
+        base_stmt = base_stmt.where(Product.is_active.is_(True), Product.is_admin_suspended.is_(False))
     elif status_filter == "inactive":
-        base_stmt = base_stmt.where(Product.is_active.is_(False))
+        base_stmt = base_stmt.where(
+            or_(Product.is_active.is_(False), Product.is_admin_suspended.is_(True))
+        )
 
     if stock_status == "out_of_stock":
         base_stmt = base_stmt.where(InventoryRecord.available_quantity == 0)
@@ -553,16 +611,31 @@ def update_supplier_product(
     product_id: UUID,
     payload: ProductUpdateRequest,
 ) -> ProductDetailResponse:
+    """Atomically update product details, optional inventory, and optional pricing tiers.
+
+    Enforces that suppliers can never reactivate an admin-suspended product.
+    """
     supplier = _get_supplier_profile_or_404(db, current_user)
     product = _get_owned_product_or_error(db, product_id, supplier)
 
     update_data = payload.model_dump(exclude_unset=True)
 
+    # Strict P1 moderation guard: suppliers can NEVER reactivate an admin-suspended product
+    if product.is_admin_suspended and update_data.get("is_active") is True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This product has been suspended by a platform administrator and cannot be reactivated by the supplier.",
+        )
+
+    # Validate pricing tiers BEFORE mutating any model state so failed tiers never partially save
+    validated_tiers: list[PricingTierInput] | None = None
+    if "pricing_tiers" in update_data and payload.pricing_tiers is not None:
+        validated_tiers = validate_pricing_tiers(payload.pricing_tiers)
+
     target_category_id = update_data.get("category_id", product.category_id)
     if "subcategory_id" in update_data:
         target_subcategory_id = update_data["subcategory_id"]
     elif "category_id" in update_data and update_data["category_id"] != product.category_id:
-        # Clear stale subcategory when switching parent category unless explicitly supplied
         target_subcategory_id = None
         update_data["subcategory_id"] = None
     else:
@@ -571,6 +644,13 @@ def update_supplier_product(
     if "category_id" in update_data or "subcategory_id" in update_data:
         _validate_category_pair(db, target_category_id, target_subcategory_id)
 
+    inventory_fields = {
+        k: update_data.pop(k)
+        for k in ("available_quantity", "low_stock_threshold")
+        if k in update_data
+    }
+    update_data.pop("pricing_tiers", None)
+
     for field_name, field_value in update_data.items():
         if field_name == "base_price_pkr" and field_value is not None:
             setattr(product, field_name, _quantize_pkr(field_value))
@@ -578,6 +658,37 @@ def update_supplier_product(
             continue
         else:
             setattr(product, field_name, field_value)
+
+    if inventory_fields:
+        if product.inventory is None:
+            product.inventory = InventoryRecord(
+                product_id=product.id,
+                available_quantity=inventory_fields.get("available_quantity") or 0,
+                reserved_quantity=0,
+                low_stock_threshold=(
+                    inventory_fields["low_stock_threshold"]
+                    if inventory_fields.get("low_stock_threshold") is not None
+                    else 10
+                ),
+            )
+        else:
+            if inventory_fields.get("available_quantity") is not None:
+                product.inventory.available_quantity = inventory_fields["available_quantity"]
+            if inventory_fields.get("low_stock_threshold") is not None:
+                product.inventory.low_stock_threshold = inventory_fields["low_stock_threshold"]
+
+    if validated_tiers is not None:
+        product.pricing_tiers.clear()
+        db.flush()
+        for tier in validated_tiers:
+            product.pricing_tiers.append(
+                ProductPricingTier(
+                    product_id=product.id,
+                    min_quantity=tier.min_quantity,
+                    max_quantity=tier.max_quantity,
+                    unit_price_pkr=_quantize_pkr(tier.unit_price_pkr),
+                )
+            )
 
     try:
         db.commit()
@@ -692,7 +803,7 @@ def get_supplier_inventory_dashboard(
     )
 
     total_products = len(products)
-    active_products = sum(1 for p in products if p.is_active)
+    active_products = sum(1 for p in products if p.is_active and not p.is_admin_suspended)
     total_available_units = sum(p.inventory.available_quantity if p.inventory else 0 for p in products)
     low_stock_products = sum(
         1 for p in products if p.inventory and p.inventory.stock_status == "LOW_STOCK"
@@ -714,6 +825,7 @@ def get_supplier_inventory_dashboard(
                 sku=p.sku,
                 category_name=p.category.name,
                 is_active=p.is_active,
+                is_admin_suspended=p.is_admin_suspended,
                 base_price_pkr=_quantize_pkr(Decimal(p.base_price_pkr)),
                 available_quantity=inv.available_quantity if inv else 0,
                 reserved_quantity=inv.reserved_quantity if inv else 0,
@@ -741,9 +853,17 @@ async def upload_supplier_product_image(
     product_id: UUID,
     upload: UploadFile,
 ) -> ProductImageResponse:
+    """Validate, decode, re-encode, and serialize image metadata writes under a product row lock."""
     supplier = _get_supplier_profile_or_404(db, current_user)
-    product = _get_owned_product_or_error(db, product_id, supplier)
+    # Verify ownership before reading/processing upload bytes
+    _get_owned_product_or_error(db, product_id, supplier)
 
+    reencoded_bytes, original_name, content_type, safe_ext = (
+        await validate_and_reencode_product_image(upload)
+    )
+
+    # Serialize concurrent uploads per product using SELECT ... FOR UPDATE
+    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
     existing_images = list(
         db.scalars(
             select(ProductImage)
@@ -757,18 +877,17 @@ async def upload_supplier_product_image(
             detail=f"A product can have at most {MAX_IMAGES_PER_PRODUCT} images.",
         )
 
-    storage_filename, original_name, content_type, size_bytes = await save_validated_product_image(upload)
-
-    is_first = len(existing_images) == 0
+    has_primary = any(img.is_primary for img in existing_images)
     next_order = max((img.sort_order for img in existing_images), default=-1) + 1
+    storage_filename = write_validated_image_bytes(reencoded_bytes, safe_ext)
 
     image_row = ProductImage(
         product_id=product.id,
         storage_filename=storage_filename,
         original_filename=original_name,
         content_type=content_type,
-        file_size_bytes=size_bytes,
-        is_primary=is_first,
+        file_size_bytes=len(reencoded_bytes),
+        is_primary=not has_primary,
         sort_order=next_order,
     )
     db.add(image_row)
@@ -798,7 +917,7 @@ def delete_supplier_product_image(
     image_id: UUID,
 ) -> None:
     supplier = _get_supplier_profile_or_404(db, current_user)
-    product = _get_owned_product_or_error(db, product_id, supplier)
+    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
 
     target = db.scalar(
         select(ProductImage).where(
@@ -831,6 +950,57 @@ def delete_supplier_product_image(
     delete_stored_image(storage_filename)
 
 
+def get_supplier_owned_image(
+    db: Session,
+    current_user: User,
+    product_id: UUID,
+    image_id: UUID,
+) -> ProductImage:
+    supplier = _get_supplier_profile_or_404(db, current_user)
+    product = _get_owned_product_or_error(db, product_id, supplier)
+    image = db.scalar(
+        select(ProductImage).where(
+            ProductImage.id == image_id,
+            ProductImage.product_id == product.id,
+        )
+    )
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product image not found.")
+    return image
+
+
+def get_admin_product_image(
+    db: Session,
+    product_id: UUID,
+    image_id: UUID,
+) -> ProductImage:
+    image = db.scalar(
+        select(ProductImage).where(
+            ProductImage.id == image_id,
+            ProductImage.product_id == product_id,
+        )
+    )
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product image not found.")
+    return image
+
+
+def get_buyer_visible_image(db: Session, image_id: UUID) -> ProductImage:
+    """Return a ProductImage only if its owning product is currently visible to buyers."""
+    image = db.scalar(
+        select(ProductImage)
+        .options(
+            joinedload(ProductImage.product).joinedload(Product.inventory),
+            joinedload(ProductImage.product).joinedload(Product.category),
+            joinedload(ProductImage.product).joinedload(Product.subcategory),
+        )
+        .where(ProductImage.id == image_id)
+    )
+    if image is None or image.product is None or not _is_product_buyer_visible(image.product):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    return image
+
+
 # ---------------------------------------------------------------------------
 # Buyer Marketplace Browsing, Search, Bulk Price Calculation & Storefronts
 # ---------------------------------------------------------------------------
@@ -855,18 +1025,7 @@ def browse_marketplace_products(
             detail="min_price cannot be greater than max_price.",
         )
 
-    # Buyers only see active products with available stock > 0
-    base_stmt = (
-        select(Product)
-        .join(InventoryRecord, InventoryRecord.product_id == Product.id)
-        .join(SupplierProfile, SupplierProfile.id == Product.supplier_id)
-        .join(Category, Category.id == Product.category_id)
-        .where(
-            Product.is_active.is_(True),
-            InventoryRecord.available_quantity > 0,
-            Category.is_active.is_(True),
-        )
-    )
+    base_stmt = _buyer_visible_products_query()
 
     if q and q.strip():
         pattern = f"%{q.strip()}%"
@@ -921,16 +1080,9 @@ def browse_marketplace_products(
 
 def get_marketplace_product_detail(db: Session, product_id: UUID) -> ProductDetailResponse:
     product = db.scalar(
-        select(Product)
-        .join(InventoryRecord, InventoryRecord.product_id == Product.id)
-        .join(Category, Category.id == Product.category_id)
+        _buyer_visible_products_query()
         .options(*_product_eager_options())
-        .where(
-            Product.id == product_id,
-            Product.is_active.is_(True),
-            InventoryRecord.available_quantity > 0,
-            Category.is_active.is_(True),
-        )
+        .where(Product.id == product_id)
     )
     if product is None:
         raise HTTPException(
@@ -947,10 +1099,25 @@ def calculate_bulk_price(
 ) -> PriceCalculationResponse:
     product = db.scalar(
         select(Product)
-        .options(joinedload(Product.inventory), selectinload(Product.pricing_tiers))
+        .options(
+            joinedload(Product.inventory),
+            joinedload(Product.category),
+            joinedload(Product.subcategory),
+            selectinload(Product.pricing_tiers),
+        )
         .where(Product.id == product_id)
     )
-    if product is None or not product.is_active:
+    if (
+        product is None
+        or not product.is_active
+        or product.is_admin_suspended
+        or product.category is None
+        or not product.category.is_active
+        or (
+            product.subcategory_id is not None
+            and (product.subcategory is None or not product.subcategory.is_active)
+        )
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Product is not available for purchase.",
@@ -961,6 +1128,11 @@ def calculate_bulk_price(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This product is currently out of stock.",
+        )
+    if available_stock < product.min_order_quantity:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Available stock is below the minimum order quantity for this product.",
         )
     if quantity < product.min_order_quantity:
         raise HTTPException(
@@ -1011,11 +1183,11 @@ def list_public_suppliers(db: Session) -> list[PublicSupplierSummary]:
     suppliers = list(
         db.scalars(select(SupplierProfile).order_by(SupplierProfile.company_name.asc())).all()
     )
+    visible_subq = _buyer_visible_products_query().subquery()
     active_counts_rows = db.execute(
-        select(Product.supplier_id, func.count(Product.id))
-        .join(InventoryRecord, InventoryRecord.product_id == Product.id)
-        .where(Product.is_active.is_(True), InventoryRecord.available_quantity > 0)
-        .group_by(Product.supplier_id)
+        select(visible_subq.c.supplier_id, func.count(visible_subq.c.id)).group_by(
+            visible_subq.c.supplier_id
+        )
     ).all()
     counts_map = {row[0]: int(row[1]) for row in active_counts_rows}
 
@@ -1046,16 +1218,9 @@ def get_public_supplier_storefront(
 
     available_products = list(
         db.scalars(
-            select(Product)
-            .join(InventoryRecord, InventoryRecord.product_id == Product.id)
-            .join(Category, Category.id == Product.category_id)
+            _buyer_visible_products_query()
             .options(*_product_eager_options())
-            .where(
-                Product.supplier_id == supplier.id,
-                Product.is_active.is_(True),
-                InventoryRecord.available_quantity > 0,
-                Category.is_active.is_(True),
-            )
+            .where(Product.supplier_id == supplier.id)
             .order_by(Product.created_at.desc())
         )
         .unique()
@@ -1077,7 +1242,7 @@ def get_public_supplier_storefront(
 
 
 # ---------------------------------------------------------------------------
-# Admin Product & Category Overview
+# Admin Product Moderation & Category Overview
 # ---------------------------------------------------------------------------
 
 
@@ -1092,8 +1257,27 @@ def get_admin_catalog_overview(
     page_size: int = 20,
 ) -> AdminCatalogOverviewResponse:
     total_products = db.scalar(select(func.count(Product.id))) or 0
-    active_products = db.scalar(select(func.count(Product.id)).where(Product.is_active.is_(True))) or 0
-    inactive_products = int(total_products) - int(active_products)
+    active_products = (
+        db.scalar(
+            select(func.count(Product.id)).where(
+                Product.is_active.is_(True),
+                Product.is_admin_suspended.is_(False),
+            )
+        )
+        or 0
+    )
+    suspended_products = (
+        db.scalar(select(func.count(Product.id)).where(Product.is_admin_suspended.is_(True))) or 0
+    )
+    inactive_products = (
+        db.scalar(
+            select(func.count(Product.id)).where(
+                Product.is_active.is_(False),
+                Product.is_admin_suspended.is_(False),
+            )
+        )
+        or 0
+    )
     low_stock_products = (
         db.scalar(
             select(func.count(InventoryRecord.id)).where(
@@ -1132,9 +1316,14 @@ def get_admin_catalog_overview(
     if supplier_id is not None:
         base_stmt = base_stmt.where(Product.supplier_id == supplier_id)
     if status_filter == "active":
-        base_stmt = base_stmt.where(Product.is_active.is_(True))
+        base_stmt = base_stmt.where(
+            Product.is_active.is_(True),
+            Product.is_admin_suspended.is_(False),
+        )
     elif status_filter == "inactive":
         base_stmt = base_stmt.where(Product.is_active.is_(False))
+    elif status_filter == "suspended":
+        base_stmt = base_stmt.where(Product.is_admin_suspended.is_(True))
 
     filtered_total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(filtered_total / page_size)) if filtered_total > 0 else 1
@@ -1155,6 +1344,7 @@ def get_admin_catalog_overview(
             total_products=int(total_products),
             active_products=int(active_products),
             inactive_products=int(inactive_products),
+            suspended_products=int(suspended_products),
             low_stock_products=int(low_stock_products),
             out_of_stock_products=int(out_of_stock_products),
             total_categories=int(total_categories),
@@ -1169,12 +1359,14 @@ def get_admin_catalog_overview(
     )
 
 
-def admin_update_product_status(
+def admin_update_product_moderation(
     db: Session,
     product_id: UUID,
     *,
-    is_active: bool,
+    is_suspended: bool,
+    reason: str | None = None,
 ) -> ProductDetailResponse:
+    """Admin-only moderation toggle; never overwritten by supplier self-service routes."""
     product = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product_id)
     )
@@ -1183,7 +1375,8 @@ def admin_update_product_status(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Product not found.",
         )
-    product.is_active = is_active
+    product.is_admin_suspended = is_suspended
+    product.admin_suspension_reason = reason if is_suspended else None
     db.commit()
     refreshed = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product.id)

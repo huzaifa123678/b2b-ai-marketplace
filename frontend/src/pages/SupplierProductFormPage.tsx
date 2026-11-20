@@ -9,9 +9,10 @@ import {
   Trash2,
 } from "lucide-react";
 import { AlertBanner } from "../components/AlertBanner";
+import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
-import { api, ApiError, resolveMediaUrl } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import type {
   Category,
   PricingTierInput,
@@ -26,10 +27,15 @@ interface TierRow {
 
 export function SupplierProductFormPage() {
   const { productId } = useParams<{ productId: string }>();
-  const isEdit = Boolean(productId);
   const navigate = useNavigate();
 
+  const [createdProductId, setCreatedProductId] = useState<string | null>(null);
+  const activeProductId = productId || createdProductId;
+  const isEdit = Boolean(activeProductId);
+
   const [categories, setCategories] = useState<Category[]>([]);
+  const [isAdminSuspended, setIsAdminSuspended] = useState(false);
+  const [suspensionReason, setSuspensionReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -61,9 +67,11 @@ export function SupplierProductFormPage() {
         if (!active) return;
         setCategories(cats);
 
-        if (isEdit && productId) {
+        if (productId) {
           const product = await api.getSupplierProduct(productId);
           if (!active) return;
+          setIsAdminSuspended(product.is_admin_suspended);
+          setSuspensionReason(product.admin_suspension_reason);
           setForm({
             name: product.name,
             sku: product.sku || "",
@@ -107,7 +115,7 @@ export function SupplierProductFormPage() {
     return () => {
       active = false;
     };
-  }, [isEdit, productId]);
+  }, [productId]);
 
   const selectedCategory = categories.find((c) => c.id === form.category_id);
   const subcategories = selectedCategory?.subcategories ?? [];
@@ -171,8 +179,9 @@ export function SupplierProductFormPage() {
     setSaving(true);
     try {
       const parsedTiers = parsePricingTiers();
-      if (isEdit && productId) {
-        await api.updateSupplierProduct(productId, {
+      if (isEdit && activeProductId) {
+        // Single atomic PUT updates details, inventory, and pricing tiers in one DB transaction
+        const updated = await api.updateSupplierProduct(activeProductId, {
           name: form.name,
           sku: form.sku || null,
           description: form.description,
@@ -181,13 +190,42 @@ export function SupplierProductFormPage() {
           unit_of_measure: form.unit_of_measure,
           base_price_pkr: form.base_price_pkr,
           min_order_quantity: Number.parseInt(form.min_order_quantity, 10),
-        });
-        await api.updateProductInventory(productId, {
           available_quantity: Number.parseInt(form.available_quantity, 10),
           low_stock_threshold: Number.parseInt(form.low_stock_threshold, 10),
+          pricing_tiers: parsedTiers,
         });
-        await api.setProductPricingTiers(productId, parsedTiers);
-        setSuccess("Product, inventory, and bulk pricing saved to PostgreSQL.");
+        setImages(updated.images);
+
+        // Retry any pending files against the existing product ID without duplicating it
+        if (pendingFiles.length > 0) {
+          const remaining: File[] = [];
+          const uploadedNow: ProductImage[] = [];
+          let firstUploadError: string | null = null;
+          for (const file of pendingFiles) {
+            try {
+              const img = await api.uploadProductImage(activeProductId, file);
+              uploadedNow.push(img);
+            } catch (uploadErr) {
+              remaining.push(file);
+              if (!firstUploadError) {
+                firstUploadError =
+                  uploadErr instanceof ApiError
+                    ? uploadErr.message
+                    : "Image upload failed.";
+              }
+            }
+          }
+          if (uploadedNow.length > 0) {
+            setImages((prev) => [...prev, ...uploadedNow]);
+          }
+          setPendingFiles(remaining);
+          if (firstUploadError) {
+            setError(`Product saved, but an image upload failed: ${firstUploadError}`);
+            return;
+          }
+        }
+
+        setSuccess("Product, inventory, and bulk pricing saved atomically to PostgreSQL.");
       } else {
         const created = await api.createSupplierProduct({
           name: form.name,
@@ -203,9 +241,37 @@ export function SupplierProductFormPage() {
           pricing_tiers: parsedTiers,
         });
 
+        // Immediately retain created product ID so retries never create duplicate listings
+        setCreatedProductId(created.id);
+
+        const failedFiles: File[] = [];
+        const uploadedNow: ProductImage[] = [];
+        let firstUploadError: string | null = null;
         for (const file of pendingFiles) {
-          await api.uploadProductImage(created.id, file);
+          try {
+            const img = await api.uploadProductImage(created.id, file);
+            uploadedNow.push(img);
+          } catch (uploadErr) {
+            failedFiles.push(file);
+            if (!firstUploadError) {
+              firstUploadError =
+                uploadErr instanceof ApiError
+                  ? uploadErr.message
+                  : "Image upload failed.";
+            }
+          }
         }
+
+        setImages(uploadedNow);
+        setPendingFiles(failedFiles);
+
+        if (firstUploadError) {
+          setError(
+            `Product "${created.name}" was created, but an image upload failed (${firstUploadError}). You are now editing the created product and can retry uploading without duplicating it.`
+          );
+          return;
+        }
+
         navigate(`/supplier/products/${created.id}/edit`, { replace: true });
       }
     } catch (err) {
@@ -226,7 +292,7 @@ export function SupplierProductFormPage() {
     e.target.value = "";
     if (!file) return;
 
-    if (!isEdit || !productId) {
+    if (!activeProductId) {
       setPendingFiles((prev) => [...prev, file]);
       return;
     }
@@ -235,7 +301,7 @@ export function SupplierProductFormPage() {
     setError(null);
     setSuccess(null);
     try {
-      const uploaded = await api.uploadProductImage(productId, file);
+      const uploaded = await api.uploadProductImage(activeProductId, file);
       setImages((prev) => [...prev, uploaded]);
       setSuccess(`Image "${uploaded.original_filename}" uploaded securely.`);
     } catch (err) {
@@ -248,10 +314,10 @@ export function SupplierProductFormPage() {
   };
 
   const handleDeleteImage = async (imageId: string) => {
-    if (!productId) return;
+    if (!activeProductId) return;
     setError(null);
     try {
-      await api.deleteProductImage(productId, imageId);
+      await api.deleteProductImage(activeProductId, imageId);
       setImages((prev) => prev.filter((img) => img.id !== imageId));
     } catch (err) {
       setError(
@@ -279,6 +345,14 @@ export function SupplierProductFormPage() {
         <LoadingSpinner label="Loading product editor..." />
       ) : (
         <form onSubmit={handleSubmit} className="space-y-6">
+          {isAdminSuspended && (
+            <AlertBanner
+              variant="error"
+              message={`This product is currently suspended by a platform administrator${
+                suspensionReason ? `: ${suspensionReason}` : "."
+              } Only an administrator can lift this suspension.`}
+            />
+          )}
           {error && <AlertBanner variant="error" message={error} />}
           {success && <AlertBanner variant="success" message={success} />}
 
@@ -627,18 +701,19 @@ export function SupplierProductFormPage() {
               </ul>
             )}
 
-            {images.length > 0 && (
+            {images.length > 0 && activeProductId && (
               <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4">
                 {images.map((img) => (
                   <div
                     key={img.id}
                     className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50"
                   >
-                    <img
-                      src={resolveMediaUrl(img.url)}
-                      alt={img.original_filename}
-                      className="aspect-[4/3] w-full object-cover"
-                    />
+                    <div className="aspect-[4/3] w-full">
+                      <AuthenticatedImage
+                        apiPath={`/supplier/products/${activeProductId}/images/${img.id}/content`}
+                        alt={img.original_filename}
+                      />
+                    </div>
                     <div className="flex items-center justify-between p-2 text-xs">
                       <span className="truncate text-slate-600">
                         {img.is_primary ? "Primary" : img.original_filename}

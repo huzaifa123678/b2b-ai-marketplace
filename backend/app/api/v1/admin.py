@@ -3,9 +3,11 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
+from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
 from app.models import RoleName, User
 from app.schemas.admin import (
@@ -62,7 +64,7 @@ def admin_list_products(
     q: str | None = Query(default=None, max_length=150),
     category_id: UUID | None = Query(default=None),
     supplier_id: UUID | None = Query(default=None),
-    status_filter: str = Query(default="all", pattern="^(all|active|inactive)$"),
+    status_filter: str = Query(default="all", pattern="^(all|active|inactive|suspended)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=50),
     _admin: User = Depends(require_roles(RoleName.ADMIN)),
@@ -80,16 +82,40 @@ def admin_list_products(
 
 
 @router.patch("/products/{product_id}/status", response_model=ProductDetailResponse)
-def admin_toggle_product_status(
+def admin_toggle_product_moderation(
     product_id: UUID,
     payload: AdminProductStatusUpdateRequest,
     _admin: User = Depends(require_roles(RoleName.ADMIN)),
     db: Session = Depends(get_db),
 ) -> ProductDetailResponse:
-    return marketplace_service.admin_update_product_status(
+    """Admin-only product suspension / reinstatement."""
+    return marketplace_service.admin_update_product_moderation(
         db,
         product_id,
-        is_active=payload.is_active,
+        is_suspended=payload.is_suspended,
+        reason=payload.reason,
+    )
+
+
+@router.get("/products/{product_id}/images/{image_id}/content")
+def admin_preview_product_image(
+    product_id: UUID,
+    image_id: UUID,
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Protected admin-only preview of any product image, including suspended listings."""
+    image = marketplace_service.get_admin_product_image(db, product_id, image_id)
+    file_path = resolve_stored_image_path(image.storage_filename)
+    ext = file_path.suffix or ".bin"
+    return FileResponse(
+        path=file_path,
+        media_type=image.content_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="product-{image.id}{ext}"',
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
