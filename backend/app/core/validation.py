@@ -15,14 +15,103 @@ SENSITIVE_FIELD_TOKENS = (
     "credential",
 )
 
-# Static messages produced by our own password validator and safe Pydantic type/length rules
+# Explicit allowlist of known API schema / parameter locations.
+# Any client-supplied key not in this set is masked to "unknown_field".
+ALLOWED_LOC_SEGMENTS: set[str] = {
+    "body",
+    "query",
+    "path",
+    "header",
+    "cookie",
+    # Auth & profile fields
+    "email",
+    "password",
+    "full_name",
+    "company_name",
+    "industry",
+    "phone",
+    "city",
+    "country",
+    "website",
+    "tax_id",
+    "address",
+    "procurement_notes",
+    "business_type",
+    "registration_number",
+    "contact_email",
+    "description",
+    "user_id",
+    "search",
+    # Stage 2 marketplace fields
+    "name",
+    "slug",
+    "parent_id",
+    "category_id",
+    "subcategory_id",
+    "product_id",
+    "supplier_id",
+    "image_id",
+    "sku",
+    "unit_of_measure",
+    "base_price_pkr",
+    "min_order_quantity",
+    "available_quantity",
+    "low_stock_threshold",
+    "is_active",
+    "is_suspended",
+    "reason",
+    "pricing_tiers",
+    "tiers",
+    "min_quantity",
+    "max_quantity",
+    "unit_price_pkr",
+    "quantity",
+    "q",
+    "min_price",
+    "max_price",
+    "sort_by",
+    "status_filter",
+    "stock_status",
+    "page",
+    "page_size",
+    "file",
+}
+
 SAFE_SENSITIVE_ERROR_TYPES = {
     "missing": "Field required",
     "string_type": "Input should be a valid string",
     "string_too_short": "Password does not meet the minimum length requirement.",
     "string_too_long": "Password exceeds the maximum allowed length.",
-    "value_error": None,  # Handled carefully below
+    "value_error": None,
 }
+
+STATIC_GENERIC_MESSAGES: dict[str, str] = {
+    "extra_forbidden": "Unexpected field is not permitted.",
+    "json_invalid": "Request body must be valid JSON.",
+    "missing": "Field required.",
+    "int_type": "Input must be a valid integer.",
+    "int_parsing": "Input must be a valid integer.",
+    "decimal_type": "Input must be a valid decimal amount.",
+    "decimal_parsing": "Input must be a valid decimal amount.",
+    "bool_type": "Input must be a valid boolean.",
+    "uuid_parsing": "Input must be a valid UUID.",
+}
+
+
+def _sanitize_loc(raw_loc: Sequence[Any]) -> tuple[list[str | int], bool]:
+    cleaned: list[str | int] = []
+    had_unknown = False
+    for part in raw_loc:
+        if isinstance(part, int) and part >= 0:
+            cleaned.append(part)
+        else:
+            text = str(part)
+            if text in ALLOWED_LOC_SEGMENTS:
+                cleaned.append(text)
+            else:
+                cleaned.append("unknown_field")
+                had_unknown = True
+    return cleaned, had_unknown
 
 
 def _is_sensitive_location(loc: Sequence[Any]) -> bool:
@@ -37,7 +126,6 @@ def _sanitize_sensitive_message(err_type: str, raw_msg: str) -> str:
     if err_type in SAFE_SENSITIVE_ERROR_TYPES and SAFE_SENSITIVE_ERROR_TYPES[err_type] is not None:
         return SAFE_SENSITIVE_ERROR_TYPES[err_type]  # type: ignore[return-value]
 
-    # Allow only known static messages from our own password strength validator
     allowed_prefixes = (
         "Value error, Password must ",
         "Password must ",
@@ -49,21 +137,20 @@ def _sanitize_sensitive_message(err_type: str, raw_msg: str) -> str:
 
 
 def sanitize_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
-    """Strip raw submitted inputs and unsafe context from Pydantic/FastAPI validation errors.
-
-    Preserves field locations (`loc`), error `type`, and human-readable `msg`
-    while guaranteeing passwords, tokens, and credentials are never echoed.
-    """
+    """Strip raw inputs, unsafe context, and untrusted location keys from validation errors."""
     sanitized: list[dict[str, Any]] = []
     for err in errors:
         err_dict = dict(err) if isinstance(err, dict) else {}
-        loc = list(err_dict.get("loc", []))
+        raw_loc = list(err_dict.get("loc", []))
+        loc, had_unknown = _sanitize_loc(raw_loc)
         err_type = str(err_dict.get("type", "value_error"))
         raw_msg = str(err_dict.get("msg", "Invalid value."))
 
-        if err_type == "json_invalid":
-            msg = "Request body must be valid JSON."
-        elif _is_sensitive_location(loc):
+        if err_type in STATIC_GENERIC_MESSAGES:
+            msg = STATIC_GENERIC_MESSAGES[err_type]
+        elif had_unknown:
+            msg = "Invalid request field."
+        elif _is_sensitive_location(raw_loc) or _is_sensitive_location(loc):
             msg = _sanitize_sensitive_message(err_type, raw_msg)
         else:
             msg = raw_msg.removeprefix("Value error, ")

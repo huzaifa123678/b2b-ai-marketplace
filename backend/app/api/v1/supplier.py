@@ -1,19 +1,31 @@
-"""Supplier dashboard and company profile management endpoints."""
+"""Supplier dashboard, profile, product catalog, bulk pricing, inventory, and image endpoints."""
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
+from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
 from app.models import RoleName, User
+from app.schemas.marketplace import (
+    InventoryUpdateRequest,
+    PaginatedProductsResponse,
+    PricingTiersReplaceRequest,
+    ProductCreateRequest,
+    ProductDetailResponse,
+    ProductImageResponse,
+    ProductUpdateRequest,
+    SupplierInventoryDashboardResponse,
+)
 from app.schemas.supplier import (
     SupplierDashboardResponse,
     SupplierProfileResponse,
     SupplierProfileUpdateRequest,
 )
-from app.services import profile_service
+from app.services import marketplace_service, profile_service
 
 router = APIRouter(prefix="/supplier", tags=["Supplier"])
 
@@ -51,3 +63,158 @@ def get_supplier_profile_by_id(
 ) -> SupplierProfileResponse:
     """Explicitly enforces cross-user business profile isolation (owner or ADMIN only)."""
     return profile_service.get_supplier_profile_by_user_id(db, user_id, current_user)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Supplier Product, Pricing Tier, Inventory, and Image Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/products", response_model=PaginatedProductsResponse)
+def list_own_products(
+    q: str | None = Query(default=None, max_length=150),
+    status_filter: str = Query(default="all", pattern="^(all|active|inactive)$"),
+    stock_status: str = Query(default="all", pattern="^(all|in_stock|low_stock|out_of_stock)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> PaginatedProductsResponse:
+    return marketplace_service.list_supplier_products(
+        db,
+        current_user,
+        q=q,
+        status_filter=status_filter,
+        stock_status=stock_status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/products",
+    response_model=ProductDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_product(
+    payload: ProductCreateRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    return marketplace_service.create_supplier_product(db, current_user, payload)
+
+
+@router.get("/products/{product_id}", response_model=ProductDetailResponse)
+def get_own_product(
+    product_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    return marketplace_service.get_supplier_product(db, current_user, product_id)
+
+
+@router.put("/products/{product_id}", response_model=ProductDetailResponse)
+def update_own_product(
+    product_id: UUID,
+    payload: ProductUpdateRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    return marketplace_service.update_supplier_product(db, current_user, product_id, payload)
+
+
+@router.delete("/products/{product_id}", response_model=ProductDetailResponse)
+def deactivate_own_product(
+    product_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    """Safely deactivate a supplier's own product so it is removed from buyer browsing."""
+    return marketplace_service.deactivate_supplier_product(db, current_user, product_id)
+
+
+@router.put("/products/{product_id}/pricing-tiers", response_model=ProductDetailResponse)
+def set_product_pricing_tiers(
+    product_id: UUID,
+    payload: PricingTiersReplaceRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    return marketplace_service.replace_product_pricing_tiers(
+        db,
+        current_user,
+        product_id,
+        payload.tiers,
+    )
+
+
+@router.put("/products/{product_id}/inventory", response_model=ProductDetailResponse)
+def update_own_product_inventory(
+    product_id: UUID,
+    payload: InventoryUpdateRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    return marketplace_service.update_product_inventory(db, current_user, product_id, payload)
+
+
+@router.get("/inventory", response_model=SupplierInventoryDashboardResponse)
+def supplier_inventory_dashboard(
+    stock_status: str = Query(default="all", pattern="^(all|in_stock|low_stock|out_of_stock)$"),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> SupplierInventoryDashboardResponse:
+    return marketplace_service.get_supplier_inventory_dashboard(
+        db,
+        current_user,
+        stock_status=stock_status,
+    )
+
+
+@router.post(
+    "/products/{product_id}/images",
+    response_model=ProductImageResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_product_image(
+    product_id: UUID,
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> ProductImageResponse:
+    return await marketplace_service.upload_supplier_product_image(db, current_user, product_id, file)
+
+
+@router.get("/products/{product_id}/images/{image_id}/content")
+def preview_own_product_image(
+    product_id: UUID,
+    image_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Protected owner-only image preview (works even when listing is inactive, OOS, or suspended)."""
+    image = marketplace_service.get_supplier_owned_image(db, current_user, product_id, image_id)
+    file_path = resolve_stored_image_path(image.storage_filename)
+    ext = file_path.suffix or ".bin"
+    return FileResponse(
+        path=file_path,
+        media_type=image.content_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="product-{image.id}{ext}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.delete(
+    "/products/{product_id}/images/{image_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_product_image(
+    product_id: UUID,
+    image_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> None:
+    marketplace_service.delete_supplier_product_image(db, current_user, product_id, image_id)

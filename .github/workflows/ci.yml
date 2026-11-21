@@ -213,7 +213,7 @@ jobs:
 
           curl -fsS http://127.0.0.1:8000/api/v1/health
           cd tests/e2e
-          npx playwright test
+          npx playwright test --workers=1
 
       - name: Upload Playwright report on failure
         if: failure()

@@ -91,14 +91,17 @@ export function SupplierDashboardPage() {
             <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex items-center justify-between text-xs font-medium uppercase tracking-wide text-slate-500">
                 Listed Products
-                <Package className="h-4 w-4 text-slate-400" />
+                <Package className="h-4 w-4 text-brand-600" />
               </div>
               <p className="mt-2 text-2xl font-bold text-slate-900">
                 {data.metrics.total_listed_products}
               </p>
-              <p className="mt-1 text-xs text-slate-500">
-                Catalog module activates in Stage 2
-              </p>
+              <Link
+                to="/supplier/products"
+                className="mt-1 inline-block text-xs font-semibold text-brand-700 hover:underline"
+              >
+                Manage catalog &rarr;
+              </Link>
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -131,13 +134,28 @@ export function SupplierDashboardPage() {
                   </p>
                 </div>
               </div>
-              <Link
-                to="/profile"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800"
-              >
-                <Building2 className="h-4 w-4" />
-                Edit Company Profile
-              </Link>
+              <div className="flex flex-wrap gap-2">
+                <Link
+                  to="/supplier/products/new"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800"
+                >
+                  <Package className="h-4 w-4" />
+                  Add Product
+                </Link>
+                <Link
+                  to="/supplier/inventory"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+                >
+                  Inventory
+                </Link>
+                <Link
+                  to="/profile"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+                >
+                  <Building2 className="h-4 w-4" />
+                  Edit Company Profile
+                </Link>
+              </div>
             </div>
 
             <dl className="mt-5 grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">

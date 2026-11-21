@@ -1,9 +1,13 @@
-"""Administrator dashboard and registered buyers/suppliers directory endpoints."""
+"""Administrator dashboard, user directories, and Stage 2 product/category controls."""
 
-from fastapi import APIRouter, Depends, Query
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
+from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
 from app.models import RoleName, User
 from app.schemas.admin import (
@@ -11,7 +15,15 @@ from app.schemas.admin import (
     AdminDashboardResponse,
     AdminSupplierRecord,
 )
-from app.services import admin_service
+from app.schemas.marketplace import (
+    AdminCatalogOverviewResponse,
+    AdminProductStatusUpdateRequest,
+    CategoryCreateRequest,
+    CategoryResponse,
+    CategoryUpdateRequest,
+    ProductDetailResponse,
+)
+from app.services import admin_service, marketplace_service
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -40,3 +52,99 @@ def admin_list_suppliers(
     db: Session = Depends(get_db),
 ) -> list[AdminSupplierRecord]:
     return admin_service.list_suppliers(db, search=search)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Admin Product & Category Administration
+# ---------------------------------------------------------------------------
+
+
+@router.get("/products", response_model=AdminCatalogOverviewResponse)
+def admin_list_products(
+    q: str | None = Query(default=None, max_length=150),
+    category_id: UUID | None = Query(default=None),
+    supplier_id: UUID | None = Query(default=None),
+    status_filter: str = Query(default="all", pattern="^(all|active|inactive|suspended)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> AdminCatalogOverviewResponse:
+    return marketplace_service.get_admin_catalog_overview(
+        db,
+        q=q,
+        category_id=category_id,
+        supplier_id=supplier_id,
+        status_filter=status_filter,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.patch("/products/{product_id}/status", response_model=ProductDetailResponse)
+def admin_toggle_product_moderation(
+    product_id: UUID,
+    payload: AdminProductStatusUpdateRequest,
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> ProductDetailResponse:
+    """Admin-only product suspension / reinstatement."""
+    return marketplace_service.admin_update_product_moderation(
+        db,
+        product_id,
+        is_suspended=payload.is_suspended,
+        reason=payload.reason,
+    )
+
+
+@router.get("/products/{product_id}/images/{image_id}/content")
+def admin_preview_product_image(
+    product_id: UUID,
+    image_id: UUID,
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Protected admin-only preview of any product image, including suspended listings."""
+    image = marketplace_service.get_admin_product_image(db, product_id, image_id)
+    file_path = resolve_stored_image_path(image.storage_filename)
+    ext = file_path.suffix or ".bin"
+    return FileResponse(
+        path=file_path,
+        media_type=image.content_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="product-{image.id}{ext}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get("/categories", response_model=list[CategoryResponse])
+def admin_list_categories(
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> list[CategoryResponse]:
+    return marketplace_service.list_categories(db, include_inactive=True)
+
+
+@router.post(
+    "/categories",
+    response_model=CategoryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def admin_create_category(
+    payload: CategoryCreateRequest,
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> CategoryResponse:
+    return marketplace_service.create_category(db, payload)
+
+
+@router.put("/categories/{category_id}", response_model=CategoryResponse)
+def admin_update_category(
+    category_id: UUID,
+    payload: CategoryUpdateRequest,
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> CategoryResponse:
+    return marketplace_service.update_category(db, category_id, payload)

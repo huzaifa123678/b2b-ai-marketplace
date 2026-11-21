@@ -14,9 +14,35 @@ import type {
   TokenResponse,
   UserSummary,
 } from "../types/auth";
+import type {
+  AdminCatalogOverview,
+  Category,
+  PaginatedProductsResponse,
+  PriceCalculationResponse,
+  PricingTierInput,
+  ProductCreatePayload,
+  ProductDetail,
+  ProductImage,
+  ProductUpdatePayload,
+  PublicSupplierStorefront,
+  PublicSupplierSummary,
+  SupplierInventoryDashboard,
+} from "../types/marketplace";
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
+
+export function resolveMediaUrl(relativeOrAbsoluteUrl: string): string {
+  if (/^https?:\/\//i.test(relativeOrAbsoluteUrl)) {
+    return relativeOrAbsoluteUrl;
+  }
+  try {
+    const origin = new URL(API_BASE_URL).origin;
+    return `${origin}${relativeOrAbsoluteUrl}`;
+  } catch {
+    return relativeOrAbsoluteUrl;
+  }
+}
 
 const TOKEN_STORAGE_KEY = "nexusb2b_access_token";
 
@@ -77,11 +103,11 @@ function extractErrorMessage(body: unknown, fallback: string): string {
 
 async function apiRequest<T>(
   path: string,
-  options: RequestInit & { auth?: boolean } = {}
+  options: RequestInit & { auth?: boolean; isFormData?: boolean } = {}
 ): Promise<T> {
-  const { auth = false, headers = {}, ...rest } = options;
+  const { auth = false, isFormData = false, headers = {}, ...rest } = options;
   const finalHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(headers as Record<string, string>),
   };
 
@@ -105,6 +131,10 @@ async function apiRequest<T>(
     );
   }
 
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
   let data: unknown = null;
   const contentType = response.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
@@ -122,9 +152,21 @@ async function apiRequest<T>(
   return data as T;
 }
 
+function toQueryString(params: Record<string, string | number | undefined | null>): string {
+  const sp = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && String(value).trim() !== "") {
+      sp.set(key, String(value).trim());
+    }
+  });
+  const qs = sp.toString();
+  return qs ? `?${qs}` : "";
+}
+
 export const api = {
   health: () => apiRequest<{ status: string; database: string }>("/health"),
 
+  // Auth
   registerBuyer: (payload: BuyerRegisterPayload) =>
     apiRequest<TokenResponse>("/auth/register/buyer", {
       method: "POST",
@@ -155,6 +197,7 @@ export const api = {
       auth: true,
     }),
 
+  // Buyer profile & dashboard
   getBuyerDashboard: () =>
     apiRequest<BuyerDashboardResponse>("/buyer/dashboard", {
       method: "GET",
@@ -174,6 +217,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Supplier profile & dashboard
   getSupplierDashboard: () =>
     apiRequest<SupplierDashboardResponse>("/supplier/dashboard", {
       method: "GET",
@@ -193,25 +237,204 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Categories
+  getCategories: () =>
+    apiRequest<Category[]>("/categories", {
+      method: "GET",
+      auth: true,
+    }),
+
+  // Supplier products, pricing, inventory & images
+  getSupplierProducts: (params?: {
+    q?: string;
+    status_filter?: string;
+    stock_status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedProductsResponse>(
+      `/supplier/products${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getSupplierProduct: (productId: string) =>
+    apiRequest<ProductDetail>(`/supplier/products/${productId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  createSupplierProduct: (payload: ProductCreatePayload) =>
+    apiRequest<ProductDetail>("/supplier/products", {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  updateSupplierProduct: (productId: string, payload: ProductUpdatePayload) =>
+    apiRequest<ProductDetail>(`/supplier/products/${productId}`, {
+      method: "PUT",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  deactivateSupplierProduct: (productId: string) =>
+    apiRequest<ProductDetail>(`/supplier/products/${productId}`, {
+      method: "DELETE",
+      auth: true,
+    }),
+
+  setProductPricingTiers: (productId: string, tiers: PricingTierInput[]) =>
+    apiRequest<ProductDetail>(`/supplier/products/${productId}/pricing-tiers`, {
+      method: "PUT",
+      auth: true,
+      body: JSON.stringify({ tiers }),
+    }),
+
+  updateProductInventory: (
+    productId: string,
+    payload: { available_quantity: number; low_stock_threshold?: number }
+  ) =>
+    apiRequest<ProductDetail>(`/supplier/products/${productId}/inventory`, {
+      method: "PUT",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  getSupplierInventory: (stock_status?: string) =>
+    apiRequest<SupplierInventoryDashboard>(
+      `/supplier/inventory${toQueryString({ stock_status })}`,
+      { method: "GET", auth: true }
+    ),
+
+  uploadProductImage: (productId: string, file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return apiRequest<ProductImage>(`/supplier/products/${productId}/images`, {
+      method: "POST",
+      auth: true,
+      isFormData: true,
+      body: formData,
+    });
+  },
+
+  deleteProductImage: (productId: string, imageId: string) =>
+    apiRequest<void>(`/supplier/products/${productId}/images/${imageId}`, {
+      method: "DELETE",
+      auth: true,
+    }),
+
+  // Buyer Marketplace Catalog, Detail, Bulk Pricing & Storefronts
+  browseMarketplaceProducts: (params?: {
+    q?: string;
+    category_id?: string;
+    subcategory_id?: string;
+    supplier_id?: string;
+    min_price?: string;
+    max_price?: string;
+    sort_by?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedProductsResponse>(
+      `/marketplace/products${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getMarketplaceProduct: (productId: string) =>
+    apiRequest<ProductDetail>(`/marketplace/products/${productId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  calculateBulkPrice: (productId: string, quantity: number) =>
+    apiRequest<PriceCalculationResponse>(
+      `/marketplace/products/${productId}/calculate-price`,
+      {
+        method: "POST",
+        auth: true,
+        body: JSON.stringify({ quantity }),
+      }
+    ),
+
+  getMarketplaceSuppliers: () =>
+    apiRequest<PublicSupplierSummary[]>("/marketplace/suppliers", {
+      method: "GET",
+      auth: true,
+    }),
+
+  getSupplierStorefront: (supplierId: string) =>
+    apiRequest<PublicSupplierStorefront>(`/marketplace/suppliers/${supplierId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  // Admin
   getAdminDashboard: () =>
     apiRequest<AdminDashboardResponse>("/admin/dashboard", {
       method: "GET",
       auth: true,
     }),
 
-  getAdminBuyers: (search?: string) => {
-    const query = search ? `?search=${encodeURIComponent(search)}` : "";
-    return apiRequest<AdminBuyerRecord[]>(`/admin/buyers${query}`, {
+  getAdminBuyers: (search?: string) =>
+    apiRequest<AdminBuyerRecord[]>(`/admin/buyers${toQueryString({ search })}`, {
       method: "GET",
       auth: true,
-    });
-  },
+    }),
 
-  getAdminSuppliers: (search?: string) => {
-    const query = search ? `?search=${encodeURIComponent(search)}` : "";
-    return apiRequest<AdminSupplierRecord[]>(`/admin/suppliers${query}`, {
+  getAdminSuppliers: (search?: string) =>
+    apiRequest<AdminSupplierRecord[]>(
+      `/admin/suppliers${toQueryString({ search })}`,
+      { method: "GET", auth: true }
+    ),
+
+  getAdminProducts: (params?: {
+    q?: string;
+    category_id?: string;
+    supplier_id?: string;
+    status_filter?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<AdminCatalogOverview>(
+      `/admin/products${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  adminToggleProductStatus: (
+    productId: string,
+    is_suspended: boolean,
+    reason?: string | null
+  ) =>
+    apiRequest<ProductDetail>(`/admin/products/${productId}/status`, {
+      method: "PATCH",
+      auth: true,
+      body: JSON.stringify({ is_suspended, reason: reason ?? null }),
+    }),
+
+  getAdminCategories: () =>
+    apiRequest<Category[]>("/admin/categories", {
       method: "GET",
       auth: true,
-    });
-  },
+    }),
+
+  createAdminCategory: (payload: {
+    name: string;
+    parent_id?: string | null;
+    description?: string | null;
+  }) =>
+    apiRequest<Category>("/admin/categories", {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminCategory: (
+    categoryId: string,
+    payload: { name?: string; description?: string | null; is_active?: boolean }
+  ) =>
+    apiRequest<Category>(`/admin/categories/${categoryId}`, {
+      method: "PUT",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
 };

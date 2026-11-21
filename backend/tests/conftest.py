@@ -12,9 +12,20 @@ from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
+from app.core.rate_limit import login_rate_limiter
 from app.db.session import get_db
 from app.main import app
-from app.models import BuyerProfile, RevokedToken, SupplierProfile, User
+from app.models import (
+    BuyerProfile,
+    Category,
+    InventoryRecord,
+    Product,
+    ProductImage,
+    ProductPricingTier,
+    RevokedToken,
+    SupplierProfile,
+    User,
+)
 
 settings = get_settings()
 TEST_DB_URL = settings.TEST_DATABASE_URL
@@ -23,7 +34,7 @@ if not TEST_DB_URL:
 if TEST_DB_URL == settings.DATABASE_URL:
     raise RuntimeError("TEST_DATABASE_URL must point to a separate test database, not DATABASE_URL.")
 
-test_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
+test_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, hide_parameters=True, future=True)
 TestingSessionLocal = sessionmaker(
     bind=test_engine,
     autoflush=False,
@@ -31,6 +42,40 @@ TestingSessionLocal = sessionmaker(
     expire_on_commit=False,
     class_=Session,
 )
+
+# Seeded category slugs preserved across test cleanups
+SEEDED_CATEGORY_SLUGS = {
+    "electronics-it",
+    "construction-materials",
+    "office-industrial-supplies",
+    "textiles-apparel",
+    "business-laptops",
+    "networking-equipment",
+    "servers-storage",
+    "cement-concrete",
+    "steel-rebar",
+    "office-furniture",
+    "packaging-logistics",
+    "wholesale-fabrics",
+    "corporate-uniforms",
+}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated_upload_dir(tmp_path_factory: pytest.TempPathFactory) -> Generator[Path, None, None]:
+    """Direct all test image uploads into an isolated pytest temporary directory."""
+    upload_dir = tmp_path_factory.mktemp("stage2_uploads")
+    original = os.environ.get("UPLOAD_DIR")
+    os.environ["UPLOAD_DIR"] = str(upload_dir)
+    get_settings.cache_clear()
+    try:
+        yield upload_dir
+    finally:
+        if original is None:
+            os.environ.pop("UPLOAD_DIR", None)
+        else:
+            os.environ["UPLOAD_DIR"] = original
+        get_settings.cache_clear()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -54,24 +99,43 @@ def apply_test_migrations() -> Generator[None, None, None]:
     test_engine.dispose()
 
 
+def _cleanup_test_tables(db: Session) -> None:
+    db.execute(delete(ProductImage))
+    db.execute(delete(ProductPricingTier))
+    db.execute(delete(InventoryRecord))
+    db.execute(delete(Product))
+    # Delete non-seeded categories (subcategories first, then parents)
+    db.execute(
+        delete(Category).where(
+            Category.parent_id.is_not(None),
+            Category.slug.not_in(SEEDED_CATEGORY_SLUGS),
+        )
+    )
+    db.execute(
+        delete(Category).where(
+            Category.parent_id.is_(None),
+            Category.slug.not_in(SEEDED_CATEGORY_SLUGS),
+        )
+    )
+    db.execute(delete(RevokedToken))
+    db.execute(delete(BuyerProfile))
+    db.execute(delete(SupplierProfile))
+    db.execute(delete(User))
+    db.commit()
+
+
 @pytest.fixture()
 def db_session() -> Generator[Session, None, None]:
-    """Provide a clean database session per test while keeping seeded roles intact."""
+    """Provide a clean database session per test while keeping seeded roles and categories intact."""
+    login_rate_limiter.reset()
     db = TestingSessionLocal()
     try:
-        db.execute(delete(RevokedToken))
-        db.execute(delete(BuyerProfile))
-        db.execute(delete(SupplierProfile))
-        db.execute(delete(User))
-        db.commit()
+        _cleanup_test_tables(db)
         yield db
     finally:
+        login_rate_limiter.reset()
         db.rollback()
-        db.execute(delete(RevokedToken))
-        db.execute(delete(BuyerProfile))
-        db.execute(delete(SupplierProfile))
-        db.execute(delete(User))
-        db.commit()
+        _cleanup_test_tables(db)
         db.close()
 
 
