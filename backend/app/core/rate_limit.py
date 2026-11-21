@@ -43,6 +43,7 @@ class LoginRateLimiter:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._next_reservation_id = 1
+        self._in_flight: set[int] = set()
         # Maps bucket key -> deque of (monotonic_timestamp, reservation_id)
         self._attempts: dict[str, deque[tuple[float, int]]] = {}
 
@@ -51,11 +52,14 @@ class LoginRateLimiter:
         if bucket is None:
             return deque()
         cutoff = now - window
-        while bucket and bucket[0][0] <= cutoff:
-            bucket.popleft()
-        if not bucket:
+        pruned = deque(
+            item for item in bucket if item[0] > cutoff or item[1] in self._in_flight
+        )
+        if pruned:
+            self._attempts[key] = pruned
+        else:
             self._attempts.pop(key, None)
-        return bucket
+        return pruned
 
     def _evict_if_oversized(self, now: float, window: int) -> None:
         if len(self._attempts) < _MAX_TRACKED_KEYS:
@@ -64,13 +68,21 @@ class LoginRateLimiter:
         stale_keys = [
             key
             for key, bucket in self._attempts.items()
-            if not bucket or bucket[-1][0] <= cutoff
+            if (not bucket or bucket[-1][0] <= cutoff)
+            and all(item[1] not in self._in_flight for item in bucket)
         ]
         for key in stale_keys:
             self._attempts.pop(key, None)
         while len(self._attempts) >= _MAX_TRACKED_KEYS:
-            oldest_key = next(iter(self._attempts))
-            self._attempts.pop(oldest_key, None)
+            candidate = next(
+                (
+                    key
+                    for key, bucket in self._attempts.items()
+                    if all(item[1] not in self._in_flight for item in bucket)
+                ),
+                next(iter(self._attempts)),
+            )
+            self._attempts.pop(candidate, None)
 
     def _remove_reservation(self, key: str, reservation_id: int) -> None:
         bucket = self._attempts.get(key)
@@ -100,18 +112,22 @@ class LoginRateLimiter:
             acct_bucket = self._prune_bucket(acct_key, now, window)
             ip_bucket = self._prune_bucket(ip_key, now, window)
 
+            blocked = False
             retry_after = 0
             if len(acct_bucket) >= max_acct:
+                blocked = True
                 retry_after = max(retry_after, math.ceil(window - (now - acct_bucket[0][0])))
             if len(ip_bucket) >= max_ip:
+                blocked = True
                 retry_after = max(retry_after, math.ceil(window - (now - ip_bucket[0][0])))
 
-            if retry_after > 0:
+            if blocked:
                 return False, max(1, retry_after), None
 
             self._evict_if_oversized(now, window)
             reservation_id = self._next_reservation_id
             self._next_reservation_id += 1
+            self._in_flight.add(reservation_id)
 
             acct_bucket.append((now, reservation_id))
             ip_bucket.append((now, reservation_id))
@@ -121,15 +137,27 @@ class LoginRateLimiter:
 
     def settle_failure(self, client_ip: str, email: str, reservation_id: int) -> None:
         """Finalize a failed authentication attempt (keeps the reserved slot counted)."""
-        # The slot was already atomically reserved in both buckets by `acquire()`.
-        _ = (client_ip, email, reservation_id)
+        _ = (client_ip, email)
+        with self._lock:
+            self._in_flight.discard(reservation_id)
 
     def settle_success(self, client_ip: str, email: str, reservation_id: int) -> None:
-        """Clear the per-(ip, email) failure bucket and release the IP slot after valid login."""
+        """Clear prior settled account failures while preserving other active in-flight reservations."""
         acct_key = _account_key(client_ip, email)
         ip_key = _ip_key(client_ip)
         with self._lock:
-            self._attempts.pop(acct_key, None)
+            self._in_flight.discard(reservation_id)
+            bucket = self._attempts.get(acct_key)
+            if bucket:
+                preserved = deque(
+                    item
+                    for item in bucket
+                    if item[1] != reservation_id and item[1] in self._in_flight
+                )
+                if preserved:
+                    self._attempts[acct_key] = preserved
+                else:
+                    self._attempts.pop(acct_key, None)
             self._remove_reservation(ip_key, reservation_id)
 
     def settle_release(self, client_ip: str, email: str, reservation_id: int) -> None:
@@ -137,6 +165,7 @@ class LoginRateLimiter:
         acct_key = _account_key(client_ip, email)
         ip_key = _ip_key(client_ip)
         with self._lock:
+            self._in_flight.discard(reservation_id)
             self._remove_reservation(acct_key, reservation_id)
             self._remove_reservation(ip_key, reservation_id)
 
@@ -144,6 +173,7 @@ class LoginRateLimiter:
         """Reset all tracked rate-limit buckets (used by automated test fixtures)."""
         with self._lock:
             self._attempts.clear()
+            self._in_flight.clear()
             self._next_reservation_id = 1
 
 

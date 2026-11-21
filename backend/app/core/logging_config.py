@@ -307,15 +307,23 @@ class SafeStreamHandler(logging.StreamHandler):
 
 
 def _iter_exception_chain(exc: BaseException | None) -> list[BaseException]:
-    """Walk an exception and its __cause__ / __context__ chain without risking cycles."""
+    """Walk an exception graph across __cause__, __context__, and nested BaseExceptionGroups."""
     chain: list[BaseException] = []
     visited: set[int] = set()
-    current = exc
-    while current is not None and id(current) not in visited:
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in visited:
+            continue
         visited.add(id(current))
         chain.append(current)
-        next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
-        current = next_exc
+        if isinstance(current, BaseExceptionGroup):
+            for sub_exc in reversed(current.exceptions):
+                stack.append(sub_exc)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
     return chain
 
 

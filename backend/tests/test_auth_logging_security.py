@@ -422,3 +422,121 @@ def test_login_rate_limiter_releases_reservation_after_unexpected_error(monkeypa
     # Because the transient error released its reservation, the retry succeeds instead of 429
     res = auth.login(req, payload, db=None)
     assert res.user.role == "BUYER"
+
+
+def test_nested_exception_group_with_sqlalchemy_error_omits_sql_and_driver_details() -> None:
+    """SQLAlchemy errors nested inside ExceptionGroups must omit SQL, params, and driver values."""
+    import sys
+    from sqlalchemy.exc import DataError
+
+    class FakeDriverError(Exception):
+        sqlstate = "22P02"
+
+    synthetic_hash = "$argon2id$v=19$m=65536,t=3,p=4$GroupSalt$NestedGroupHash99"
+    driver_leak = "DriverLeakValue88"
+    email_leak = "group.user@example.com"
+
+    stream = StringIO()
+    handler = SafeStreamHandler(stream)
+    handler.addFilter(SensitiveDataFilter())
+
+    try:
+        db_err = DataError(
+            "INSERT INTO users (email, password_hash) VALUES (%(email)s, %(password_hash)s)",
+            {"email": email_leak, "password_hash": synthetic_hash},
+            FakeDriverError(f"DETAIL: Key (raw_col)=({driver_leak}) is invalid"),
+        )
+        inner_group = ExceptionGroup("inner task group", [db_err])
+        raise ExceptionGroup("outer task group", [ValueError("unrelated"), inner_group])
+    except ExceptionGroup:
+        record = logging.LogRecord(
+            "uvicorn.error",
+            logging.ERROR,
+            __file__,
+            1,
+            "Grouped request failure",
+            (),
+            sys.exc_info(),
+        )
+        handler.handle(record)
+
+    logged = stream.getvalue()
+    assert "Grouped request failure" in logged
+    assert "sqlalchemy.exc.DataError" in logged
+    assert '"sqlstate":"22P02"' in logged
+    for sensitive in ("INSERT INTO users", email_leak, synthetic_hash, driver_leak):
+        assert sensitive not in logged
+
+
+def test_successful_login_preserves_other_in_flight_reservations_for_same_account(
+    monkeypatch,
+) -> None:
+    """A successful login must not clear active reservations belonging to other in-flight logins."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from fastapi import HTTPException, Request
+    from app.api.v1 import auth
+    from app.core import rate_limit
+    from app.schemas.auth import LoginRequest
+
+    settings = SimpleNamespace(
+        LOGIN_RATE_LIMIT_MAX_ATTEMPTS=2,
+        LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS=10,
+        LOGIN_RATE_LIMIT_WINDOW_SECONDS=60,
+    )
+    monkeypatch.setattr(rate_limit, "get_settings", lambda: settings)
+    monkeypatch.setattr(auth, "login_rate_limiter", rate_limit.LoginRateLimiter())
+
+    first_started = Event()
+    third_started = Event()
+    release_slow = Event()
+
+    def controlled_auth(db, payload):
+        if payload.password == "SlowWrongFirst1":
+            first_started.set()
+            assert release_slow.wait(timeout=5)
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        if payload.password == "SlowWrongThird3":
+            third_started.set()
+            assert release_slow.wait(timeout=5)
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        if payload.password == "FastValidSecond2":
+            return SimpleNamespace(
+                user=SimpleNamespace(id="00000000-0000-4000-8000-000000000002", role="BUYER")
+            )
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    monkeypatch.setattr(auth.auth_service, "authenticate_user", controlled_auth)
+
+    def send_login(password: str) -> int:
+        req = Request({"type": "http", "client": ("192.0.2.77", 4321)})
+        payload = LoginRequest(email="shared.account@example.com", password=password)
+        try:
+            auth.login(req, payload, db=None)
+            return 200
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_first = pool.submit(send_login, "SlowWrongFirst1")
+        try:
+            assert first_started.wait(timeout=5)
+            # Second concurrent login succeeds while first is still active.
+            assert send_login("FastValidSecond2") == 200
+
+            # Third login occupies the second slot (with first still in flight => 2/2).
+            fut_third = pool.submit(send_login, "SlowWrongThird3")
+            assert third_started.wait(timeout=5)
+
+            # Fourth concurrent login MUST be throttled with 429 because first + third are active.
+            fourth_status = send_login("FourthConcurrent4")
+        finally:
+            release_slow.set()
+
+        assert fut_first.result(timeout=5) == 401
+        assert fut_third.result(timeout=5) == 401
+
+    assert fourth_status == 429
+    # Both slow requests settled as failures (2/2), so a subsequent attempt is still throttled.
+    assert send_login("FifthAfterFailures5") == 429
