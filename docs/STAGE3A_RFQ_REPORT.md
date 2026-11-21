@@ -49,22 +49,34 @@ Running `pytest tests/test_stage3a_rfq.py -q --tb=line` prior to writing Stage 3
 | Check | Command | Result |
 |---|---|---|
 | **Alembic Migration Round-Trip** | `upgrade head` -> `downgrade base` -> `upgrade head` -> `current` | **PASS** — `0005_stage3a_rfqs (head)` |
-| **Backend Pytest Suite** | `backend/.venv/Scripts/pytest.exe -q` | **100 passed, 0 failed** (91 Stage 1/2 + 9 Stage 3A tests) |
-| **Frontend Vitest Suite** | `cd frontend && npm test -- --run` | **15 passed, 0 failed** (11 Stage 1/2 + 4 Stage 3A tests) |
+| **Backend Pytest Suite** | `backend/.venv/Scripts/pytest.exe -q` | **111 passed, 0 failed** (91 Stage 1/2 + 11 Stage 3A committed + 9 Codex independent tests) |
+| **Frontend Vitest Suite** | `cd frontend && npm test -- --run` | **25 passed, 0 failed** (11 Stage 1/2 + 9 Stage 3A committed + 5 Codex independent tests) |
 | **Frontend Production Build** | `cd frontend && npm run build` (`tsc -b && vite build`) | **PASS** — 0 TypeScript/Vite errors |
-| **Playwright Real-Browser E2E** | `stage1.spec.ts`, `stage2.spec.ts`, `stage3a_rfq.spec.ts` (Chrome) | **4 passed, 0 failed** (17.9s) + live Uvicorn zero-query log assertions passed |
+| **Playwright Real-Browser E2E** | `stage1.spec.ts`, `stage2.spec.ts`, `stage3a_rfq.spec.ts` (Chrome) | **4 passed, 0 failed** (17.1s) + live Uvicorn zero-query log assertions passed |
 
 ---
 
-## 3. Repository & Branch Hygiene
+## 3. Confirmed Codex Findings Fixed (Batch Update)
+
+All five confirmed Stage 3A Codex findings were reproduced via TDD before fixing and verified across both permanent committed regression tests and Codex's independent tests:
+
+1. **RFQ Quantity Parsing (`frontend/src/pages/ProductDetailPage.tsx`):** Replaced `Number.parseInt(rfqQuantity, 10)` (which truncated `1e2` to `1`) with full-string numeric parsing via `Number(trimmed)` + `Number.isSafeInteger` and explicit `min_order_quantity .. 10_000_000` bounds validation (`max={10_000_000}` on input).
+2. **RFQ Pagination (`frontend/src/pages/BuyerRfqsPage.tsx`, `frontend/src/pages/SupplierRfqsPage.tsx`):** Added `page` / `totalPages` state and accessible `Previous` / `Next` pagination controls backed by API pagination metadata, resetting to page 1 on filter change and clamping cleanly if cancelling/declining empties a trailing page.
+3. **Filter Race Conditions (`frontend/src/pages/BuyerRfqsPage.tsx`, `frontend/src/pages/SupplierRfqsPage.tsx`):** Added monotonic request sequence tracking (`requestSeqRef`) + mount lifecycle guard so delayed responses from superseded filter/page requests are ignored and never overwrite newer results.
+4. **PostgreSQL NUL Character Rejection (`backend/app/schemas/rfq.py`):** Rejected `\x00` in `requirements`, `delivery_city`, `delivery_address`, and cancel/decline `reason` with HTTP `422` before any database operation, preventing HTTP `500` and partial state mutations.
+5. **Pagination Page Overflow (`backend/app/api/v1/buyer.py`, `backend/app/api/v1/supplier.py`, `backend/app/api/v1/admin.py`, `backend/app/services/rfq_service.py`):** Enforced `le=100_000` on `page` across buyer, supplier, and admin RFQ endpoints (HTTP `422` on extreme values like `2**63`) and short-circuited `_paginate_rfqs` with `items=[]` whenever `total == 0` or `page > total_pages`.
+
+---
+
+## 4. Repository & Branch Hygiene
 - `main` remains untouched at `f15f8d13c9342d32a3442c64f29f2e3a0086db49`.
 - `setup-local-browser-demo` remains untouched and unmerged at `d328caca7157d591383e0732cec3a2e502747884` (none of its files are on `stage3-rfq-orders`).
-- All six untracked Codex Stage 2 review reports in `docs/` remain preserved and uncommitted.
+- All six untracked Codex Stage 2 review reports in `docs/` and Codex's two untracked Stage 3A independent test files remain preserved untouched.
 - No `.env`, credentials, or secret files are staged or committed.
 
 ---
 
-## 4. Known Scope Boundaries & Remaining Next Steps (Post-Review)
+## 5. Known Scope Boundaries & Remaining Next Steps (Post-Review)
 - **Stage 3B (Quotations):** Suppliers cannot yet submit priced quotations against `OPEN` RFQs; only reviewing and declining are active in Stage 3A.
 - **Stage 3C (Bulk Orders):** Stock reservation (`available_quantity -> reserved_quantity`) and bulk order creation will be introduced atomically in Stage 3C.
 - **Stage 3D (Order Tracking):** Supplier dispatch updates and buyer order-tracking timelines will be introduced in Stage 3D.

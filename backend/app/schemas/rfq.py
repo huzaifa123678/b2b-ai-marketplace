@@ -7,9 +7,15 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 
+def _reject_nul_chars(value: str) -> None:
+    if "\x00" in value:
+        raise ValueError("Text fields cannot contain NUL characters.")
+
+
 def _clean_optional_text(value: str | None) -> str | None:
     if value is None:
         return None
+    _reject_nul_chars(value)
     cleaned = value.strip()
     return cleaned or None
 
@@ -28,6 +34,7 @@ class RFQCreateRequest(BaseModel):
     @field_validator("requirements")
     @classmethod
     def validate_requirements(cls, value: str) -> str:
+        _reject_nul_chars(value)
         cleaned = value.strip()
         if len(cleaned) < 10:
             raise ValueError("Requirements must be at least 10 characters long.")

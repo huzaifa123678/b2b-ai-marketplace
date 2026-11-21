@@ -759,3 +759,99 @@ def test_rfq_preserves_product_snapshot_after_product_edit_and_deactivation(
     assert supplier_rfq.status_code == 200
     assert supplier_rfq.json()["product_name_snapshot"] == "Original Steel Beam"
 
+
+def test_rfq_rejects_nul_characters_across_create_cancel_and_decline(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Finding #4 regression: PostgreSQL-incompatible NUL bytes must return 422 without DB mutation."""
+    from sqlalchemy import func
+    from app.models import RFQ
+
+    sup_headers, _ = _register_supplier(client, "s3a.nul.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3a.nul.buy@example.com")
+    product = _create_product(client, sup_headers)
+
+    quiet_client = TestClient(app, raise_server_exceptions=False)
+
+    # Create with NUL byte in each text field -> 422 and zero rows created
+    for field_name in ("requirements", "delivery_city", "delivery_address"):
+        payload = {
+            "product_id": product["id"],
+            "requested_quantity": 10,
+            "requirements": "Valid wholesale specifications text.",
+            field_name: "Invalid NUL text\x00payload",
+        }
+        res = quiet_client.post("/api/v1/buyer/rfqs", headers=buy_headers, json=payload)
+        db_session.rollback()
+        assert res.status_code == 422, f"Expected 422 for NUL in {field_name}, got {res.status_code}"
+        assert db_session.scalar(select(func.count()).select_from(RFQ)) == 0
+
+    # Create a valid OPEN RFQ, then verify NUL in cancel/decline reason returns 422 without state change
+    created = client.post(
+        "/api/v1/buyer/rfqs",
+        headers=buy_headers,
+        json={
+            "product_id": product["id"],
+            "requested_quantity": 15,
+            "requirements": "Valid wholesale specifications for cancel/decline NUL check.",
+        },
+    )
+    assert created.status_code == 201
+    rfq_id = created.json()["id"]
+
+    for role_path, action, headers in (
+        ("buyer", "cancel", buy_headers),
+        ("supplier", "decline", sup_headers),
+    ):
+        res = quiet_client.post(
+            f"/api/v1/{role_path}/rfqs/{rfq_id}/{action}",
+            headers=headers,
+            json={"reason": "Invalid reason\x00suffix"},
+        )
+        db_session.rollback()
+        assert res.status_code == 422, f"Expected 422 for {role_path} {action}, got {res.status_code}"
+        current = client.get(f"/api/v1/buyer/rfqs/{rfq_id}", headers=buy_headers).json()
+        assert current["status"] == "OPEN"
+        assert current["status_reason"] is None
+        assert current["closed_at"] is None
+
+
+def test_rfq_list_rejects_extreme_page_overflow_across_all_roles(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Finding #5 regression: Extreme pagination values must never cause PostgreSQL offset overflow (500)."""
+    admin_headers = _create_admin(client, db_session)
+    sup_headers, _ = _register_supplier(client, "s3a.ovf.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3a.ovf.buy@example.com")
+
+    quiet_client = TestClient(app, raise_server_exceptions=False)
+    role_headers = {
+        "buyer": buy_headers,
+        "supplier": sup_headers,
+        "admin": admin_headers,
+    }
+
+    for role_path, headers in role_headers.items():
+        for extreme_page in (str(2**63), "100001"):
+            res = quiet_client.get(
+                f"/api/v1/{role_path}/rfqs",
+                headers=headers,
+                params={"page": extreme_page, "page_size": 50},
+            )
+            db_session.rollback()
+            assert res.status_code == 422, (
+                f"Expected 422 for {role_path} page={extreme_page}, got {res.status_code}"
+            )
+
+        # Valid empty high page within bounds returns 200 with empty items
+        empty_high = client.get(
+            f"/api/v1/{role_path}/rfqs",
+            headers=headers,
+            params={"page": 500, "page_size": 50},
+        )
+        assert empty_high.status_code == 200
+        assert empty_high.json()["items"] == []
+
+

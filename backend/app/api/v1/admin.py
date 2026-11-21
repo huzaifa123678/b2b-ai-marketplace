@@ -159,7 +159,7 @@ def admin_update_category(
 @router.get("/rfqs", response_model=PaginatedRFQResponse)
 def admin_list_rfqs(
     rfq_status: RFQStatus | None = Query(default=None, alias="status"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     _admin: User = Depends(require_roles(RoleName.ADMIN)),
     db: Session = Depends(get_db),

@@ -114,15 +114,26 @@ export function ProductDetailPage() {
     };
   }, [product, quantityInput]);
 
+  const MAX_RFQ_QUANTITY = 10_000_000;
+
   const handleRfqSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!product) return;
 
-    const parsedQty = Number.parseInt(rfqQuantity, 10);
-    if (!Number.isInteger(parsedQty) || parsedQty < product.min_order_quantity) {
+    const trimmedQty = rfqQuantity.trim();
+    const parsedQty = trimmedQty === "" ? Number.NaN : Number(trimmedQty);
+    if (!Number.isSafeInteger(parsedQty)) {
+      setRfqError("Requested quantity must be a valid whole number.");
+      return;
+    }
+    if (parsedQty < product.min_order_quantity) {
       setRfqError(
         `Requested quantity must be at least ${product.min_order_quantity}.`
       );
+      return;
+    }
+    if (parsedQty > MAX_RFQ_QUANTITY) {
+      setRfqError("Requested quantity cannot exceed 10,000,000 units.");
       return;
     }
     if (rfqRequirements.trim().length < 10) {
@@ -476,6 +487,7 @@ export function ProductDetailPage() {
                         type="number"
                         required
                         min={product.min_order_quantity}
+                        max={MAX_RFQ_QUANTITY}
                         value={rfqQuantity}
                         onChange={(e) => setRfqQuantity(e.target.value)}
                         className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"

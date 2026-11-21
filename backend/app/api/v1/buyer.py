@@ -80,7 +80,7 @@ def create_rfq(
 @router.get("/rfqs", response_model=PaginatedRFQResponse)
 def list_own_rfqs(
     rfq_status: RFQStatus | None = Query(default=None, alias="status"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.BUYER)),
     db: Session = Depends(get_db),

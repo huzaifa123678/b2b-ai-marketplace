@@ -109,6 +109,15 @@ def _paginate_rfqs(
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
 
+    if total == 0 or page > total_pages:
+        return PaginatedRFQResponse(
+            items=[],
+            total=int(total),
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
     rows = list(
         db.scalars(
             stmt.options(*_rfq_eager_options())

@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   ClipboardList,
   MapPin,
   Package,
@@ -45,6 +47,8 @@ function statusBadgeClass(status: RFQStatus): string {
 
 export function BuyerRfqsPage() {
   const [statusFilter, setStatusFilter] = useState<RFQStatus | "ALL">("ALL");
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
   const [rfqs, setRfqs] = useState<RFQDetail[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -55,31 +59,59 @@ export function BuyerRfqsPage() {
   const [cancelReason, setCancelReason] = useState("");
   const [submittingId, setSubmittingId] = useState<string | null>(null);
 
-  const loadRfqs = useCallback(async (selectedStatus: RFQStatus | "ALL") => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await api.getBuyerRfqs({
-        status: selectedStatus === "ALL" ? undefined : selectedStatus,
-        page: 1,
-        page_size: 50,
-      });
-      setRfqs(res.items);
-      setTotal(res.total);
-    } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to load your quotation requests."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    void loadRfqs(statusFilter);
-  }, [loadRfqs, statusFilter]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadRfqs = useCallback(
+    async (selectedStatus: RFQStatus | "ALL", targetPage: number) => {
+      const seq = ++requestSeqRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.getBuyerRfqs({
+          status: selectedStatus === "ALL" ? undefined : selectedStatus,
+          page: targetPage,
+          page_size: 50,
+        });
+        if (!mountedRef.current || seq !== requestSeqRef.current) {
+          return;
+        }
+        const computedTotalPages = Math.max(1, res.total_pages || 1);
+        setRfqs(res.items);
+        setTotal(res.total);
+        setTotalPages(computedTotalPages);
+        if (res.items.length === 0 && targetPage > computedTotalPages) {
+          setPage(computedTotalPages);
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== requestSeqRef.current) {
+          return;
+        }
+        setError(
+          err instanceof ApiError
+            ? err.message
+            : "Failed to load your quotation requests."
+        );
+      } finally {
+        if (mountedRef.current && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void loadRfqs(statusFilter, page);
+  }, [loadRfqs, statusFilter, page]);
 
   const handleConfirmCancel = async (rfqId: string) => {
     setSubmittingId(rfqId);
@@ -92,7 +124,7 @@ export function BuyerRfqsPage() {
       setFeedback(`RFQ ${updated.rfq_number} has been cancelled.`);
       setCancellingId(null);
       setCancelReason("");
-      await loadRfqs(statusFilter);
+      await loadRfqs(statusFilter, page);
     } catch (err) {
       setError(
         err instanceof ApiError ? err.message : "Failed to cancel RFQ."
@@ -117,7 +149,10 @@ export function BuyerRfqsPage() {
             <button
               key={opt.value}
               type="button"
-              onClick={() => setStatusFilter(opt.value)}
+              onClick={() => {
+                setStatusFilter(opt.value);
+                setPage(1);
+              }}
               className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 statusFilter === opt.value
                   ? "bg-brand-700 text-white shadow-sm"
@@ -298,6 +333,37 @@ export function BuyerRfqsPage() {
               )}
             </article>
           ))}
+
+          {totalPages > 1 && (
+            <nav
+              aria-label="Buyer RFQ pagination"
+              className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm"
+            >
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((prev) => Math.max(1, prev - 1))}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ChevronLeft className="h-4 w-4" />
+                Previous
+              </button>
+              <span className="text-xs font-semibold text-slate-600">
+                Page {page} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() =>
+                  setPage((prev) => Math.min(totalPages, prev + 1))
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Next
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </nav>
+          )}
         </div>
       )}
     </DashboardLayout>
