@@ -60,6 +60,10 @@ export function SupplierRfqsPage() {
 
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const statusFilterRef = useRef<RFQStatus | "ALL">(statusFilter);
+  const pageRef = useRef<number>(page);
+  statusFilterRef.current = statusFilter;
+  pageRef.current = page;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -88,6 +92,7 @@ export function SupplierRfqsPage() {
         setTotal(res.total);
         setTotalPages(computedTotalPages);
         if (res.items.length === 0 && targetPage > computedTotalPages) {
+          pageRef.current = computedTotalPages;
           setPage(computedTotalPages);
         }
       } catch (err) {
@@ -120,16 +125,24 @@ export function SupplierRfqsPage() {
       const updated = await api.declineSupplierRfq(rfqId, {
         reason: declineReason.trim() || null,
       });
+      if (!mountedRef.current) {
+        return;
+      }
       setFeedback(`RFQ ${updated.rfq_number} has been declined.`);
       setDecliningId(null);
       setDeclineReason("");
-      await loadRfqs(statusFilter, page);
+      await loadRfqs(statusFilterRef.current, pageRef.current);
     } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
       setError(
         err instanceof ApiError ? err.message : "Failed to decline RFQ."
       );
     } finally {
-      setSubmittingId(null);
+      if (mountedRef.current) {
+        setSubmittingId(null);
+      }
     }
   };
 
@@ -149,6 +162,8 @@ export function SupplierRfqsPage() {
               key={opt.value}
               type="button"
               onClick={() => {
+                statusFilterRef.current = opt.value;
+                pageRef.current = 1;
                 setStatusFilter(opt.value);
                 setPage(1);
               }}
@@ -338,7 +353,11 @@ export function SupplierRfqsPage() {
               <button
                 type="button"
                 disabled={page <= 1}
-                onClick={() => setPage((prev) => Math.max(1, prev - 1))}
+                onClick={() => {
+                  const nextPage = Math.max(1, page - 1);
+                  pageRef.current = nextPage;
+                  setPage(nextPage);
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -350,9 +369,11 @@ export function SupplierRfqsPage() {
               <button
                 type="button"
                 disabled={page >= totalPages}
-                onClick={() =>
-                  setPage((prev) => Math.min(totalPages, prev + 1))
-                }
+                onClick={() => {
+                  const nextPage = Math.min(totalPages, page + 1);
+                  pageRef.current = nextPage;
+                  setPage(nextPage);
+                }}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Next

@@ -48,23 +48,26 @@ Running `pytest tests/test_stage3a_rfq.py -q --tb=line` prior to writing Stage 3
 ### Final Local Verification Results (Dedicated Test DB `b2b_ai_marketplace_test` Only)
 | Check | Command | Result |
 |---|---|---|
-| **Alembic Migration Round-Trip** | `upgrade head` -> `downgrade base` -> `upgrade head` -> `current` | **PASS** — `0005_stage3a_rfqs (head)` |
-| **Backend Pytest Suite** | `backend/.venv/Scripts/pytest.exe -q` | **111 passed, 0 failed** (91 Stage 1/2 + 11 Stage 3A committed + 9 Codex independent tests) |
-| **Frontend Vitest Suite** | `cd frontend && npm test -- --run` | **25 passed, 0 failed** (11 Stage 1/2 + 9 Stage 3A committed + 5 Codex independent tests) |
+| **Alembic Migration Round-Trip** | `upgrade head` -> `downgrade base` -> `upgrade head` -> `current` | **PASS** — `0006_stage3a_rfq_uniq_idx (head)` (zero ORM/DB drift on `rfqs`) |
+| **Backend Pytest Suite** | `backend/.venv/Scripts/pytest.exe -q` | **112 passed, 0 failed** (91 Stage 1/2 + 12 Stage 3A + 9 Codex independent tests) |
+| **Frontend Vitest Suite** | `cd frontend && npm test -- --run` | **29 passed, 0 failed** (11 Stage 1/2 + 11 Stage 3A + 5 independent + 2 action-timing audit tests) |
 | **Frontend Production Build** | `cd frontend && npm run build` (`tsc -b && vite build`) | **PASS** — 0 TypeScript/Vite errors |
-| **Playwright Real-Browser E2E** | `stage1.spec.ts`, `stage2.spec.ts`, `stage3a_rfq.spec.ts` (Chrome) | **4 passed, 0 failed** (17.1s) + live Uvicorn zero-query log assertions passed |
+| **Playwright Real-Browser E2E** | `stage1.spec.ts`, `stage2.spec.ts`, `stage3a_rfq.spec.ts` (Chrome) | **4 passed, 0 failed** (16.6s) + live Uvicorn zero-query log assertions passed |
 
 ---
 
-## 3. Confirmed Codex Findings Fixed (Batch Update)
+## 3. Confirmed Codex Findings Fixed
 
-All five confirmed Stage 3A Codex findings were reproduced via TDD before fixing and verified across both permanent committed regression tests and Codex's independent tests:
-
+### Batch 1 (5 Findings)
 1. **RFQ Quantity Parsing (`frontend/src/pages/ProductDetailPage.tsx`):** Replaced `Number.parseInt(rfqQuantity, 10)` (which truncated `1e2` to `1`) with full-string numeric parsing via `Number(trimmed)` + `Number.isSafeInteger` and explicit `min_order_quantity .. 10_000_000` bounds validation (`max={10_000_000}` on input).
 2. **RFQ Pagination (`frontend/src/pages/BuyerRfqsPage.tsx`, `frontend/src/pages/SupplierRfqsPage.tsx`):** Added `page` / `totalPages` state and accessible `Previous` / `Next` pagination controls backed by API pagination metadata, resetting to page 1 on filter change and clamping cleanly if cancelling/declining empties a trailing page.
 3. **Filter Race Conditions (`frontend/src/pages/BuyerRfqsPage.tsx`, `frontend/src/pages/SupplierRfqsPage.tsx`):** Added monotonic request sequence tracking (`requestSeqRef`) + mount lifecycle guard so delayed responses from superseded filter/page requests are ignored and never overwrite newer results.
 4. **PostgreSQL NUL Character Rejection (`backend/app/schemas/rfq.py`):** Rejected `\x00` in `requirements`, `delivery_city`, `delivery_address`, and cancel/decline `reason` with HTTP `422` before any database operation, preventing HTTP `500` and partial state mutations.
 5. **Pagination Page Overflow (`backend/app/api/v1/buyer.py`, `backend/app/api/v1/supplier.py`, `backend/app/api/v1/admin.py`, `backend/app/services/rfq_service.py`):** Enforced `le=100_000` on `page` across buyer, supplier, and admin RFQ endpoints (HTTP `422` on extreme values like `2**63`) and short-circuited `_paginate_rfqs` with `items=[]` whenever `total == 0` or `page > total_pages`.
+
+### Batch 2 (Final 2 Findings)
+6. **RFQ Action Timing Stale Closure (`frontend/src/pages/BuyerRfqsPage.tsx`, `frontend/src/pages/SupplierRfqsPage.tsx`):** Tracked live `statusFilterRef` and `pageRef` synchronously so cancel/decline completion reloads the **currently selected** filter and page instead of outdated closure state captured when the action started; added mount guards and clean action-failure handling; removed `it.fails` markers in `frontend/src/__tests__/Stage3AActionTimingAudit.test.tsx`.
+7. **Duplicate RFQ Uniqueness Index (`backend/alembic/versions/0006_stage3a_rfq_uniq_idx.py`):** Added a safe, reversible follow-up migration dropping the redundant `uq_rfqs_rfq_number` unique constraint while preserving the `ix_rfqs_rfq_number` unique index (matching `RFQ.rfq_number` `unique=True, index=True` with zero Alembic diff on `rfqs` and uninterrupted DB uniqueness enforcement). Note: 7 unrelated pre-existing Stage 1/2 duplicate unique constraints (`buyer_profiles.user_id`, `categories.slug`, `inventory_records.product_id`, `revoked_tokens.jti`, `roles.name`, `supplier_profiles.user_id`, `users.email`) remain untouched out of Stage 3A scope.
 
 ---
 

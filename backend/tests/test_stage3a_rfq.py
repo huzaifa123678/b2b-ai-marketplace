@@ -855,3 +855,76 @@ def test_rfq_list_rejects_extreme_page_overflow_across_all_roles(
         assert empty_high.json()["items"] == []
 
 
+def test_rfq_number_has_single_unique_index_no_schema_drift_and_enforces_uniqueness(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Verify migration 0006 removed duplicate uq_rfqs_rfq_number while preserving unique index protection."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.exc import IntegrityError
+    from app.db.base import Base
+    from app.models import RFQ
+
+    conn = db_session.connection()
+    inspector = sa_inspect(conn)
+
+    # Duplicate UniqueConstraint is gone; single unique index ix_rfqs_rfq_number remains
+    unique_constraints = inspector.get_unique_constraints("rfqs")
+    assert all(uc["name"] != "uq_rfqs_rfq_number" for uc in unique_constraints)
+
+    indexes = inspector.get_indexes("rfqs")
+    rfq_num_indexes = [idx for idx in indexes if idx["column_names"] == ["rfq_number"]]
+    assert len(rfq_num_indexes) == 1
+    assert rfq_num_indexes[0]["name"] == "ix_rfqs_rfq_number"
+    assert rfq_num_indexes[0]["unique"] is True
+
+    # Alembic ORM-vs-DB schema comparison reports zero drift for table 'rfqs'
+    migration_ctx = MigrationContext.configure(conn, opts={"compare_type": True})
+    all_diffs = compare_metadata(migration_ctx, Base.metadata)
+    rfq_diffs = [
+        diff for diff in all_diffs
+        if any(
+            getattr(getattr(part, "table", None), "name", None) == "rfqs"
+            or getattr(part, "name", None) == "rfqs"
+            for part in (diff if isinstance(diff, tuple) else (diff,))
+        )
+    ]
+    assert rfq_diffs == [], f"Unexpected Alembic schema diff on rfqs: {rfq_diffs}"
+
+    # Actual uniqueness enforcement remains intact at the database level
+    sup_headers, _ = _register_supplier(client, "s3a.uniq.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3a.uniq.buy@example.com")
+    product = _create_product(client, sup_headers)
+    created = client.post(
+        "/api/v1/buyer/rfqs",
+        headers=buy_headers,
+        json={
+            "product_id": product["id"],
+            "requested_quantity": 10,
+            "requirements": "Uniqueness verification baseline RFQ.",
+        },
+    ).json()
+
+    duplicate = RFQ(
+        rfq_number=created["rfq_number"],
+        buyer_id=created["buyer_id"],
+        supplier_id=created["supplier_id"],
+        product_id=created["product_id"],
+        product_name_snapshot="Duplicate",
+        unit_of_measure_snapshot="unit",
+        requested_quantity=10,
+        currency="PKR",
+        requirements="Duplicate RFQ number must be rejected by DB unique index.",
+        status="OPEN",
+    )
+    db_session.add(duplicate)
+    try:
+        db_session.flush()
+        raise AssertionError("Expected IntegrityError for duplicate rfq_number")
+    except IntegrityError:
+        db_session.rollback()
+
+
+

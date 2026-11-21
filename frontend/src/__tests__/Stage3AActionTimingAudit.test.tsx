@@ -14,8 +14,7 @@ describe.each([
   ["buyer", BuyerRfqsPage, "getBuyerRfqs", "cancelBuyerRfq", "Cancel RFQ", "Confirm Cancellation"],
   ["supplier", SupplierRfqsPage, "getSupplierRfqs", "declineSupplierRfq", "Decline RFQ", "Confirm Decline"],
 ] as const)("%s RFQ mutation timing", (_role, Page, load, mutate, start, confirm) => {
-  // Remove the expected-failure marker when action completion refreshes the current view.
-  it.fails("keeps the current status results when an action from the previous view finishes", async () => {
+  it("keeps the current status results when an action from the previous view finishes", async () => {
     const first = {
       id: "synthetic-open",
       rfq_number: "Synthetic open RFQ",

@@ -526,4 +526,70 @@ describe("Stage 3A RFQ UI Workflows", () => {
       expect(screen.queryByText("RFQ-STALE-OLD")).not.toBeInTheDocument();
     }
   );
+
+  it.each([
+    ["BUYER", "/buyer/rfqs", "/buyer/rfqs", "Cancel RFQ", "Confirm Cancellation", "cancel"] as const,
+    ["SUPPLIER", "/supplier/rfqs", "/supplier/rfqs", "Decline RFQ", "Confirm Decline", "decline"] as const,
+  ])(
+    "displays action error without corrupting the active filter view on %s RFQs page",
+    async (role, routePath, apiPath, startLabel, confirmLabel, actionPath) => {
+      window.localStorage.setItem("nexusb2b_access_token", "role-token");
+      const openItem = { ...sampleOpenRfq, id: "rfq-open-1", rfq_number: "RFQ-OPEN-1", status: "OPEN" };
+      const declinedItem = { ...sampleOpenRfq, id: "rfq-dec-2", rfq_number: "RFQ-DEC-2", status: "DECLINED" };
+      let rejectAction!: (err: Error) => void;
+      const pendingAction = new Promise<Response>((_resolve, reject) => {
+        rejectAction = reject;
+      });
+
+      vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const url = String(input);
+        const method = init?.method || "GET";
+        if (url.endsWith("/auth/me")) {
+          return Promise.resolve(
+            mockJsonResponse({
+              id: `u-${role.toLowerCase()}`,
+              email: `${role.toLowerCase()}@example.com`,
+              full_name: "Test User",
+              role,
+              is_active: true,
+              created_at: "2026-11-22T00:00:00Z",
+              last_login_at: null,
+            })
+          );
+        }
+        if (url.includes(`/${actionPath}`) && method === "POST") {
+          return pendingAction;
+        }
+        if (url.includes(apiPath)) {
+          const isDeclined = url.includes("status=DECLINED");
+          return Promise.resolve(
+            mockJsonResponse({
+              items: [isDeclined ? declinedItem : openItem],
+              total: 1,
+              page: 1,
+              page_size: 50,
+              total_pages: 1,
+            })
+          );
+        }
+        return Promise.resolve(mockJsonResponse({ detail: "Not Found" }, 404));
+      });
+
+      const user = userEvent.setup();
+      renderApp([routePath]);
+
+      await user.click(await screen.findByRole("button", { name: startLabel }));
+      await user.click(screen.getByRole("button", { name: confirmLabel }));
+      await user.click(screen.getByRole("button", { name: /^Declined$/i }));
+      expect(await screen.findByText("RFQ-DEC-2")).toBeInTheDocument();
+
+      await act(async () => {
+        rejectAction(new Error("Network error during action"));
+      });
+
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+      expect(screen.getByText("RFQ-DEC-2")).toBeInTheDocument();
+      expect(screen.queryByText("RFQ-OPEN-1")).not.toBeInTheDocument();
+    }
+  );
 });
