@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   ArrowLeft,
   BadgeCheck,
   Calculator,
+  ClipboardList,
   Layers,
   MapPin,
   Package,
@@ -12,15 +13,18 @@ import {
 import { AlertBanner } from "../components/AlertBanner";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
+import { useAuth } from "../context/AuthContext";
 import { api, ApiError, resolveMediaUrl } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type {
   PriceCalculationResponse,
   ProductDetail,
 } from "../types/marketplace";
+import type { RFQDetail } from "../types/rfq";
 
 export function ProductDetailPage() {
   const { productId } = useParams<{ productId: string }>();
+  const { user } = useAuth();
 
   const [product, setProduct] = useState<ProductDetail | null>(null);
   const [selectedImageIdx, setSelectedImageIdx] = useState(0);
@@ -28,6 +32,16 @@ export function ProductDetailPage() {
   const [quote, setQuote] = useState<PriceCalculationResponse | null>(null);
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [calculating, setCalculating] = useState(false);
+
+  // Stage 3A RFQ Form state (BUYER only)
+  const [rfqQuantity, setRfqQuantity] = useState("1");
+  const [rfqTargetPrice, setRfqTargetPrice] = useState("");
+  const [rfqDeliveryCity, setRfqDeliveryCity] = useState("");
+  const [rfqDeliveryDate, setRfqDeliveryDate] = useState("");
+  const [rfqRequirements, setRfqRequirements] = useState("");
+  const [rfqSubmitting, setRfqSubmitting] = useState(false);
+  const [rfqError, setRfqError] = useState<string | null>(null);
+  const [createdRfq, setCreatedRfq] = useState<RFQDetail | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -44,6 +58,7 @@ export function ProductDetailPage() {
         setProduct(res);
         setSelectedImageIdx(0);
         setQuantityInput(String(res.min_order_quantity));
+        setRfqQuantity(String(res.min_order_quantity));
       })
       .catch((err) => {
         if (active) {
@@ -98,6 +113,62 @@ export function ProductDetailPage() {
       active = false;
     };
   }, [product, quantityInput]);
+
+  const MAX_RFQ_QUANTITY = 10_000_000;
+
+  const handleRfqSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!product) return;
+
+    const trimmedQty = rfqQuantity.trim();
+    const parsedQty = trimmedQty === "" ? Number.NaN : Number(trimmedQty);
+    if (!Number.isSafeInteger(parsedQty)) {
+      setRfqError("Requested quantity must be a valid whole number.");
+      return;
+    }
+    if (parsedQty < product.min_order_quantity) {
+      setRfqError(
+        `Requested quantity must be at least ${product.min_order_quantity}.`
+      );
+      return;
+    }
+    if (parsedQty > MAX_RFQ_QUANTITY) {
+      setRfqError("Requested quantity cannot exceed 10,000,000 units.");
+      return;
+    }
+    if (rfqRequirements.trim().length < 10) {
+      setRfqError(
+        "Please provide at least 10 characters describing your bulk requirements."
+      );
+      return;
+    }
+
+    setRfqSubmitting(true);
+    setRfqError(null);
+    setCreatedRfq(null);
+    try {
+      const rfq = await api.createBuyerRfq({
+        product_id: product.id,
+        requested_quantity: parsedQty,
+        target_unit_price_pkr: rfqTargetPrice.trim() || null,
+        delivery_city: rfqDeliveryCity.trim() || null,
+        required_delivery_date: rfqDeliveryDate || null,
+        requirements: rfqRequirements.trim(),
+      });
+      setCreatedRfq(rfq);
+      setRfqRequirements("");
+      setRfqTargetPrice("");
+      setRfqDeliveryDate("");
+    } catch (err) {
+      setRfqError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to submit quotation request."
+      );
+    } finally {
+      setRfqSubmitting(false);
+    }
+  };
 
   return (
     <DashboardLayout
@@ -366,6 +437,145 @@ export function ProductDetailPage() {
                 )}
               </div>
             </div>
+
+            {user?.role === "BUYER" && (
+              <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+                <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <ClipboardList className="h-4 w-4 text-brand-700" />
+                  Request Bulk Quotation (RFQ)
+                </div>
+                <p className="mt-1 text-xs text-slate-500">
+                  Send custom quantity, pricing, and delivery specifications directly to{" "}
+                  <span className="font-semibold text-slate-700">
+                    {product.supplier.company_name}
+                  </span>
+                  .
+                </p>
+
+                {createdRfq && (
+                  <div className="mt-3 space-y-2">
+                    <AlertBanner
+                      variant="success"
+                      message={`RFQ ${createdRfq.rfq_number} submitted with status ${createdRfq.status}.`}
+                    />
+                    <Link
+                      to="/buyer/rfqs"
+                      className="inline-flex items-center text-xs font-semibold text-brand-700 hover:underline"
+                    >
+                      View My RFQs &rarr;
+                    </Link>
+                  </div>
+                )}
+
+                {rfqError && (
+                  <div className="mt-3">
+                    <AlertBanner variant="error" message={rfqError} />
+                  </div>
+                )}
+
+                <form onSubmit={handleRfqSubmit} className="mt-4 space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="rfq-quantity-input"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        RFQ Quantity (min {product.min_order_quantity})
+                      </label>
+                      <input
+                        id="rfq-quantity-input"
+                        type="number"
+                        required
+                        min={product.min_order_quantity}
+                        max={MAX_RFQ_QUANTITY}
+                        value={rfqQuantity}
+                        onChange={(e) => setRfqQuantity(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="rfq-target-price-input"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Target Unit Price (PKR, Optional)
+                      </label>
+                      <input
+                        id="rfq-target-price-input"
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        placeholder="e.g., 21500.00"
+                        value={rfqTargetPrice}
+                        onChange={(e) => setRfqTargetPrice(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="rfq-delivery-city-input"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Delivery City (Optional)
+                      </label>
+                      <input
+                        id="rfq-delivery-city-input"
+                        type="text"
+                        placeholder="e.g., Lahore"
+                        value={rfqDeliveryCity}
+                        onChange={(e) => setRfqDeliveryCity(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="rfq-delivery-date-input"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Required Delivery Date (Optional)
+                      </label>
+                      <input
+                        id="rfq-delivery-date-input"
+                        type="date"
+                        value={rfqDeliveryDate}
+                        onChange={(e) => setRfqDeliveryDate(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="rfq-requirements-input"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Specifications &amp; Delivery Requirements
+                    </label>
+                    <textarea
+                      id="rfq-requirements-input"
+                      rows={3}
+                      required
+                      minLength={10}
+                      placeholder="Specify packaging, quality standards, inspection terms, or delivery schedule..."
+                      value={rfqRequirements}
+                      onChange={(e) => setRfqRequirements(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={rfqSubmitting}
+                    className="w-full rounded-lg bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-brand-800 disabled:opacity-50"
+                  >
+                    {rfqSubmitting ? "Submitting RFQ..." : "Submit RFQ"}
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
         </div>
       )}

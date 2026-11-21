@@ -75,6 +75,15 @@ ALLOWED_LOC_SEGMENTS: set[str] = {
     "page",
     "page_size",
     "file",
+    # Stage 3A RFQ fields
+    "rfq_id",
+    "requested_quantity",
+    "target_unit_price_pkr",
+    "requirements",
+    "delivery_city",
+    "delivery_address",
+    "required_delivery_date",
+    "status",
 }
 
 SAFE_SENSITIVE_ERROR_TYPES = {

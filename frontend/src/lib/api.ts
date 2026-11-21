@@ -28,6 +28,12 @@ import type {
   PublicSupplierSummary,
   SupplierInventoryDashboard,
 } from "../types/marketplace";
+import type {
+  PaginatedRFQResponse,
+  RFQCreatePayload,
+  RFQDetail,
+  RFQStatusActionPayload,
+} from "../types/rfq";
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
@@ -437,4 +443,68 @@ export const api = {
       auth: true,
       body: JSON.stringify(payload),
     }),
+
+  // Stage 3A: RFQs (Buyer, Supplier & Admin)
+  createBuyerRfq: (payload: RFQCreatePayload) =>
+    apiRequest<RFQDetail>("/buyer/rfqs", {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  getBuyerRfqs: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedRFQResponse>(
+      `/buyer/rfqs${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getBuyerRfq: (rfqId: string) =>
+    apiRequest<RFQDetail>(`/buyer/rfqs/${rfqId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  cancelBuyerRfq: (rfqId: string, payload?: RFQStatusActionPayload) =>
+    apiRequest<RFQDetail>(`/buyer/rfqs/${rfqId}/cancel`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getSupplierRfqs: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedRFQResponse>(
+      `/supplier/rfqs${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getSupplierRfq: (rfqId: string) =>
+    apiRequest<RFQDetail>(`/supplier/rfqs/${rfqId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  declineSupplierRfq: (rfqId: string, payload?: RFQStatusActionPayload) =>
+    apiRequest<RFQDetail>(`/supplier/rfqs/${rfqId}/decline`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getAdminRfqs: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedRFQResponse>(
+      `/admin/rfqs${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
 };

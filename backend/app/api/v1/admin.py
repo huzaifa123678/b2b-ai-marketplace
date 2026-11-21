@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import require_roles
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import RoleName, User
+from app.models import RFQStatus, RoleName, User
 from app.schemas.admin import (
     AdminBuyerRecord,
     AdminDashboardResponse,
@@ -23,7 +23,8 @@ from app.schemas.marketplace import (
     CategoryUpdateRequest,
     ProductDetailResponse,
 )
-from app.services import admin_service, marketplace_service
+from app.schemas.rfq import PaginatedRFQResponse
+from app.services import admin_service, marketplace_service, rfq_service
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -148,3 +149,24 @@ def admin_update_category(
     db: Session = Depends(get_db),
 ) -> CategoryResponse:
     return marketplace_service.update_category(db, category_id, payload)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3A: Admin Platform RFQ Read-Only Overview
+# ---------------------------------------------------------------------------
+
+
+@router.get("/rfqs", response_model=PaginatedRFQResponse)
+def admin_list_rfqs(
+    rfq_status: RFQStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1, le=100_000),
+    page_size: int = Query(default=20, ge=1, le=50),
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> PaginatedRFQResponse:
+    return rfq_service.list_admin_rfqs(
+        db,
+        status_filter=rfq_status.value if rfq_status is not None else None,
+        page=page,
+        page_size=page_size,
+    )
