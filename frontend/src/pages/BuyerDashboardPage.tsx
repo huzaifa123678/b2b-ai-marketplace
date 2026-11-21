@@ -138,6 +138,13 @@ export function BuyerDashboardPage() {
                   Browse Marketplace
                 </Link>
                 <Link
+                  to="/buyer/rfqs"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+                >
+                  <ClipboardList className="h-4 w-4" />
+                  My RFQs
+                </Link>
+                <Link
                   to="/profile"
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
                 >

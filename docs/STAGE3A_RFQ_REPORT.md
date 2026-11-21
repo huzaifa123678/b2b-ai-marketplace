@@ -1,0 +1,71 @@
+# Stage 3A Completion & Independent Review Handoff Report — RFQ Module
+
+**Repository:** `C:\Users\Huzai\OneDrive\Desktop\b2b-ai-marketplace`  
+**Branch:** `stage3-rfq-orders` (branched cleanly from `main` @ `f15f8d13c9342d32a3442c64f29f2e3a0086db49`)  
+**Scope:** Stage 3A (Request for Quotation — RFQ) ONLY. Stages 3B (Quotations), 3C (Bulk Orders), and 3D (Order Management & Tracking) are planned in `docs/STAGE3_PLAN.md` and intentionally NOT implemented yet. Payment processing and AI features remain excluded.
+
+---
+
+## 1. Implemented Features (Stage 3A)
+
+### Database & Migration
+- **ORM Model:** `backend/app/models/rfq.py` (`RFQStatus` enum & `RFQ` table) with PostgreSQL `CHECK` constraints (`requested_quantity >= 1`, `target_unit_price_pkr IS NULL OR target_unit_price_pkr > 0`, `currency = 'PKR'`, valid status enum values), `ON DELETE RESTRICT` foreign keys to `buyer_profiles`, `supplier_profiles`, and `products`, immutable product snapshots (`product_name_snapshot`, `product_sku_snapshot`, `unit_of_measure_snapshot`), unique `rfq_number`, and composite indexes for buyer/supplier status queries.
+- **Alembic Migration:** `backend/alembic/versions/0005_stage3a_rfqs.py` (`revision = "0005_stage3a_rfqs"`, `down_revision = "0004_stage2_tier_excl"`) with complete `upgrade()` and `downgrade()`.
+
+### Backend API & Business Logic
+- **Schemas:** `backend/app/schemas/rfq.py` (strict Pydantic v2 models with `extra="forbid"`, `StrictInt` for `requested_quantity`, positive 2-decimal PKR `Decimal` validation for `target_unit_price_pkr`, non-past `required_delivery_date`, trimmed `requirements`).
+- **Validation & Logging Allowlists:** Added Stage 3A fields to `ALLOWED_LOC_SEGMENTS` (`backend/app/core/validation.py`) and `rfq_id` + `app.rfq` logger to `backend/app/core/logging_config.py`.
+- **Service:** `backend/app/services/rfq_service.py`:
+  - Reuses Stage 2 `_is_product_buyer_visible` single source of truth, returning `404` for inactive, suspended, low-stock/below-MOQ, or inactive-category listings (no visibility oracle).
+  - Enforces `requested_quantity >= product.min_order_quantity` (`400`).
+  - Derives `buyer_id` and `supplier_id` strictly server-side from authenticated buyer profile and product owner.
+  - Uses **owner-scoped `SELECT ... FOR UPDATE`** on cancel/decline so unauthorized callers never acquire or wait on another tenant's row lock, while serializing concurrent buyer-cancel vs. supplier-decline races cleanly (`200` vs `409 Conflict`).
+  - Emits allowlisted structured audit events (`rfq_created`, `rfq_cancelled`, `rfq_declined`) without logging emails, addresses, or free-text bodies.
+- **Endpoints:**
+  - `POST /api/v1/buyer/rfqs` (`201`)
+  - `GET /api/v1/buyer/rfqs` (`200`, supports `status`, `page`, `page_size`)
+  - `GET /api/v1/buyer/rfqs/{rfq_id}` (`200`)
+  - `POST /api/v1/buyer/rfqs/{rfq_id}/cancel` (`200`, `409` if non-`OPEN`)
+  - `GET /api/v1/supplier/rfqs` (`200`, supports `status`, `page`, `page_size`)
+  - `GET /api/v1/supplier/rfqs/{rfq_id}` (`200`)
+  - `POST /api/v1/supplier/rfqs/{rfq_id}/decline` (`200`, `409` if non-`OPEN`)
+  - `GET /api/v1/admin/rfqs` (`200`, read-only platform overview)
+
+### Frontend UI
+- `frontend/src/types/rfq.ts` & `frontend/src/lib/api.ts`: typed Stage 3A RFQ client methods.
+- `frontend/src/pages/ProductDetailPage.tsx`: Buyer-only **"Request Bulk Quotation (RFQ)"** card with quantity, optional target PKR price, delivery city, required delivery date, requirements, and confirmation link to `/buyer/rfqs`.
+- `frontend/src/pages/BuyerRfqsPage.tsx` (`/buyer/rfqs`): Buyer RFQ listing, status filters, product/supplier snapshots, and inline cancellation flow with optional reason.
+- `frontend/src/pages/SupplierRfqsPage.tsx` (`/supplier/rfqs`): Authorized supplier incoming RFQ listing, status filters, buyer details, and inline decline flow with optional reason.
+- `frontend/src/App.tsx`, `frontend/src/components/Navbar.tsx`, `frontend/src/pages/BuyerDashboardPage.tsx`, `frontend/src/pages/SupplierDashboardPage.tsx`: protected routes and role-appropriate navigation links.
+
+---
+
+## 2. Strict TDD & Verification Evidence
+
+### TDD Red Phase (Before Implementation Code)
+Running `pytest tests/test_stage3a_rfq.py -q --tb=line` prior to writing Stage 3A backend code produced **8 failed, 0 passed** (`404 Not Found` / missing RFQ endpoints).
+
+### Final Local Verification Results (Dedicated Test DB `b2b_ai_marketplace_test` Only)
+| Check | Command | Result |
+|---|---|---|
+| **Alembic Migration Round-Trip** | `upgrade head` -> `downgrade base` -> `upgrade head` -> `current` | **PASS** — `0005_stage3a_rfqs (head)` |
+| **Backend Pytest Suite** | `backend/.venv/Scripts/pytest.exe -q` | **100 passed, 0 failed** (91 Stage 1/2 + 9 Stage 3A tests) |
+| **Frontend Vitest Suite** | `cd frontend && npm test -- --run` | **15 passed, 0 failed** (11 Stage 1/2 + 4 Stage 3A tests) |
+| **Frontend Production Build** | `cd frontend && npm run build` (`tsc -b && vite build`) | **PASS** — 0 TypeScript/Vite errors |
+| **Playwright Real-Browser E2E** | `stage1.spec.ts`, `stage2.spec.ts`, `stage3a_rfq.spec.ts` (Chrome) | **4 passed, 0 failed** (17.9s) + live Uvicorn zero-query log assertions passed |
+
+---
+
+## 3. Repository & Branch Hygiene
+- `main` remains untouched at `f15f8d13c9342d32a3442c64f29f2e3a0086db49`.
+- `setup-local-browser-demo` remains untouched and unmerged at `d328caca7157d591383e0732cec3a2e502747884` (none of its files are on `stage3-rfq-orders`).
+- All six untracked Codex Stage 2 review reports in `docs/` remain preserved and uncommitted.
+- No `.env`, credentials, or secret files are staged or committed.
+
+---
+
+## 4. Known Scope Boundaries & Remaining Next Steps (Post-Review)
+- **Stage 3B (Quotations):** Suppliers cannot yet submit priced quotations against `OPEN` RFQs; only reviewing and declining are active in Stage 3A.
+- **Stage 3C (Bulk Orders):** Stock reservation (`available_quantity -> reserved_quantity`) and bulk order creation will be introduced atomically in Stage 3C.
+- **Stage 3D (Order Tracking):** Supplier dispatch updates and buyer order-tracking timelines will be introduced in Stage 3D.
+- **Dashboard Counters:** `BuyerDashboardMetrics` / `SupplierDashboardMetrics` quotation/order counters remain unchanged in Stage 3A to preserve Stage 1/2 contracts until Stage 3B/3C populate real quotation and order tables.

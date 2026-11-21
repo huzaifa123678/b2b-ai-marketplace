@@ -2,14 +2,14 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import RoleName, User
+from app.models import RFQStatus, RoleName, User
 from app.schemas.marketplace import (
     InventoryUpdateRequest,
     PaginatedProductsResponse,
@@ -20,12 +20,17 @@ from app.schemas.marketplace import (
     ProductUpdateRequest,
     SupplierInventoryDashboardResponse,
 )
+from app.schemas.rfq import (
+    PaginatedRFQResponse,
+    RFQDetailResponse,
+    RFQStatusActionRequest,
+)
 from app.schemas.supplier import (
     SupplierDashboardResponse,
     SupplierProfileResponse,
     SupplierProfileUpdateRequest,
 )
-from app.services import marketplace_service, profile_service
+from app.services import marketplace_service, profile_service, rfq_service
 
 router = APIRouter(prefix="/supplier", tags=["Supplier"])
 
@@ -218,3 +223,44 @@ def delete_product_image(
     db: Session = Depends(get_db),
 ) -> None:
     marketplace_service.delete_supplier_product_image(db, current_user, product_id, image_id)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3A: Supplier Incoming RFQ Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/rfqs", response_model=PaginatedRFQResponse)
+def list_incoming_rfqs(
+    rfq_status: RFQStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> PaginatedRFQResponse:
+    return rfq_service.list_supplier_rfqs(
+        db,
+        current_user,
+        status_filter=rfq_status.value if rfq_status is not None else None,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/rfqs/{rfq_id}", response_model=RFQDetailResponse)
+def get_incoming_rfq(
+    rfq_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> RFQDetailResponse:
+    return rfq_service.get_supplier_rfq(db, current_user, rfq_id)
+
+
+@router.post("/rfqs/{rfq_id}/decline", response_model=RFQDetailResponse)
+def decline_incoming_rfq(
+    rfq_id: UUID,
+    payload: RFQStatusActionRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> RFQDetailResponse:
+    return rfq_service.decline_supplier_rfq(db, current_user, rfq_id, payload)
