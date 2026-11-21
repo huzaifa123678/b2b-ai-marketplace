@@ -85,6 +85,12 @@ export function Navbar() {
                     >
                       RFQs
                     </Link>
+                    <Link
+                      to="/buyer/quotations"
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Quotations
+                    </Link>
                   </>
                 )}
                 {user.role === "SUPPLIER" && (
@@ -106,6 +112,12 @@ export function Navbar() {
                       className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
                     >
                       RFQs
+                    </Link>
+                    <Link
+                      to="/supplier/quotations"
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Quotations
                     </Link>
                   </>
                 )}
@@ -219,6 +231,13 @@ export function Navbar() {
                       >
                         My RFQs
                       </Link>
+                      <Link
+                        to="/buyer/quotations"
+                        onClick={() => setMobileOpen(false)}
+                        className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Quotations
+                      </Link>
                     </>
                   )}
                   {user.role === "SUPPLIER" && (
@@ -243,6 +262,13 @@ export function Navbar() {
                         className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
                       >
                         Incoming RFQs
+                      </Link>
+                      <Link
+                        to="/supplier/quotations"
+                        onClick={() => setMobileOpen(false)}
+                        className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Submitted Quotations
                       </Link>
                     </>
                   )}

@@ -7,12 +7,21 @@ import math
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.logging_config import log_structured_event
-from app.models import BuyerProfile, Product, RFQ, RFQStatus, SupplierProfile, User
+from app.models import (
+    BuyerProfile,
+    Product,
+    Quotation,
+    QuotationStatus,
+    RFQ,
+    RFQStatus,
+    SupplierProfile,
+    User,
+)
 from app.schemas.rfq import (
     PaginatedRFQResponse,
     RFQCreateRequest,
@@ -274,10 +283,21 @@ def cancel_buyer_rfq(
             detail="RFQ not found.",
         )
 
-    if rfq.status != RFQStatus.OPEN.value:
+    if rfq.status not in {RFQStatus.OPEN.value, RFQStatus.QUOTED.value}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot cancel RFQ because its current status is {rfq.status}.",
+        )
+
+    # Atomically withdraw any active PENDING quotation belonging to this RFQ
+    if rfq.status == RFQStatus.QUOTED.value:
+        db.execute(
+            update(Quotation)
+            .where(
+                Quotation.rfq_id == rfq.id,
+                Quotation.status == QuotationStatus.PENDING.value,
+            )
+            .values(status=QuotationStatus.WITHDRAWN.value)
         )
 
     rfq.status = RFQStatus.CANCELLED.value

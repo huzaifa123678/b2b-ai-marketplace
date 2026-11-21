@@ -84,6 +84,12 @@ ALLOWED_LOC_SEGMENTS: set[str] = {
     "delivery_address",
     "required_delivery_date",
     "status",
+    # Stage 3B Quotation fields
+    "quotation_id",
+    "quoted_quantity",
+    "delivery_lead_time_days",
+    "valid_until",
+    "supplier_notes",
 }
 
 SAFE_SENSITIVE_ERROR_TYPES = {

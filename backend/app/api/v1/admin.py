@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import require_roles
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import RFQStatus, RoleName, User
+from app.models import QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.admin import (
     AdminBuyerRecord,
     AdminDashboardResponse,
@@ -23,8 +23,9 @@ from app.schemas.marketplace import (
     CategoryUpdateRequest,
     ProductDetailResponse,
 )
+from app.schemas.quotation import PaginatedQuotationResponse
 from app.schemas.rfq import PaginatedRFQResponse
-from app.services import admin_service, marketplace_service, rfq_service
+from app.services import admin_service, marketplace_service, quotation_service, rfq_service
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -167,6 +168,27 @@ def admin_list_rfqs(
     return rfq_service.list_admin_rfqs(
         db,
         status_filter=rfq_status.value if rfq_status is not None else None,
+        page=page,
+        page_size=page_size,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 3B: Admin Platform Quotation Read-Only Overview
+# ---------------------------------------------------------------------------
+
+
+@router.get("/quotations", response_model=PaginatedQuotationResponse)
+def admin_list_quotations(
+    quotation_status: QuotationStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1, le=100_000),
+    page_size: int = Query(default=20, ge=1, le=50),
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> PaginatedQuotationResponse:
+    return quotation_service.list_admin_quotations(
+        db,
+        status_filter=quotation_status.value if quotation_status is not None else None,
         page=page,
         page_size=page_size,
     )

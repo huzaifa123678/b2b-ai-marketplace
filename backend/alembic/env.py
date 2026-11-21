@@ -15,6 +15,7 @@ from app.models import (  # noqa: F401 - register models with Base.metadata
     Product,
     ProductImage,
     ProductPricingTier,
+    Quotation,
     RevokedToken,
     RFQ,
     Role,

@@ -156,6 +156,12 @@ export function SupplierDashboardPage() {
                   Incoming RFQs
                 </Link>
                 <Link
+                  to="/supplier/quotations"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+                >
+                  Quotations
+                </Link>
+                <Link
                   to="/profile"
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
                 >

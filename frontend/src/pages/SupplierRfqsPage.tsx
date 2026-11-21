@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   Building2,
   Calendar,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
+  FileText,
   MapPin,
   Package,
   XCircle,
@@ -15,6 +17,31 @@ import { LoadingSpinner } from "../components/LoadingSpinner";
 import { api, ApiError } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { RFQDetail, RFQStatus } from "../types/rfq";
+
+const MAX_QUOTED_QUANTITY = 10_000_000;
+const MAX_LEAD_TIME_DAYS = 365;
+const DECIMAL_PRICE_RE = /^\d+(?:\.\d{1,2})?$/;
+
+function computeExactPkrTotal(qtyRaw: string, unitPriceRaw: string): string | null {
+  const trimmedQty = qtyRaw.trim();
+  const parsedQty = trimmedQty === "" ? Number.NaN : Number(trimmedQty);
+  if (!Number.isSafeInteger(parsedQty) || parsedQty < 1 || parsedQty > MAX_QUOTED_QUANTITY) {
+    return null;
+  }
+  const trimmedPrice = unitPriceRaw.trim();
+  if (!DECIMAL_PRICE_RE.test(trimmedPrice)) {
+    return null;
+  }
+  const [whole, frac = ""] = trimmedPrice.split(".");
+  const paisas = BigInt(whole) * 100n + BigInt(frac.padEnd(2, "0"));
+  if (paisas <= 0n) {
+    return null;
+  }
+  const totalPaisas = paisas * BigInt(parsedQty);
+  const wholePart = totalPaisas / 100n;
+  const fracPart = (totalPaisas % 100n).toString().padStart(2, "0");
+  return `${wholePart.toString()}.${fracPart}`;
+}
 
 const STATUS_FILTERS: Array<{ label: string; value: RFQStatus | "ALL" }> = [
   { label: "All Incoming", value: "ALL" },
@@ -56,6 +83,12 @@ export function SupplierRfqsPage() {
 
   const [decliningId, setDecliningId] = useState<string | null>(null);
   const [declineReason, setDeclineReason] = useState("");
+  const [quotingRfqId, setQuotingRfqId] = useState<string | null>(null);
+  const [quoteQuantity, setQuoteQuantity] = useState("");
+  const [quoteUnitPrice, setQuoteUnitPrice] = useState("");
+  const [quoteLeadDays, setQuoteLeadDays] = useState("7");
+  const [quoteValidUntil, setQuoteValidUntil] = useState("");
+  const [quoteNotes, setQuoteNotes] = useState("");
   const [submittingId, setSubmittingId] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
@@ -146,6 +179,73 @@ export function SupplierRfqsPage() {
     }
   };
 
+  const handleSubmitQuotation = async (rfqId: string) => {
+    const trimmedQty = quoteQuantity.trim();
+    const parsedQty = trimmedQty === "" ? Number.NaN : Number(trimmedQty);
+    if (
+      !Number.isSafeInteger(parsedQty) ||
+      parsedQty < 1 ||
+      parsedQty > MAX_QUOTED_QUANTITY
+    ) {
+      setError("Quoted quantity must be a whole number between 1 and 10,000,000.");
+      return;
+    }
+
+    const trimmedPrice = quoteUnitPrice.trim();
+    if (!DECIMAL_PRICE_RE.test(trimmedPrice) || Number(trimmedPrice) <= 0) {
+      setError("Unit price (PKR) must be a positive amount with up to 2 decimal places.");
+      return;
+    }
+
+    const trimmedDays = quoteLeadDays.trim();
+    const parsedDays = trimmedDays === "" ? Number.NaN : Number(trimmedDays);
+    if (
+      !Number.isSafeInteger(parsedDays) ||
+      parsedDays < 1 ||
+      parsedDays > MAX_LEAD_TIME_DAYS
+    ) {
+      setError("Delivery lead time must be a whole number between 1 and 365 days.");
+      return;
+    }
+
+    setSubmittingId(rfqId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const created = await api.submitSupplierQuotation(rfqId, {
+        quoted_quantity: parsedQty,
+        unit_price_pkr: trimmedPrice,
+        delivery_lead_time_days: parsedDays,
+        valid_until: quoteValidUntil || null,
+        supplier_notes: quoteNotes.trim() || null,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      setFeedback(
+        `Quotation ${created.quotation_number} submitted (${formatPkr(
+          created.total_price_pkr
+        )}).`
+      );
+      setQuotingRfqId(null);
+      setQuoteUnitPrice("");
+      setQuoteValidUntil("");
+      setQuoteNotes("");
+      await loadRfqs(statusFilterRef.current, pageRef.current);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setError(
+        err instanceof ApiError ? err.message : "Failed to submit quotation."
+      );
+    } finally {
+      if (mountedRef.current) {
+        setSubmittingId(null);
+      }
+    }
+  };
+
   return (
     <DashboardLayout
       title="Incoming Quotation Requests (RFQs)"
@@ -177,9 +277,13 @@ export function SupplierRfqsPage() {
             </button>
           ))}
         </div>
-        <span className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600">
-          Quotation submission arrives in Stage 3B
-        </span>
+        <Link
+          to="/supplier/quotations"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+        >
+          <FileText className="h-3.5 w-3.5" />
+          Submitted Quotations
+        </Link>
       </div>
 
       {feedback && (
@@ -288,7 +392,130 @@ export function SupplierRfqsPage() {
 
               {rfq.status === "OPEN" && (
                 <div className="mt-4 border-t border-slate-100 pt-3">
-                  {decliningId === rfq.id ? (
+                  {quotingRfqId === rfq.id ? (
+                    <div className="space-y-3 rounded-lg border border-brand-100 bg-brand-50/40 p-4">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs font-bold uppercase tracking-wide text-brand-900">
+                          Submit Formal PKR Quotation
+                        </p>
+                        {computeExactPkrTotal(quoteQuantity, quoteUnitPrice) && (
+                          <span
+                            className="text-xs font-extrabold text-brand-900"
+                            data-testid="quotation-preview-total"
+                          >
+                            Total:{" "}
+                            {formatPkr(
+                              computeExactPkrTotal(quoteQuantity, quoteUnitPrice)!
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div>
+                          <label
+                            htmlFor={`quote-qty-${rfq.id}`}
+                            className="block text-xs font-semibold text-slate-700"
+                          >
+                            Quoted Quantity
+                          </label>
+                          <input
+                            id={`quote-qty-${rfq.id}`}
+                            type="number"
+                            min={1}
+                            max={MAX_QUOTED_QUANTITY}
+                            value={quoteQuantity}
+                            onChange={(e) => setQuoteQuantity(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`quote-price-${rfq.id}`}
+                            className="block text-xs font-semibold text-slate-700"
+                          >
+                            Unit Price (PKR)
+                          </label>
+                          <input
+                            id={`quote-price-${rfq.id}`}
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            placeholder="e.g., 21000.00"
+                            value={quoteUnitPrice}
+                            onChange={(e) => setQuoteUnitPrice(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`quote-days-${rfq.id}`}
+                            className="block text-xs font-semibold text-slate-700"
+                          >
+                            Delivery Lead Time (Days)
+                          </label>
+                          <input
+                            id={`quote-days-${rfq.id}`}
+                            type="number"
+                            min={1}
+                            max={MAX_LEAD_TIME_DAYS}
+                            value={quoteLeadDays}
+                            onChange={(e) => setQuoteLeadDays(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`quote-valid-${rfq.id}`}
+                            className="block text-xs font-semibold text-slate-700"
+                          >
+                            Valid Until (Optional)
+                          </label>
+                          <input
+                            id={`quote-valid-${rfq.id}`}
+                            type="date"
+                            value={quoteValidUntil}
+                            onChange={(e) => setQuoteValidUntil(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor={`quote-notes-${rfq.id}`}
+                          className="block text-xs font-semibold text-slate-700"
+                        >
+                          Quotation Terms &amp; Notes (Optional)
+                        </label>
+                        <textarea
+                          id={`quote-notes-${rfq.id}`}
+                          rows={2}
+                          value={quoteNotes}
+                          onChange={(e) => setQuoteNotes(e.target.value)}
+                          placeholder="Packaging, warranty, or freight details..."
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                        />
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={submittingId === rfq.id}
+                          onClick={() => void handleSubmitQuotation(rfq.id)}
+                          className="rounded-lg bg-brand-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-800 disabled:opacity-50"
+                        >
+                          {submittingId === rfq.id
+                            ? "Submitting..."
+                            : "Confirm Quotation"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQuotingRfqId(null)}
+                          className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : decliningId === rfq.id ? (
                     <div className="space-y-2">
                       <label
                         htmlFor={`decline-reason-${rfq.id}`}
@@ -328,17 +555,37 @@ export function SupplierRfqsPage() {
                       </div>
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDecliningId(rfq.id);
-                        setDeclineReason("");
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                    >
-                      <XCircle className="h-3.5 w-3.5" />
-                      Decline RFQ
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDecliningId(null);
+                          setQuotingRfqId(rfq.id);
+                          setQuoteQuantity(String(rfq.requested_quantity));
+                          setQuoteUnitPrice(rfq.target_unit_price_pkr || "");
+                          setQuoteLeadDays("7");
+                          setQuoteValidUntil("");
+                          setQuoteNotes("");
+                          setError(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-800"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                        Submit Quotation
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuotingRfqId(null);
+                          setDecliningId(rfq.id);
+                          setDeclineReason("");
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        Decline RFQ
+                      </button>
+                    </div>
                   )}
                 </div>
               )}

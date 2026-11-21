@@ -29,6 +29,12 @@ import type {
   SupplierInventoryDashboard,
 } from "../types/marketplace";
 import type {
+  PaginatedQuotationResponse,
+  QuotationCreatePayload,
+  QuotationDecisionPayload,
+  QuotationDetail,
+} from "../types/quotation";
+import type {
   PaginatedRFQResponse,
   RFQCreatePayload,
   RFQDetail,
@@ -505,6 +511,78 @@ export const api = {
   }) =>
     apiRequest<PaginatedRFQResponse>(
       `/admin/rfqs${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  // Stage 3B: Supplier Quotations & Buyer Decisions
+  submitSupplierQuotation: (rfqId: string, payload: QuotationCreatePayload) =>
+    apiRequest<QuotationDetail>(`/supplier/rfqs/${rfqId}/quotations`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  getSupplierQuotations: (params?: {
+    status?: string;
+    rfq_id?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedQuotationResponse>(
+      `/supplier/quotations${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getSupplierQuotation: (quotationId: string) =>
+    apiRequest<QuotationDetail>(`/supplier/quotations/${quotationId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  getBuyerQuotations: (params?: {
+    status?: string;
+    rfq_id?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedQuotationResponse>(
+      `/buyer/quotations${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getBuyerQuotation: (quotationId: string) =>
+    apiRequest<QuotationDetail>(`/buyer/quotations/${quotationId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  acceptBuyerQuotation: (
+    quotationId: string,
+    payload?: QuotationDecisionPayload
+  ) =>
+    apiRequest<QuotationDetail>(`/buyer/quotations/${quotationId}/accept`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  rejectBuyerQuotation: (
+    quotationId: string,
+    payload?: QuotationDecisionPayload
+  ) =>
+    apiRequest<QuotationDetail>(`/buyer/quotations/${quotationId}/reject`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getAdminQuotations: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedQuotationResponse>(
+      `/admin/quotations${toQueryString(params || {})}`,
       { method: "GET", auth: true }
     ),
 };
