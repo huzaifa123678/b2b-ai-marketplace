@@ -75,10 +75,10 @@ def login(
     payload: LoginRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
-    """Authenticate an existing buyer, supplier, or administrator with brute-force rate limiting."""
+    """Authenticate an existing buyer, supplier, or administrator with atomic rate limiting."""
     client_ip = get_client_ip(request)
-    allowed, retry_after = login_rate_limiter.check_allowed(client_ip, payload.email)
-    if not allowed:
+    allowed, retry_after, reservation_id = login_rate_limiter.acquire(client_ip, payload.email)
+    if not allowed or reservation_id is None:
         log_structured_event(
             auth_logger,
             logging.WARNING,
@@ -94,11 +94,15 @@ def login(
             headers={"Retry-After": str(retry_after)},
         )
 
+    settled = False
     try:
         response = auth_service.authenticate_user(db, payload)
+        login_rate_limiter.settle_success(client_ip, payload.email, reservation_id)
+        settled = True
     except HTTPException as exc:
         if exc.status_code == status.HTTP_401_UNAUTHORIZED:
-            login_rate_limiter.record_failure(client_ip, payload.email)
+            login_rate_limiter.settle_failure(client_ip, payload.email, reservation_id)
+            settled = True
             log_structured_event(
                 auth_logger,
                 logging.WARNING,
@@ -108,6 +112,8 @@ def login(
                 reason="invalid_credentials",
             )
         elif exc.status_code == status.HTTP_403_FORBIDDEN:
+            login_rate_limiter.settle_release(client_ip, payload.email, reservation_id)
+            settled = True
             log_structured_event(
                 auth_logger,
                 logging.WARNING,
@@ -116,9 +122,14 @@ def login(
                 outcome="denied",
                 reason="inactive_account",
             )
+        else:
+            login_rate_limiter.settle_release(client_ip, payload.email, reservation_id)
+            settled = True
         raise
+    finally:
+        if not settled:
+            login_rate_limiter.settle_release(client_ip, payload.email, reservation_id)
 
-    login_rate_limiter.record_success(client_ip, payload.email)
     log_structured_event(
         auth_logger,
         logging.INFO,

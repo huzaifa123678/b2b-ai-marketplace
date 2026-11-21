@@ -34,7 +34,7 @@ if not TEST_DB_URL:
 if TEST_DB_URL == settings.DATABASE_URL:
     raise RuntimeError("TEST_DATABASE_URL must point to a separate test database, not DATABASE_URL.")
 
-test_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
+test_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, hide_parameters=True, future=True)
 TestingSessionLocal = sessionmaker(
     bind=test_engine,
     autoflush=False,

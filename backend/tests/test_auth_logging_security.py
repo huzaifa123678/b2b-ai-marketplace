@@ -341,3 +341,84 @@ def test_login_rate_limiting_blocks_ip_credential_stuffing_across_accounts(
     )
     assert stuffed.status_code == 429
     assert int(stuffed.headers["Retry-After"]) >= 1
+
+
+def test_wrapped_database_exceptions_and_engine_hide_parameters_never_leak_hashes() -> None:
+    """SQLAlchemy engine hides bound parameters and wrapped DB exceptions log only safe metadata."""
+    import sys
+    from sqlalchemy.exc import DataError
+    from app.db.session import engine as app_engine
+
+    assert app_engine.hide_parameters is True
+
+    synthetic_argon2 = "$argon2id$v=19$m=65536,t=3,p=4$SyntheticSalt$SyntheticHashValue"
+    synthetic_bcrypt = "$2b$12$SyntheticBcryptSaltAndHashValue12345678901234567890"
+
+    class FakePgError(Exception):
+        sqlstate = "22001"
+
+    stream = StringIO()
+    handler = SafeStreamHandler(stream)
+    handler.addFilter(SensitiveDataFilter())
+
+    try:
+        try:
+            raise DataError(
+                "INSERT INTO users (email, password_hash) VALUES (%(email)s, %(p)s)",
+                {"email": "secret.user@example.com", "p": synthetic_argon2, "old": synthetic_bcrypt},
+                FakePgError(f"value too long for {synthetic_argon2}"),
+            )
+        except DataError as db_err:
+            raise RuntimeError("Outer registration wrapper failed") from db_err
+    except RuntimeError:
+        record = logging.LogRecord(
+            "uvicorn.error", logging.ERROR, __file__, 1, "Unhandled DB error", (), sys.exc_info()
+        )
+        handler.handle(record)
+
+    logged = stream.getvalue()
+    assert "Unhandled DB error" in logged
+    assert "sqlalchemy.exc.DataError" in logged
+    assert '"sqlstate":"22001"' in logged
+    assert synthetic_argon2 not in logged
+    assert synthetic_bcrypt not in logged
+    assert "secret.user@example.com" not in logged
+
+
+def test_login_rate_limiter_releases_reservation_after_unexpected_error(monkeypatch) -> None:
+    """An unexpected server error releases its in-flight slot instead of permanently locking out."""
+    from types import SimpleNamespace
+    from fastapi import Request
+    from app.api.v1 import auth
+    from app.core import rate_limit
+    from app.schemas.auth import LoginRequest
+
+    settings = SimpleNamespace(
+        LOGIN_RATE_LIMIT_MAX_ATTEMPTS=1,
+        LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS=1,
+        LOGIN_RATE_LIMIT_WINDOW_SECONDS=60,
+    )
+    monkeypatch.setattr(rate_limit, "get_settings", lambda: settings)
+    limiter = rate_limit.LoginRateLimiter()
+    monkeypatch.setattr(auth, "login_rate_limiter", limiter)
+
+    calls = {"count": 0}
+
+    def flaky_auth(db, payload):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("Transient DB connection blip")
+        return SimpleNamespace(
+            user=SimpleNamespace(id="00000000-0000-4000-8000-000000000001", role="BUYER")
+        )
+
+    monkeypatch.setattr(auth.auth_service, "authenticate_user", flaky_auth)
+    req = Request({"type": "http", "client": ("192.0.2.99", 5555)})
+    payload = LoginRequest(email="transient@example.com", password="ValidPassword123")
+
+    with pytest.raises(RuntimeError):
+        auth.login(req, payload, db=None)
+
+    # Because the transient error released its reservation, the retry succeeds instead of 429
+    res = auth.login(req, payload, db=None)
+    assert res.user.role == "BUYER"

@@ -35,6 +35,8 @@ import traceback
 from typing import Any
 from urllib.parse import unquote_to_bytes, urlsplit, urlunsplit
 
+from sqlalchemy.exc import SQLAlchemyError, StatementError
+
 # Explicit allowlist of safe structured log fields for application events.
 ALLOWED_STRUCTURED_LOG_FIELDS: frozenset[str] = frozenset(
     {
@@ -55,7 +57,7 @@ ALLOWED_STRUCTURED_LOG_FIELDS: frozenset[str] = frozenset(
 )
 
 _SENSITIVE_KEYS = (
-    r"password|passwd|passphrase|pwd|access_token|refresh_token|"
+    r"password_hash|password|passwd|passphrase|pwd|access_token|refresh_token|"
     r"jwt_secret_key|secret|authorization|api_key|apikey|token"
 )
 
@@ -64,11 +66,19 @@ _ANSI_SGR = r"(?:\x1b\[[0-9;]*m)*"
 _INVALID_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _VALID_PCT_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
+_PASSWORD_HASH_RE = re.compile(
+    r"(?:\$argon2(?:id|i|d)\$[^\s\"',}\]]+|\$2[aby]\$\d{2}\$[^\s\"',}\]]+)"
+)
 _URL_WITH_QUERY_OR_FRAGMENT_RE = re.compile(
     r"(?:https?://[^\s\"'<>]*[?#@;][^\s\"'<>]*|(?:^|(?<=[\s\"'(]))/[^\s\"'<>]*[?#;][^\s\"'<>]*)"
 )
 
 _REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # Password hashes (Argon2 / bcrypt) anywhere in free text
+    (
+        _PASSWORD_HASH_RE,
+        "[REDACTED]",
+    ),
     # Escape-aware double-quoted values for sensitive keys (handles \", \\, whitespace, ANSI, JSON)
     (
         re.compile(
@@ -296,6 +306,64 @@ class SafeStreamHandler(logging.StreamHandler):
                 pass
 
 
+def _iter_exception_chain(exc: BaseException | None) -> list[BaseException]:
+    """Walk an exception and its __cause__ / __context__ chain without risking cycles."""
+    chain: list[BaseException] = []
+    visited: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        chain.append(current)
+        next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
+        current = next_exc
+    return chain
+
+
+def _format_safe_database_exception(exc_value: BaseException) -> str:
+    """Emit ONLY trusted diagnostic metadata for SQLAlchemy/DB errors (never SQL or bound params)."""
+    chain = _iter_exception_chain(exc_value)
+    class_chain = [f"{type(item).__module__}.{type(item).__qualname__}" for item in chain]
+
+    sa_code: str | None = None
+    sqlstate: str | None = None
+    for item in chain:
+        if isinstance(item, StatementError):
+            code = getattr(item, "code", None)
+            if isinstance(code, str) and code:
+                sa_code = sa_code or code
+            orig = getattr(item, "orig", None)
+            if orig is not None:
+                state = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+                if isinstance(state, str) and state:
+                    sqlstate = sqlstate or state
+        elif isinstance(item, SQLAlchemyError):
+            code = getattr(item, "code", None)
+            if isinstance(code, str) and code:
+                sa_code = sa_code or code
+
+    diagnostic = {
+        "event": "database_exception",
+        "exception_chain": class_chain,
+        "sqlalchemy_code": sa_code,
+        "sqlstate": sqlstate,
+        "detail": "SQL statement and bound parameters omitted for security.",
+    }
+    return json.dumps(diagnostic, separators=(",", ":"), ensure_ascii=True)
+
+
+def _format_redacted_exc_info(exc_info: Any) -> str:
+    """Safely format record.exc_info, redacting DB parameters and credentials."""
+    if not isinstance(exc_info, tuple) or len(exc_info) != 3:
+        return "Exception traceback suppressed during safe redaction."
+    exc_type, exc_value, exc_tb = exc_info
+    if isinstance(exc_value, BaseException):
+        chain = _iter_exception_chain(exc_value)
+        if any(isinstance(item, SQLAlchemyError) for item in chain):
+            return _format_safe_database_exception(exc_value)
+    formatted_exc = "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip("\n")
+    return redact_sensitive_text(formatted_exc)
+
+
 class SensitiveDataFilter(logging.Filter):
     """Defense-in-depth filter enforcing query-free access logs and safe credential scrubbing."""
 
@@ -341,8 +409,7 @@ class SensitiveDataFilter(logging.Filter):
 
         if record.exc_info:
             try:
-                formatted_exc = "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
-                record.exc_text = redact_sensitive_text(formatted_exc)
+                record.exc_text = _format_redacted_exc_info(record.exc_info)
             except Exception:
                 record.exc_text = "Exception traceback suppressed during safe redaction."
             record.exc_info = None
