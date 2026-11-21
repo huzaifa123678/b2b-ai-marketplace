@@ -416,10 +416,14 @@ def test_uvicorn_error_formatter_redacts_ansi_and_never_leaks_to_fallback_stderr
     assert "alice" in logged
 
 
-def test_uvicorn_access_formatter_preserves_tuple_shape_and_redacts_query_secrets(
+def test_uvicorn_access_formatter_preserves_tuple_shape_and_strips_query_string(
     capsys,
 ) -> None:
-    """Uvicorn AccessFormatter requires a 5-tuple args shape and must redact sensitive query params."""
+    """Uvicorn AccessFormatter requires a 5-tuple args shape and strips all URL query strings.
+
+    Updated under the systematic HTTP access-log security policy: query strings are
+    removed unconditionally instead of partially retained with per-parameter redaction.
+    """
     from io import StringIO
     from uvicorn.logging import AccessFormatter
 
@@ -455,7 +459,8 @@ def test_uvicorn_access_formatter_preserves_tuple_shape_and_redacts_query_secret
 
     assert captured_err == ""
     assert "127.0.0.1:54321" in logged
+    assert "GET /api/v1/auth/login HTTP/1.1" in logged
     assert "401 Unauthorized" in logged
-    assert "[REDACTED]" in logged
+    assert "?" not in logged
     assert "QuerySecret99" not in logged
     assert "QueryTok88" not in logged

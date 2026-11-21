@@ -1,30 +1,71 @@
 """FastAPI application entrypoint."""
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 import logging
+import time
 
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
-from app.core.logging_config import configure_logging
+from app.core.logging_config import (
+    configure_logging,
+    log_structured_event,
+    sanitize_access_path,
+)
 from app.core.validation import sanitize_validation_errors
 
 configure_logging()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app")
+access_logger = logging.getLogger("app.access")
 settings = get_settings()
+
+
+@asynccontextmanager
+async def _lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
+    # Re-apply filter installation after Uvicorn/ASGI server initializes its handlers.
+    configure_logging()
+    yield
 
 
 def create_app() -> FastAPI:
     application = FastAPI(
         title=settings.APP_NAME,
         version="0.1.0",
-        description="Stage 1 — Foundation, Database & Authentication API",
+        description="AI-Powered B2B E-Commerce & Supplier Marketplace API",
         docs_url="/docs" if settings.APP_ENV != "production" else None,
         redoc_url="/redoc" if settings.APP_ENV != "production" else None,
+        lifespan=_lifespan,
     )
+
+    @application.middleware("http")
+    async def structured_access_log_middleware(
+        request: Request,
+        call_next,
+    ) -> Response:
+        start = time.perf_counter()
+        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            # Log ONLY method, sanitized query-free path, status_code, and timing.
+            # Never log query strings, headers, or request/response bodies.
+            log_structured_event(
+                access_logger,
+                logging.INFO,
+                "http_request",
+                method=request.method,
+                path=sanitize_access_path(request.url.path),
+                status_code=status_code,
+                duration_ms=duration_ms,
+            )
 
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -35,11 +76,13 @@ def create_app() -> FastAPI:
         failed_fields = [".".join(str(part) for part in item["loc"]) for item in sanitized]
         route = request.scope.get("route")
         route_template = getattr(route, "path", "<unmatched>")
-        logger.warning(
-            "Request validation failed on %s %s (fields=%s)",
-            request.method,
-            route_template,
-            failed_fields,
+        log_structured_event(
+            logger,
+            logging.WARNING,
+            "request_validation_failed",
+            method=request.method,
+            route=route_template,
+            fields=failed_fields,
         )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -60,7 +103,7 @@ def create_app() -> FastAPI:
     def root() -> dict[str, str]:
         return {
             "service": settings.APP_NAME,
-            "stage": "1",
+            "stage": "2",
             "api_prefix": settings.API_V1_PREFIX,
         }
 

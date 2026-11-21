@@ -1,11 +1,14 @@
 """Authentication endpoints: buyer/supplier registration, login, logout, current user."""
 
+import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_token_payload
+from app.core.logging_config import log_structured_event
+from app.core.rate_limit import get_client_ip, login_rate_limiter
 from app.db.session import get_db
 from app.models import User
 from app.schemas.auth import (
@@ -19,6 +22,7 @@ from app.schemas.auth import (
 from app.services import auth_service
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+auth_logger = logging.getLogger("app.auth")
 
 
 @router.post(
@@ -31,7 +35,16 @@ def register_buyer(
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     """Register a new BUYER account and associated buyer profile."""
-    return auth_service.register_buyer(db, payload)
+    response = auth_service.register_buyer(db, payload)
+    log_structured_event(
+        auth_logger,
+        logging.INFO,
+        "auth_register_succeeded",
+        user_id=str(response.user.id),
+        role=response.user.role,
+        outcome="created",
+    )
+    return response
 
 
 @router.post(
@@ -44,16 +57,77 @@ def register_supplier(
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     """Register a new SUPPLIER account and associated business profile."""
-    return auth_service.register_supplier(db, payload)
+    response = auth_service.register_supplier(db, payload)
+    log_structured_event(
+        auth_logger,
+        logging.INFO,
+        "auth_register_succeeded",
+        user_id=str(response.user.id),
+        role=response.user.role,
+        outcome="created",
+    )
+    return response
 
 
 @router.post("/login", response_model=TokenResponse)
 def login(
+    request: Request,
     payload: LoginRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
-    """Authenticate an existing buyer, supplier, or administrator."""
-    return auth_service.authenticate_user(db, payload)
+    """Authenticate an existing buyer, supplier, or administrator with brute-force rate limiting."""
+    client_ip = get_client_ip(request)
+    allowed, retry_after = login_rate_limiter.check_allowed(client_ip, payload.email)
+    if not allowed:
+        log_structured_event(
+            auth_logger,
+            logging.WARNING,
+            "auth_login_rate_limited",
+            client_ip=client_ip,
+            outcome="blocked",
+            reason="too_many_failed_attempts",
+            retry_after_seconds=retry_after,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    try:
+        response = auth_service.authenticate_user(db, payload)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            login_rate_limiter.record_failure(client_ip, payload.email)
+            log_structured_event(
+                auth_logger,
+                logging.WARNING,
+                "auth_login_failed",
+                client_ip=client_ip,
+                outcome="denied",
+                reason="invalid_credentials",
+            )
+        elif exc.status_code == status.HTTP_403_FORBIDDEN:
+            log_structured_event(
+                auth_logger,
+                logging.WARNING,
+                "auth_login_failed",
+                client_ip=client_ip,
+                outcome="denied",
+                reason="inactive_account",
+            )
+        raise
+
+    login_rate_limiter.record_success(client_ip, payload.email)
+    log_structured_event(
+        auth_logger,
+        logging.INFO,
+        "auth_login_succeeded",
+        user_id=str(response.user.id),
+        role=response.user.role,
+        outcome="authenticated",
+    )
+    return response
 
 
 @router.post("/logout", response_model=LogoutResponse)
@@ -64,6 +138,14 @@ def logout(
 ) -> LogoutResponse:
     """Revoke the current JWT access token server-side."""
     auth_service.logout_user(db, token_payload, current_user)
+    log_structured_event(
+        auth_logger,
+        logging.INFO,
+        "auth_logout_succeeded",
+        user_id=str(current_user.id),
+        role=current_user.role_name,
+        outcome="revoked",
+    )
     return LogoutResponse(message="Logged out successfully.")
 
 

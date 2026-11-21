@@ -24,7 +24,7 @@ from app.models import (  # noqa: F401 - register models with Base.metadata
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Allow explicit DATABASE_URL override (e.g., for test database migrations)
 database_url = os.environ.get("DATABASE_URL") or get_settings().DATABASE_URL

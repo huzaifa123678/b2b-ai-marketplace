@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = Field(default=str(PROJECT_ROOT / "backend" / "storage" / "uploads"))
     MAX_IMAGE_UPLOAD_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
 
+    # Login rate limiting (failed attempts within a sliding window)
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
+    LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS: int = Field(default=20, ge=1, le=500)
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
+
     @field_validator("JWT_ALGORITHM")
     @classmethod
     def validate_algorithm(cls, value: str) -> str:
