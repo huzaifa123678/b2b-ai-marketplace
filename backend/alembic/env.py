@@ -12,6 +12,7 @@ from app.models import (  # noqa: F401 - register models with Base.metadata
     BuyerProfile,
     Category,
     InventoryRecord,
+    Order,
     Product,
     ProductImage,
     ProductPricingTier,

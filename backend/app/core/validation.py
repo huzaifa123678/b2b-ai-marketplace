@@ -92,6 +92,10 @@ ALLOWED_LOC_SEGMENTS: set[str] = {
     "supplier_notes",
     "invited_supplier_ids",
     "supplier_ids",
+    # Stage 3C Order fields
+    "order_id",
+    "buyer_notes",
+    "idempotency-key",
 }
 
 SAFE_SENSITIVE_ERROR_TYPES = {

@@ -1,18 +1,24 @@
-"""Buyer dashboard, profile management, and Stage 3A RFQ endpoints."""
+"""Buyer dashboard, profile management, and Stage 3A/3B/3C RFQ, Quotation & Order endpoints."""
 
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, status
+from fastapi import APIRouter, Body, Depends, Header, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
 from app.core.exact_json import ExactDecimalAPIRoute
 from app.db.session import get_db
-from app.models import QuotationStatus, RFQStatus, RoleName, User
+from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.buyer import (
     BuyerDashboardResponse,
     BuyerProfileResponse,
     BuyerProfileUpdateRequest,
+)
+from app.schemas.order import (
+    OrderCancelRequest,
+    OrderCreateRequest,
+    OrderDetailResponse,
+    PaginatedOrderResponse,
 )
 from app.schemas.quotation import (
     PaginatedQuotationResponse,
@@ -26,7 +32,7 @@ from app.schemas.rfq import (
     RFQInviteSuppliersRequest,
     RFQStatusActionRequest,
 )
-from app.services import profile_service, quotation_service, rfq_service
+from app.services import order_service, profile_service, quotation_service, rfq_service
 
 router = APIRouter(prefix="/buyer", tags=["Buyer"], route_class=ExactDecimalAPIRoute)
 
@@ -181,3 +187,68 @@ def reject_received_quotation(
     db: Session = Depends(get_db),
 ) -> QuotationDetailResponse:
     return quotation_service.reject_buyer_quotation(db, current_user, quotation_id, payload)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3C: Buyer Bulk Order & Atomic Inventory Reservation Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/quotations/{quotation_id}/orders",
+    response_model=OrderDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def place_order_from_quotation(
+    quotation_id: UUID,
+    response: Response,
+    payload: OrderCreateRequest | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(require_roles(RoleName.BUYER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    order, created = order_service.place_buyer_order(
+        db,
+        current_user,
+        quotation_id,
+        payload,
+        idempotency_key=idempotency_key,
+    )
+    response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return order
+
+
+@router.get("/orders", response_model=PaginatedOrderResponse)
+def list_own_orders(
+    order_status: OrderStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1, le=100_000),
+    page_size: int = Query(default=20, ge=1, le=50),
+    current_user: User = Depends(require_roles(RoleName.BUYER)),
+    db: Session = Depends(get_db),
+) -> PaginatedOrderResponse:
+    return order_service.list_buyer_orders(
+        db,
+        current_user,
+        status_filter=order_status.value if order_status is not None else None,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/orders/{order_id}", response_model=OrderDetailResponse)
+def get_own_order(
+    order_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.BUYER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.get_buyer_order(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/cancel", response_model=OrderDetailResponse)
+def cancel_own_order(
+    order_id: UUID,
+    payload: OrderCancelRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.BUYER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.cancel_buyer_order(db, current_user, order_id, payload)

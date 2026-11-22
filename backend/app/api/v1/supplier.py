@@ -10,7 +10,7 @@ from app.api.deps import get_current_user, require_roles
 from app.core.exact_json import ExactDecimalAPIRoute
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import QuotationStatus, RFQStatus, RoleName, User
+from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.marketplace import (
     InventoryUpdateRequest,
     PaginatedProductsResponse,
@@ -20,6 +20,11 @@ from app.schemas.marketplace import (
     ProductImageResponse,
     ProductUpdateRequest,
     SupplierInventoryDashboardResponse,
+)
+from app.schemas.order import (
+    OrderCancelRequest,
+    OrderDetailResponse,
+    PaginatedOrderResponse,
 )
 from app.schemas.quotation import (
     PaginatedQuotationResponse,
@@ -36,7 +41,13 @@ from app.schemas.supplier import (
     SupplierProfileResponse,
     SupplierProfileUpdateRequest,
 )
-from app.services import marketplace_service, profile_service, quotation_service, rfq_service
+from app.services import (
+    marketplace_service,
+    order_service,
+    profile_service,
+    quotation_service,
+    rfq_service,
+)
 
 router = APIRouter(prefix="/supplier", tags=["Supplier"], route_class=ExactDecimalAPIRoute)
 
@@ -317,3 +328,44 @@ def get_own_quotation(
     db: Session = Depends(get_db),
 ) -> QuotationDetailResponse:
     return quotation_service.get_supplier_quotation(db, current_user, quotation_id)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3C: Supplier Bulk Order Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/orders", response_model=PaginatedOrderResponse)
+def list_received_orders(
+    order_status: OrderStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1, le=100_000),
+    page_size: int = Query(default=20, ge=1, le=50),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> PaginatedOrderResponse:
+    return order_service.list_supplier_orders(
+        db,
+        current_user,
+        status_filter=order_status.value if order_status is not None else None,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/orders/{order_id}", response_model=OrderDetailResponse)
+def get_received_order(
+    order_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.get_supplier_order(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/cancel", response_model=OrderDetailResponse)
+def cancel_received_order(
+    order_id: UUID,
+    payload: OrderCancelRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.cancel_supplier_order(db, current_user, order_id, payload)
