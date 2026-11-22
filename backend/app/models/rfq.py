@@ -101,3 +101,39 @@ class RFQ(Base, TimestampMixin):
     buyer = relationship("BuyerProfile")
     supplier = relationship("SupplierProfile")
     product = relationship("Product")
+    invited_suppliers = relationship(
+        "RFQInvitedSupplier",
+        back_populates="rfq",
+        cascade="all, delete-orphan",
+    )
+
+
+class RFQInvitedSupplier(Base, TimestampMixin):
+    """Explicit supplier eligibility mapping allowing multiple suppliers to quote on one RFQ."""
+
+    __tablename__ = "rfq_invited_suppliers"
+    __table_args__ = (
+        Index(
+            "ix_rfq_invited_suppliers_rfq_supplier",
+            "rfq_id",
+            "supplier_id",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    rfq_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("rfqs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    supplier_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("supplier_profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    rfq = relationship("RFQ", back_populates="invited_suppliers")
+    supplier = relationship("SupplierProfile")

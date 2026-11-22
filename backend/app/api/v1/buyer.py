@@ -6,6 +6,7 @@ from fastapi import APIRouter, Body, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
+from app.core.exact_json import ExactDecimalAPIRoute
 from app.db.session import get_db
 from app.models import QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.buyer import (
@@ -22,11 +23,12 @@ from app.schemas.rfq import (
     PaginatedRFQResponse,
     RFQCreateRequest,
     RFQDetailResponse,
+    RFQInviteSuppliersRequest,
     RFQStatusActionRequest,
 )
 from app.services import profile_service, quotation_service, rfq_service
 
-router = APIRouter(prefix="/buyer", tags=["Buyer"])
+router = APIRouter(prefix="/buyer", tags=["Buyer"], route_class=ExactDecimalAPIRoute)
 
 
 @router.get("/dashboard", response_model=BuyerDashboardResponse)
@@ -116,6 +118,16 @@ def cancel_own_rfq(
     db: Session = Depends(get_db),
 ) -> RFQDetailResponse:
     return rfq_service.cancel_buyer_rfq(db, current_user, rfq_id, payload)
+
+
+@router.post("/rfqs/{rfq_id}/invite-suppliers", response_model=RFQDetailResponse)
+def invite_suppliers_to_own_rfq(
+    rfq_id: UUID,
+    payload: RFQInviteSuppliersRequest,
+    current_user: User = Depends(require_roles(RoleName.BUYER)),
+    db: Session = Depends(get_db),
+) -> RFQDetailResponse:
+    return rfq_service.invite_suppliers_to_rfq(db, current_user, rfq_id, payload)
 
 
 # ---------------------------------------------------------------------------

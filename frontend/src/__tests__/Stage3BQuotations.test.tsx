@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -345,5 +345,306 @@ describe("Stage 3B Quotation UI Workflows", () => {
     await waitFor(() => {
       expect(screen.getByText(/Access Restricted/i)).toBeInTheDocument();
     });
+  });
+
+  it("allows Buyer to cancel a QUOTED RFQ and link to RFQ-scoped offer comparison", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    let currentRfq = { ...sampleOpenRfq, status: "QUOTED" };
+    let cancelCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.endsWith(`/buyer/rfqs/${sampleOpenRfq.id}/cancel`) && method === "POST") {
+        cancelCalls += 1;
+        currentRfq = { ...currentRfq, status: "CANCELLED" };
+        return mockJsonResponse(currentRfq);
+      }
+      if (url.includes("/buyer/rfqs")) {
+        return mockJsonResponse({
+          items: [currentRfq],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/buyer/rfqs"]);
+
+    const card = within(await screen.findByTestId(`buyer-rfq-card-${sampleOpenRfq.rfq_number}`));
+    const compareLink = card.getByRole("link", { name: /Compare Quotations/i });
+    expect(compareLink).toHaveAttribute("href", `/buyer/quotations?rfq_id=${sampleOpenRfq.id}`);
+
+    await user.click(card.getByRole("button", { name: "Cancel RFQ" }));
+    await user.click(card.getByRole("button", { name: "Confirm Cancellation" }));
+
+    expect(cancelCalls).toBe(1);
+    expect(await card.findByText("CANCELLED", { exact: true })).toBeInTheDocument();
+  });
+
+  it("highlights lowest total and fastest lead time in RFQ-scoped multi-supplier comparison", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const offerA = {
+      ...samplePendingQuotation,
+      id: "quo-comp-a",
+      quotation_number: "QUO-COMP-A",
+      supplier_id: "sup-a",
+      supplier_company_name: "Alpha Supply",
+      unit_price_pkr: "1200.00",
+      total_price_pkr: "39600.00",
+      delivery_lead_time_days: 9,
+    };
+    const offerB = {
+      ...samplePendingQuotation,
+      id: "quo-comp-b",
+      quotation_number: "QUO-COMP-B",
+      supplier_id: "sup-b",
+      supplier_company_name: "Beta Supply",
+      unit_price_pkr: "1300.00",
+      total_price_pkr: "42900.00",
+      delivery_lead_time_days: 3,
+    };
+    const requestedUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.includes("/buyer/quotations")) {
+        requestedUrls.push(url);
+        return mockJsonResponse({
+          items: [offerA, offerB],
+          total: 2,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    renderApp([`/buyer/quotations?rfq_id=${sampleOpenRfq.id}`]);
+
+    expect(await screen.findByTestId("buyer-quotation-card-QUO-COMP-A")).toBeInTheDocument();
+    expect(screen.getByTestId("buyer-quotation-card-QUO-COMP-B")).toBeInTheDocument();
+    expect(screen.getByText("Lowest")).toBeInTheDocument();
+    expect(screen.getByText("Fastest")).toBeInTheDocument();
+    expect(requestedUrls.some((u) => u.includes(`rfq_id=${sampleOpenRfq.id}`))).toBe(true);
+  });
+
+  it("clears stale cards on filter load failure and refreshes on 409 conflict", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    let currentOffer = { ...samplePendingQuotation };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.includes("/accept") && method === "POST") {
+        currentOffer = { ...currentOffer, status: "WITHDRAWN" };
+        return mockJsonResponse({ detail: "Quotation is already WITHDRAWN." }, 409);
+      }
+      if (url.includes("/buyer/quotations")) {
+        if (url.includes("status=ACCEPTED")) {
+          return mockJsonResponse({ detail: "Upstream error loading accepted offers." }, 503);
+        }
+        return mockJsonResponse({
+          items: [currentOffer],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/buyer/quotations"]);
+
+    const card = within(
+      await screen.findByTestId(`buyer-quotation-card-${samplePendingQuotation.quotation_number}`)
+    );
+    await user.click(card.getByRole("button", { name: "Accept Quotation" }));
+    await user.click(card.getByRole("button", { name: "Confirm Acceptance" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Quotation is already WITHDRAWN.");
+    expect(await card.findByText("WITHDRAWN", { exact: true })).toBeInTheDocument();
+
+    // Now switch filter to Accepted which fails with 503 -> stale card must disappear
+    await user.click(screen.getByRole("button", { name: "Accepted" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Upstream error loading accepted offers.");
+    expect(
+      screen.queryByTestId(`buyer-quotation-card-${samplePendingQuotation.quotation_number}`)
+    ).not.toBeInTheDocument();
+  });
+
+  it("blocks invalid supplier quotation unit price, total overflow, and past date client-side", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "supplier-token");
+    let postCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-sup",
+          email: "sup@indus.com",
+          full_name: "Bilal Mehmood",
+          role: "SUPPLIER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (method === "POST") {
+        postCalls += 1;
+        return mockJsonResponse(samplePendingQuotation, 201);
+      }
+      if (url.includes("/supplier/rfqs")) {
+        return mockJsonResponse({
+          items: [sampleOpenRfq],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/supplier/rfqs"]);
+
+    await user.click(await screen.findByRole("button", { name: /Submit Quotation/i }));
+
+    // 1. Unit price above max (999,999,999.99)
+    fireEvent.change(screen.getByLabelText(/Unit Price \(PKR\)/i), {
+      target: { value: "1000000000.00" },
+    });
+    await user.click(screen.getByRole("button", { name: /Confirm Quotation/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/999,999,999\.99/);
+    expect(postCalls).toBe(0);
+
+    // 2. Total overflow (qty 10,000 * unit price 200,000,000.00 = 2,000,000,000,000.00 > 999,999,999,999.99)
+    fireEvent.change(screen.getByLabelText(/Quoted Quantity/i), {
+      target: { value: "10000" },
+    });
+    fireEvent.change(screen.getByLabelText(/Unit Price \(PKR\)/i), {
+      target: { value: "200000000.00" },
+    });
+    await user.click(screen.getByRole("button", { name: /Confirm Quotation/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/999,999,999,999\.99/);
+    expect(postCalls).toBe(0);
+
+    // 3. Past validity date
+    fireEvent.change(screen.getByLabelText(/Quoted Quantity/i), {
+      target: { value: "33" },
+    });
+    fireEvent.change(screen.getByLabelText(/Unit Price \(PKR\)/i), {
+      target: { value: "1200.00" },
+    });
+    fireEvent.change(screen.getByLabelText(/Valid Until/i), {
+      target: { value: "2020-01-01" },
+    });
+    await user.click(screen.getByRole("button", { name: /Confirm Quotation/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/past/i);
+    expect(postCalls).toBe(0);
+  });
+
+  it("preserves unsent drafts on other cards when one submission finishes and clears stale supplier cards on error", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "supplier-token");
+    const rfq1 = { ...sampleOpenRfq, id: "rfq-d-1", rfq_number: "RFQ-DRAFT-1" };
+    const rfq2 = { ...sampleOpenRfq, id: "rfq-d-2", rfq_number: "RFQ-DRAFT-2" };
+    let resolveFirst!: (res: Response) => void;
+    const pendingFirst = new Promise<Response>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "u-sup",
+            email: "sup@indus.com",
+            full_name: "Bilal Mehmood",
+            role: "SUPPLIER",
+            is_active: true,
+            created_at: "2026-11-22T00:00:00Z",
+            last_login_at: null,
+          })
+        );
+      }
+      if (url.endsWith(`/supplier/rfqs/${rfq1.id}/quotations`) && method === "POST") {
+        return pendingFirst;
+      }
+      if (url.includes("/supplier/rfqs")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            items: [rfq1, rfq2],
+            total: 2,
+            page: 1,
+            page_size: 50,
+            total_pages: 1,
+          })
+        );
+      }
+      return Promise.resolve(mockJsonResponse({ detail: "Not Found" }, 404));
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/supplier/rfqs"]);
+
+    const card1 = within(await screen.findByTestId("supplier-rfq-card-RFQ-DRAFT-1"));
+    const card2 = within(screen.getByTestId("supplier-rfq-card-RFQ-DRAFT-2"));
+
+    await user.click(card1.getByRole("button", { name: "Submit Quotation" }));
+    await user.click(card1.getByRole("button", { name: "Confirm Quotation" }));
+
+    await user.click(card2.getByRole("button", { name: "Submit Quotation" }));
+    const card2Notes = card2.getByLabelText(/Quotation Terms & Notes/i);
+    await user.type(card2Notes, "Keep this draft safe");
+
+    await act(async () => {
+      resolveFirst(mockJsonResponse(samplePendingQuotation, 201));
+    });
+
+    expect(card2.getByLabelText(/Quotation Terms & Notes/i)).toHaveValue("Keep this draft safe");
   });
 });

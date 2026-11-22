@@ -626,31 +626,37 @@ def test_quotation_structured_logging_and_schema_consistency(
     assert secret_decision not in combined
     assert "s3b.log.buy@example.com" not in combined
 
-    # Verify zero ORM-vs-DB schema drift on quotations table and single unique index
+    # Verify zero ORM-vs-DB schema drift on quotations & rfq_invited_suppliers tables
     conn = db_session.connection()
     inspector = sa_inspect(conn)
     assert inspector.get_unique_constraints("quotations") == []
+    assert inspector.get_unique_constraints("rfq_invited_suppliers") == []
     indexes = inspector.get_indexes("quotations")
+    index_names = {i["name"] for i in indexes}
+    assert "ix_quotations_one_pending_per_rfq_supplier" in index_names
+    assert "ix_quotations_one_accepted_per_rfq" in index_names
+    assert "ix_quotations_one_active_per_rfq" not in index_names
     qnum_indexes = [i for i in indexes if i["column_names"] == ["quotation_number"]]
     assert len(qnum_indexes) == 1 and qnum_indexes[0]["unique"] is True
 
     ctx = MigrationContext.configure(conn, opts={"compare_type": True})
     all_diffs = compare_metadata(ctx, Base.metadata)
+    stage3b_tables = {"quotations", "rfq_invited_suppliers"}
     q_diffs = [
         d for d in all_diffs
         if any(
-            getattr(getattr(part, "table", None), "name", None) == "quotations"
-            or getattr(part, "name", None) == "quotations"
+            getattr(getattr(part, "table", None), "name", None) in stage3b_tables
+            or getattr(part, "name", None) in stage3b_tables
             for part in (d if isinstance(d, tuple) else (d,))
         )
     ]
-    assert q_diffs == [], f"Unexpected Alembic schema diff on quotations: {q_diffs}"
+    assert q_diffs == [], f"Unexpected Alembic schema diff on Stage 3B tables: {q_diffs}"
 
 
 def test_quotation_simultaneous_double_accept_and_db_partial_unique_index(
     db_session: Session,
 ) -> None:
-    """Simultaneous double-accept yields [200, 409] and DB partial unique index blocks conflicting active rows."""
+    """Simultaneous double-accept yields [200, 409] and DB partial unique indexes block duplicate ACCEPTED or same-supplier PENDING rows."""
     from decimal import Decimal
     from sqlalchemy.exc import IntegrityError
     from app.models import Quotation
@@ -676,6 +682,14 @@ def test_quotation_simultaneous_double_accept_and_db_partial_unique_index(
             ).json()
             qid = quote["id"]
 
+            # Second RFQ with a PENDING quotation to verify ix_quotations_one_pending_per_rfq_supplier
+            rfq2 = _create_open_rfq(setup_client, buy_headers, product["id"])
+            quote2 = setup_client.post(
+                f"/api/v1/supplier/rfqs/{rfq2['id']}/quotations",
+                headers=sup_headers,
+                json={"quoted_quantity": 10, "unit_price_pkr": "15000.00", "delivery_lead_time_days": 4},
+            ).json()
+
         barrier = threading.Barrier(2)
 
         def _accept() -> int:
@@ -691,28 +705,426 @@ def test_quotation_simultaneous_double_accept_and_db_partial_unique_index(
 
         assert statuses == [200, 409], f"Expected [200, 409] for double accept, got {statuses}"
 
-        # Direct DB attempt to insert a second ACCEPTED/PENDING quotation on the same RFQ must hit partial unique index
-        conflicting = Quotation(
-            quotation_number="QUO-CONFLICT-001",
+        # 1) Direct DB attempt to insert a second ACCEPTED quotation on the same RFQ must hit ix_quotations_one_accepted_per_rfq
+        conflicting_accepted = Quotation(
+            quotation_number="QUO-CONFLICT-ACC-001",
             rfq_id=rfq["id"],
             buyer_id=quote["buyer_id"],
             supplier_id=quote["supplier_id"],
             product_id=quote["product_id"],
-            product_name_snapshot="Conflict Test",
+            product_name_snapshot="Conflict Accepted Test",
             unit_of_measure_snapshot="unit",
             quoted_quantity=25,
             unit_price_pkr=Decimal("14000.00"),
             total_price_pkr=Decimal("350000.00"),
             currency="PKR",
             delivery_lead_time_days=4,
-            status="PENDING",
+            status="ACCEPTED",
         )
-        db_session.add(conflicting)
+        db_session.add(conflicting_accepted)
         try:
             db_session.flush()
-            raise AssertionError("Expected IntegrityError from ix_quotations_one_active_per_rfq")
-        except IntegrityError:
+            raise AssertionError("Expected IntegrityError from ix_quotations_one_accepted_per_rfq")
+        except IntegrityError as exc:
+            assert "ix_quotations_one_accepted_per_rfq" in str(exc)
+            db_session.rollback()
+
+        # 2) Direct DB attempt to insert a second PENDING quotation for same (rfq_id, supplier_id) must hit ix_quotations_one_pending_per_rfq_supplier
+        conflicting_pending = Quotation(
+            quotation_number="QUO-CONFLICT-PEND-001",
+            rfq_id=rfq2["id"],
+            buyer_id=quote2["buyer_id"],
+            supplier_id=quote2["supplier_id"],
+            product_id=quote2["product_id"],
+            product_name_snapshot="Conflict Pending Test",
+            unit_of_measure_snapshot="unit",
+            quoted_quantity=10,
+            unit_price_pkr=Decimal("14000.00"),
+            total_price_pkr=Decimal("140000.00"),
+            currency="PKR",
+            delivery_lead_time_days=4,
+            status="PENDING",
+        )
+        db_session.add(conflicting_pending)
+        try:
+            db_session.flush()
+            raise AssertionError("Expected IntegrityError from ix_quotations_one_pending_per_rfq_supplier")
+        except IntegrityError as exc:
+            assert "ix_quotations_one_pending_per_rfq_supplier" in str(exc)
             db_session.rollback()
     finally:
         app.dependency_overrides.clear()
+
+
+def test_stage3b_multi_supplier_competition_isolation_and_atomic_decisions(
+    client: TestClient,
+) -> None:
+    """Multiple eligible suppliers submit competing offers, stay isolated from each other, and follow atomic RFQ transitions."""
+    sup_a_headers, sup_a_id = _register_supplier(client, "s3b.multi.a@example.com", "Alpha Industrial")
+    sup_b_headers, sup_b_id = _register_supplier(client, "s3b.multi.b@example.com", "Beta Industrial")
+    sup_c_headers, _ = _register_supplier(client, "s3b.multi.c@example.com", "Uninvited Corp")
+    buy_headers, _ = _register_buyer(client, "s3b.multi.buy@example.com")
+
+    product = _create_product(client, sup_a_headers)
+    rfq_res = client.post(
+        "/api/v1/buyer/rfqs",
+        headers=buy_headers,
+        json={
+            "product_id": product["id"],
+            "requested_quantity": 25,
+            "target_unit_price_pkr": "20000.00",
+            "requirements": "Compare competing supplier bids.",
+            "delivery_city": "Lahore",
+            "invited_supplier_ids": [sup_b_id],
+        },
+    )
+    assert rfq_res.status_code == 201, rfq_res.text
+    rfq = rfq_res.json()
+    assert set(rfq["eligible_supplier_ids"]) == {sup_a_id, sup_b_id}
+
+    # Supplier A submits first quote -> RFQ transitions OPEN -> QUOTED
+    q_a_res = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_a_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "20500.00", "delivery_lead_time_days": 8},
+    )
+    assert q_a_res.status_code == 201, q_a_res.text
+    q_a = q_a_res.json()
+
+    # Supplier B (invited) submits competing quote while RFQ is QUOTED -> 201
+    q_b_res = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_b_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "19500.00", "delivery_lead_time_days": 5},
+    )
+    assert q_b_res.status_code == 201, q_b_res.text
+    q_b = q_b_res.json()
+
+    # Duplicate PENDING quote by same supplier is blocked (409)
+    dup_b = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_b_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "19000.00", "delivery_lead_time_days": 5},
+    )
+    assert dup_b.status_code == 409
+
+    # Uninvited Supplier C is blocked from viewing and quoting (403)
+    assert client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_c_headers).status_code == 403
+    assert (
+        client.post(
+            f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+            headers=sup_c_headers,
+            json={"quoted_quantity": 25, "unit_price_pkr": "18000.00", "delivery_lead_time_days": 3},
+        ).status_code
+        == 403
+    )
+
+    # Supplier isolation: Supplier A cannot read Supplier B's offer and only sees itself in eligible_supplier_ids
+    assert client.get(f"/api/v1/supplier/quotations/{q_b['id']}", headers=sup_a_headers).status_code == 403
+    sup_a_rfq = client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_a_headers).json()
+    assert sup_a_rfq["eligible_supplier_ids"] == [sup_a_id]
+
+    # Buyer can compare both offers scoped to the RFQ
+    comp = client.get(f"/api/v1/buyer/quotations?rfq_id={rfq['id']}", headers=buy_headers)
+    assert comp.status_code == 200
+    assert comp.json()["total"] == 2
+
+    # Rejecting 1 of 2 competing offers keeps RFQ QUOTED
+    rej_a = client.post(
+        f"/api/v1/buyer/quotations/{q_a['id']}/reject",
+        headers=buy_headers,
+        json={"reason": "Higher price"},
+    )
+    assert rej_a.status_code == 200
+    assert client.get(f"/api/v1/buyer/rfqs/{rfq['id']}", headers=buy_headers).json()["status"] == "QUOTED"
+
+    # Rejecting the last active offer reopens RFQ to OPEN
+    rej_b = client.post(
+        f"/api/v1/buyer/quotations/{q_b['id']}/reject",
+        headers=buy_headers,
+        json={"reason": "Requesting revised lead time"},
+    )
+    assert rej_b.status_code == 200
+    assert client.get(f"/api/v1/buyer/rfqs/{rfq['id']}", headers=buy_headers).json()["status"] == "OPEN"
+
+    # Both suppliers resubmit, then Buyer cancels the QUOTED RFQ -> both pending offers become WITHDRAWN atomically
+    q_a2 = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_a_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "19800.00", "delivery_lead_time_days": 6},
+    ).json()
+    q_b2 = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_b_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "19200.00", "delivery_lead_time_days": 4},
+    ).json()
+
+    cancel_res = client.post(
+        f"/api/v1/buyer/rfqs/{rfq['id']}/cancel",
+        headers=buy_headers,
+        json={"reason": "Budget deferred"},
+    )
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["status"] == "CANCELLED"
+    assert client.get(f"/api/v1/buyer/quotations/{q_a2['id']}", headers=buy_headers).json()["status"] == "WITHDRAWN"
+    assert client.get(f"/api/v1/buyer/quotations/{q_b2['id']}", headers=buy_headers).json()["status"] == "WITHDRAWN"
+
+
+def test_stage3b_concurrent_competing_offer_acceptance() -> None:
+    """Concurrent acceptance of two competing supplier offers on one RFQ yields [200, 409] with atomic loser rejection."""
+
+    def _per_request_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _per_request_db
+    try:
+        with TestClient(app) as setup_client:
+            sup_a_headers, _ = _register_supplier(setup_client, "s3b.race2.a@example.com", "Race Supplier A")
+            sup_b_headers, sup_b_id = _register_supplier(setup_client, "s3b.race2.b@example.com", "Race Supplier B")
+            buy_headers, _ = _register_buyer(setup_client, "s3b.race2.buy@example.com")
+            product = _create_product(setup_client, sup_a_headers)
+            rfq = _create_open_rfq(setup_client, buy_headers, product["id"])
+
+            # Invite Supplier B after RFQ creation via dedicated invite endpoint
+            inv_res = setup_client.post(
+                f"/api/v1/buyer/rfqs/{rfq['id']}/invite-suppliers",
+                headers=buy_headers,
+                json={"supplier_ids": [sup_b_id]},
+            )
+            assert inv_res.status_code == 200, inv_res.text
+
+            q1 = setup_client.post(
+                f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+                headers=sup_a_headers,
+                json={"quoted_quantity": 25, "unit_price_pkr": "15000.00", "delivery_lead_time_days": 5},
+            ).json()
+            q2 = setup_client.post(
+                f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+                headers=sup_b_headers,
+                json={"quoted_quantity": 25, "unit_price_pkr": "14800.00", "delivery_lead_time_days": 6},
+            ).json()
+
+        barrier = threading.Barrier(2)
+
+        def _accept_offer(qid: str) -> int:
+            with TestClient(app) as c:
+                barrier.wait(timeout=5)
+                res = c.post(f"/api/v1/buyer/quotations/{qid}/accept", headers=buy_headers)
+                return res.status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_accept_offer, q1["id"])
+            f2 = pool.submit(_accept_offer, q2["id"])
+            statuses = sorted([f1.result(timeout=15), f2.result(timeout=15)])
+
+        assert statuses == [200, 409], f"Expected [200, 409] for competing offer race, got {statuses}"
+
+        with TestClient(app) as verify_client:
+            final_1 = verify_client.get(f"/api/v1/buyer/quotations/{q1['id']}", headers=buy_headers).json()
+            final_2 = verify_client.get(f"/api/v1/buyer/quotations/{q2['id']}", headers=buy_headers).json()
+            assert sorted([final_1["status"], final_2["status"]]) == ["ACCEPTED", "REJECTED"]
+            final_rfq = verify_client.get(f"/api/v1/buyer/rfqs/{rfq['id']}", headers=buy_headers).json()
+            assert final_rfq["status"] == "ACCEPTED"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_stage3b_effective_expiry_filtering_across_roles(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """?status=EXPIRED includes lapsed PENDING offers and ?status=PENDING excludes them across buyer, supplier, and admin."""
+    from datetime import date, timedelta
+    from app.models import Quotation
+
+    sup_headers, _ = _register_supplier(client, "s3b.expf.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3b.expf.buy@example.com")
+    admin_headers = _create_admin(client, db_session)
+    product = _create_product(client, sup_headers)
+
+    rfq_lapsed = _create_open_rfq(client, buy_headers, product["id"])
+    rfq_active = _create_open_rfq(client, buy_headers, product["id"])
+
+    q_lapsed = client.post(
+        f"/api/v1/supplier/rfqs/{rfq_lapsed['id']}/quotations",
+        headers=sup_headers,
+        json={
+            "quoted_quantity": 25,
+            "unit_price_pkr": "15000.00",
+            "delivery_lead_time_days": 5,
+            "valid_until": (date.today() + timedelta(days=5)).isoformat(),
+        },
+    ).json()
+    q_active = client.post(
+        f"/api/v1/supplier/rfqs/{rfq_active['id']}/quotations",
+        headers=sup_headers,
+        json={
+            "quoted_quantity": 25,
+            "unit_price_pkr": "15500.00",
+            "delivery_lead_time_days": 5,
+            "valid_until": (date.today() + timedelta(days=5)).isoformat(),
+        },
+    ).json()
+
+    db_row = db_session.query(Quotation).filter(Quotation.id == q_lapsed["id"]).first()
+    assert db_row is not None
+    db_row.valid_until = date.today() - timedelta(days=1)
+    db_session.commit()
+
+    for path, hdrs in [
+        ("/api/v1/buyer/quotations", buy_headers),
+        ("/api/v1/supplier/quotations", sup_headers),
+        ("/api/v1/admin/quotations", admin_headers),
+    ]:
+        exp_res = client.get(f"{path}?status=EXPIRED", headers=hdrs).json()
+        pend_res = client.get(f"{path}?status=PENDING", headers=hdrs).json()
+        assert exp_res["total"] == 1
+        assert [item["id"] for item in exp_res["items"]] == [q_lapsed["id"]]
+        assert exp_res["items"][0]["is_expired"] is True
+        assert pend_res["total"] == 1
+        assert [item["id"] for item in pend_res["items"]] == [q_active["id"]]
+
+    # Lapsed offer still cannot be accepted
+    acc = client.post(f"/api/v1/buyer/quotations/{q_lapsed['id']}/accept", headers=buy_headers)
+    assert acc.status_code == 409
+
+
+def test_stage3b_exact_json_decimal_precision_and_no_float_rounding(
+    client: TestClient,
+) -> None:
+    """Raw JSON numbers exceeding 2 decimal places must fail with 422 without IEEE-754 rounding."""
+    sup_headers, _ = _register_supplier(client, "s3b.prec.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3b.prec.buy@example.com")
+    product = _create_product(client, sup_headers)
+
+    # RFQ target_unit_price_pkr precision check
+    bad_rfq = client.post(
+        "/api/v1/buyer/rfqs",
+        headers={**buy_headers, "Content-Type": "application/json"},
+        content=(
+            f'{{"product_id":"{product["id"]}","requested_quantity":25,'
+            '"target_unit_price_pkr":999999999.9900000001,"requirements":"Precision check",'
+            '"delivery_city":"Lahore"}'
+        ),
+    )
+    assert bad_rfq.status_code == 422
+
+    rfq = _create_open_rfq(client, buy_headers, product["id"])
+    bad_quote = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers={**sup_headers, "Content-Type": "application/json"},
+        content='{"quoted_quantity":25,"unit_price_pkr":999999999.9900000001,"delivery_lead_time_days":7}',
+    )
+    assert bad_quote.status_code == 422
+    assert client.get(f"/api/v1/buyer/rfqs/{rfq['id']}", headers=buy_headers).json()["status"] == "OPEN"
+
+
+def test_stage3b_deterministic_pagination_with_tied_timestamps(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Quotations with identical created_at timestamps paginate deterministically without duplicates or skips."""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from app.models import Quotation
+
+    sup_headers, _ = _register_supplier(client, "s3b.tie.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3b.tie.buy@example.com")
+    product = _create_product(client, sup_headers)
+    rfq = _create_open_rfq(client, buy_headers, product["id"])
+    seed = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "15000.00", "delivery_lead_time_days": 5},
+    ).json()
+
+    tied_ts = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
+    seed_row = db_session.query(Quotation).filter(Quotation.id == seed["id"]).first()
+    assert seed_row is not None
+    seed_row.created_at = tied_ts
+
+    for idx in range(11):
+        db_session.add(
+            Quotation(
+                quotation_number=f"QUO-TIE-{idx:03d}",
+                rfq_id=rfq["id"],
+                buyer_id=seed["buyer_id"],
+                supplier_id=seed["supplier_id"],
+                product_id=seed["product_id"],
+                product_name_snapshot="Tied Timestamp Product",
+                unit_of_measure_snapshot="unit",
+                quoted_quantity=25,
+                unit_price_pkr=Decimal("15000.00"),
+                total_price_pkr=Decimal("375000.00"),
+                currency="PKR",
+                delivery_lead_time_days=5,
+                status="REJECTED",
+                created_at=tied_ts,
+                updated_at=tied_ts,
+            )
+        )
+    db_session.commit()
+
+    seen_ids: list[str] = []
+    for page_num in range(1, 13):
+        res = client.get(
+            f"/api/v1/buyer/quotations?page={page_num}&page_size=1",
+            headers=buy_headers,
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["total"] == 12
+        assert len(data["items"]) == 1
+        seen_ids.append(data["items"][0]["id"])
+
+    assert len(set(seen_ids)) == 12
+    assert seen_ids == sorted(seen_ids, reverse=True)
+
+
+def test_stage3b_quotation_number_collision_retries_and_exhaustion(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    """Quotation number collision retries cleanly via savepoint and returns 503 if retries are exhausted."""
+    from app.services import quotation_service
+
+    sup_headers, _ = _register_supplier(client, "s3b.col.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3b.col.buy@example.com")
+    product = _create_product(client, sup_headers)
+
+    rfq1 = _create_open_rfq(client, buy_headers, product["id"])
+    q1 = client.post(
+        f"/api/v1/supplier/rfqs/{rfq1['id']}/quotations",
+        headers=sup_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "15000.00", "delivery_lead_time_days": 5},
+    ).json()
+    existing_num = q1["quotation_number"]
+
+    # Case 1: Collide once then recover -> 201
+    rfq2 = _create_open_rfq(client, buy_headers, product["id"])
+    seq = iter([existing_num, "QUO-20261122-RECOV001"])
+    monkeypatch.setattr(quotation_service, "_generate_quotation_number", lambda: next(seq))
+    recovered = client.post(
+        f"/api/v1/supplier/rfqs/{rfq2['id']}/quotations",
+        headers=sup_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "15000.00", "delivery_lead_time_days": 5},
+    )
+    assert recovered.status_code == 201, recovered.text
+    assert recovered.json()["quotation_number"] == "QUO-20261122-RECOV001"
+
+    # Case 2: Exhaust all retries -> 503 and RFQ remains OPEN
+    rfq3 = _create_open_rfq(client, buy_headers, product["id"])
+    monkeypatch.setattr(quotation_service, "_generate_quotation_number", lambda: existing_num)
+    exhausted = client.post(
+        f"/api/v1/supplier/rfqs/{rfq3['id']}/quotations",
+        headers=sup_headers,
+        json={"quoted_quantity": 25, "unit_price_pkr": "15000.00", "delivery_lead_time_days": 5},
+    )
+    assert exhausted.status_code == 503, exhausted.text
+    assert client.get(f"/api/v1/buyer/rfqs/{rfq3['id']}", headers=buy_headers).json()["status"] == "OPEN"
+
 

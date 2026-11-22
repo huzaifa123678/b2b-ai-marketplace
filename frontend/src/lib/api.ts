@@ -481,6 +481,13 @@ export const api = {
       body: JSON.stringify(payload || {}),
     }),
 
+  inviteSuppliersToRfq: (rfqId: string, supplier_ids: string[]) =>
+    apiRequest<RFQDetail>(`/buyer/rfqs/${rfqId}/invite-suppliers`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify({ supplier_ids }),
+    }),
+
   getSupplierRfqs: (params?: {
     status?: string;
     page?: number;

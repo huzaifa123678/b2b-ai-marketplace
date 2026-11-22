@@ -30,6 +30,14 @@ class RFQCreateRequest(BaseModel):
     delivery_city: str | None = Field(default=None, max_length=100)
     delivery_address: str | None = Field(default=None, max_length=500)
     required_delivery_date: date | None = Field(default=None)
+    invited_supplier_ids: list[UUID] | None = Field(default=None, max_length=20)
+
+    @field_validator("target_unit_price_pkr", mode="before")
+    @classmethod
+    def reject_float_or_bool_target_price(cls, value: object) -> object:
+        if isinstance(value, (bool, float)):
+            raise ValueError("Target unit price must be provided with exact decimal precision.")
+        return value
 
     @field_validator("requirements")
     @classmethod
@@ -84,6 +92,12 @@ class RFQStatusActionRequest(BaseModel):
         return value
 
 
+class RFQInviteSuppliersRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    supplier_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+
 class RFQDetailResponse(BaseModel):
     id: UUID
     rfq_number: str
@@ -93,6 +107,7 @@ class RFQDetailResponse(BaseModel):
     supplier_id: UUID
     supplier_company_name: str
     supplier_city: str | None
+    eligible_supplier_ids: list[UUID] = Field(default_factory=list)
     product_id: UUID
     product_name_snapshot: str
     product_sku_snapshot: str | None

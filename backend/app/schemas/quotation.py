@@ -40,6 +40,13 @@ class QuotationCreateRequest(BaseModel):
             return _clean_optional_text(value)
         return value
 
+    @field_validator("unit_price_pkr", mode="before")
+    @classmethod
+    def reject_float_or_bool_unit_price(cls, value: object) -> object:
+        if isinstance(value, (bool, float)):
+            raise ValueError("Unit price must be provided with exact decimal precision.")
+        return value
+
     @field_validator("unit_price_pkr")
     @classmethod
     def validate_unit_price(cls, value: Decimal) -> Decimal:

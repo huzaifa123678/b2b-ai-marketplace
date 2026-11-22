@@ -90,6 +90,9 @@ export function SupplierQuotationsPage() {
         if (!mountedRef.current || seq !== requestSeqRef.current) {
           return;
         }
+        setQuotations([]);
+        setTotal(0);
+        setTotalPages(1);
         setError(
           err instanceof ApiError
             ? err.message
@@ -154,7 +157,7 @@ export function SupplierQuotationsPage() {
 
       {loading ? (
         <LoadingSpinner label="Loading submitted quotations..." />
-      ) : quotations.length === 0 ? (
+      ) : error && quotations.length === 0 ? null : quotations.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center">
           <FileText className="mx-auto h-10 w-10 text-slate-400" />
           <h2 className="mt-3 text-base font-bold text-slate-900">

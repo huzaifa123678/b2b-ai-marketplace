@@ -8,7 +8,7 @@ from app.models.product import Product
 from app.models.product_image import ProductImage
 from app.models.quotation import Quotation, QuotationStatus
 from app.models.revoked_token import RevokedToken
-from app.models.rfq import RFQ, RFQStatus
+from app.models.rfq import RFQ, RFQInvitedSupplier, RFQStatus
 from app.models.role import Role, RoleName
 from app.models.supplier_profile import SupplierProfile
 from app.models.user import User
@@ -26,6 +26,7 @@ __all__ = [
     "ProductPricingTier",
     "ProductImage",
     "RFQ",
+    "RFQInvitedSupplier",
     "RFQStatus",
     "Quotation",
     "QuotationStatus",

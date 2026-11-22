@@ -1,4 +1,4 @@
-"""Stage 3B Supplier Quotation & Buyer Decision service with exact Decimal math and row-level locking."""
+"""Stage 3B Supplier Quotation & Buyer Decision service with multi-supplier competition, exact Decimal math, and row-level locking."""
 
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -7,7 +7,7 @@ import math
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -17,6 +17,7 @@ from app.models import (
     Quotation,
     QuotationStatus,
     RFQ,
+    RFQInvitedSupplier,
     RFQStatus,
     SupplierProfile,
     User,
@@ -30,6 +31,7 @@ from app.schemas.quotation import (
 
 quotation_logger = logging.getLogger("app.quotation")
 TWO_PLACES = Decimal("0.01")
+MAX_QUOTATION_NUMBER_RETRIES = 5
 
 
 def _quantize_pkr(amount: Decimal) -> Decimal:
@@ -47,6 +49,15 @@ def _quotation_eager_options():
 def _generate_quotation_number() -> str:
     today_stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
     return f"QUO-{today_stamp}-{uuid4().hex[:8].upper()}"
+
+
+def _get_integrity_constraint_name(exc: IntegrityError) -> str:
+    orig = getattr(exc, "orig", None)
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    if isinstance(constraint_name, str) and constraint_name:
+        return constraint_name
+    return str(orig or exc)
 
 
 def _is_quotation_expired(quotation: Quotation) -> bool:
@@ -114,6 +125,50 @@ def _get_supplier_profile_or_404(db: Session, current_user: User) -> SupplierPro
     return supplier
 
 
+def _is_supplier_eligible_for_rfq_id(db: Session, rfq_id: UUID, supplier_id: UUID) -> tuple[bool, bool]:
+    """Return (rfq_exists, is_eligible) without acquiring row locks."""
+    rfq_supplier_id = db.scalar(select(RFQ.supplier_id).where(RFQ.id == rfq_id))
+    if rfq_supplier_id is None:
+        return False, False
+    if rfq_supplier_id == supplier_id:
+        return True, True
+    invited_id = db.scalar(
+        select(RFQInvitedSupplier.id).where(
+            RFQInvitedSupplier.rfq_id == rfq_id,
+            RFQInvitedSupplier.supplier_id == supplier_id,
+        )
+    )
+    return True, invited_id is not None
+
+
+def _apply_effective_status_filter(stmt, status_filter: str | None):
+    """Apply consistent effective-expiry status filtering across buyer, supplier, and admin lists."""
+    if not status_filter:
+        return stmt
+
+    today = date.today()
+    if status_filter == QuotationStatus.EXPIRED.value:
+        return stmt.where(
+            or_(
+                Quotation.status == QuotationStatus.EXPIRED.value,
+                and_(
+                    Quotation.status == QuotationStatus.PENDING.value,
+                    Quotation.valid_until.is_not(None),
+                    Quotation.valid_until < today,
+                ),
+            )
+        )
+    if status_filter == QuotationStatus.PENDING.value:
+        return stmt.where(
+            Quotation.status == QuotationStatus.PENDING.value,
+            or_(
+                Quotation.valid_until.is_(None),
+                Quotation.valid_until >= today,
+            ),
+        )
+    return stmt.where(Quotation.status == status_filter)
+
+
 def _paginate_quotations(
     db: Session,
     base_stmt,
@@ -123,9 +178,7 @@ def _paginate_quotations(
     page: int,
     page_size: int,
 ) -> PaginatedQuotationResponse:
-    stmt = base_stmt
-    if status_filter:
-        stmt = stmt.where(Quotation.status == status_filter)
+    stmt = _apply_effective_status_filter(base_stmt, status_filter)
     if rfq_id is not None:
         stmt = stmt.where(Quotation.rfq_id == rfq_id)
 
@@ -144,7 +197,7 @@ def _paginate_quotations(
     rows = list(
         db.scalars(
             stmt.options(*_quotation_eager_options())
-            .order_by(Quotation.created_at.desc())
+            .order_by(Quotation.created_at.desc(), Quotation.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -166,63 +219,124 @@ def submit_supplier_quotation(
     rfq_id: UUID,
     payload: QuotationCreateRequest,
 ) -> QuotationDetailResponse:
-    """Submit a formal PKR quotation for an eligible OPEN RFQ owned by this supplier."""
+    """Submit a formal PKR quotation for an eligible OPEN or QUOTED RFQ."""
     supplier = _get_supplier_profile_or_404(db, current_user)
 
-    # Owner-scoped FOR UPDATE ensures unauthorized callers never block/hold another supplier's lock
-    rfq = db.scalar(
-        select(RFQ)
-        .where(RFQ.id == rfq_id, RFQ.supplier_id == supplier.id)
-        .with_for_update()
-    )
+    # Non-locking eligibility pre-check so unauthorized callers never wait on another tenant's row lock
+    rfq_exists, eligible = _is_supplier_eligible_for_rfq_id(db, rfq_id, supplier.id)
+    if not rfq_exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="RFQ not found.",
+        )
+    if not eligible:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to submit a quotation for another supplier's RFQ.",
+        )
+
+    # Lock RFQ row to serialize status checks and transitions atomically
+    rfq = db.scalar(select(RFQ).where(RFQ.id == rfq_id).with_for_update())
     if rfq is None:
-        exists = db.scalar(select(RFQ.id).where(RFQ.id == rfq_id))
-        if exists is not None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You are not authorized to submit a quotation for another supplier's RFQ.",
-            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="RFQ not found.",
         )
 
-    if rfq.status != RFQStatus.OPEN.value:
+    # Re-verify eligibility under lock
+    _, still_eligible = _is_supplier_eligible_for_rfq_id(db, rfq.id, supplier.id)
+    if not still_eligible:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to submit a quotation for another supplier's RFQ.",
+        )
+
+    if rfq.status not in {RFQStatus.OPEN.value, RFQStatus.QUOTED.value}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot submit quotation because RFQ status is {rfq.status}.",
         )
 
+    # Enforce at most one active PENDING quotation per supplier per RFQ
+    existing_pending_id = db.scalar(
+        select(Quotation.id).where(
+            Quotation.rfq_id == rfq.id,
+            Quotation.supplier_id == supplier.id,
+            Quotation.status == QuotationStatus.PENDING.value,
+        )
+    )
+    if existing_pending_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already have an active pending quotation for this RFQ.",
+        )
+
     unit_price = _quantize_pkr(payload.unit_price_pkr)
     total_price = _quantize_pkr(unit_price * Decimal(payload.quoted_quantity))
 
-    quotation = Quotation(
-        quotation_number=_generate_quotation_number(),
-        rfq_id=rfq.id,
-        buyer_id=rfq.buyer_id,
-        supplier_id=supplier.id,
-        product_id=rfq.product_id,
-        product_name_snapshot=rfq.product_name_snapshot,
-        product_sku_snapshot=rfq.product_sku_snapshot,
-        unit_of_measure_snapshot=rfq.unit_of_measure_snapshot,
-        quoted_quantity=payload.quoted_quantity,
-        unit_price_pkr=unit_price,
-        total_price_pkr=total_price,
-        currency="PKR",
-        delivery_lead_time_days=payload.delivery_lead_time_days,
-        valid_until=payload.valid_until,
-        supplier_notes=payload.supplier_notes,
-        status=QuotationStatus.PENDING.value,
-    )
-    rfq.status = RFQStatus.QUOTED.value
-    db.add(quotation)
+    quotation: Quotation | None = None
+    for attempt in range(MAX_QUOTATION_NUMBER_RETRIES):
+        candidate = Quotation(
+            quotation_number=_generate_quotation_number(),
+            rfq_id=rfq.id,
+            buyer_id=rfq.buyer_id,
+            supplier_id=supplier.id,
+            product_id=rfq.product_id,
+            product_name_snapshot=rfq.product_name_snapshot,
+            product_sku_snapshot=rfq.product_sku_snapshot,
+            unit_of_measure_snapshot=rfq.unit_of_measure_snapshot,
+            quoted_quantity=payload.quoted_quantity,
+            unit_price_pkr=unit_price,
+            total_price_pkr=total_price,
+            currency="PKR",
+            delivery_lead_time_days=payload.delivery_lead_time_days,
+            valid_until=payload.valid_until,
+            supplier_notes=payload.supplier_notes,
+            status=QuotationStatus.PENDING.value,
+        )
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            quotation = candidate
+            break
+        except IntegrityError as exc:
+            constraint = _get_integrity_constraint_name(exc)
+            if "ix_quotations_quotation_number" in constraint or "quotation_number" in constraint:
+                if attempt + 1 >= MAX_QUOTATION_NUMBER_RETRIES:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Unable to generate a unique quotation reference number. Please retry.",
+                    )
+                continue
+            db.rollback()
+            if "ix_quotations_one_pending_per_rfq_supplier" in constraint:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="You already have an active pending quotation for this RFQ.",
+                )
+            if "ix_quotations_one_accepted_per_rfq" in constraint:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A quotation has already been accepted for this RFQ.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Conflicting quotation submission detected. Please retry.",
+            )
+
+    assert quotation is not None
+    if rfq.status == RFQStatus.OPEN.value:
+        rfq.status = RFQStatus.QUOTED.value
+
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="An active quotation already exists for this RFQ.",
+            detail="Conflicting quotation submission detected. Please retry.",
         )
 
     db.expire_all()
@@ -336,7 +450,6 @@ def _lock_buyer_quotation_and_rfq(
     action_verb: str,
 ) -> tuple[RFQ, Quotation]:
     """Deterministically lock parent RFQ then Quotation scoped strictly to the authenticated buyer."""
-    # First non-locking lookup of rfq_id scoped to buyer so unauthorized callers never acquire a lock
     owned_rfq_id = db.scalar(
         select(Quotation.rfq_id).where(
             Quotation.id == quotation_id,
@@ -344,8 +457,8 @@ def _lock_buyer_quotation_and_rfq(
         )
     )
     if owned_rfq_id is None:
-        exists = db.scalar(select(Quotation.id).where(Quotation.id == quotation_id))
-        if exists is not None:
+        exists_row = db.scalar(select(Quotation.id).where(Quotation.id == quotation_id))
+        if exists_row is not None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"You are not authorized to {action_verb} another buyer's quotation.",
@@ -355,7 +468,7 @@ def _lock_buyer_quotation_and_rfq(
             detail="Quotation not found.",
         )
 
-    # Lock RFQ first, then Quotation (consistent lock order prevents deadlocks with RFQ cancel)
+    # Lock RFQ first, then Quotation (consistent lock order prevents deadlocks across concurrent decisions)
     rfq = db.scalar(
         select(RFQ)
         .where(RFQ.id == owned_rfq_id, RFQ.buyer_id == buyer.id)
@@ -380,7 +493,7 @@ def accept_buyer_quotation(
     quotation_id: UUID,
     payload: QuotationDecisionRequest | None = None,
 ) -> QuotationDetailResponse:
-    """Atomically accept a valid, non-expired PENDING quotation without reserving inventory."""
+    """Atomically accept one valid PENDING quotation and reject any competing PENDING offers for the RFQ."""
     buyer = _get_buyer_profile_or_404(db, current_user)
     rfq, quotation = _lock_buyer_quotation_and_rfq(db, buyer, quotation_id, action_verb="accept")
 
@@ -406,6 +519,21 @@ def accept_buyer_quotation(
     quotation.decision_reason = payload.reason if payload is not None else None
     rfq.status = RFQStatus.ACCEPTED.value
     rfq.closed_at = now_utc
+
+    # Atomically close all other competing PENDING quotations on this RFQ
+    db.execute(
+        update(Quotation)
+        .where(
+            Quotation.rfq_id == rfq.id,
+            Quotation.id != quotation.id,
+            Quotation.status == QuotationStatus.PENDING.value,
+        )
+        .values(
+            status=QuotationStatus.REJECTED.value,
+            rejected_at=now_utc,
+            decision_reason="Another supplier quotation was accepted for this RFQ.",
+        )
+    )
 
     try:
         db.commit()
@@ -441,7 +569,7 @@ def reject_buyer_quotation(
     quotation_id: UUID,
     payload: QuotationDecisionRequest | None = None,
 ) -> QuotationDetailResponse:
-    """Atomically reject a PENDING quotation and return parent QUOTED RFQ to OPEN."""
+    """Atomically reject a PENDING quotation; return parent RFQ to OPEN only if no other active offers remain."""
     buyer = _get_buyer_profile_or_404(db, current_user)
     rfq, quotation = _lock_buyer_quotation_and_rfq(db, buyer, quotation_id, action_verb="reject")
 
@@ -457,7 +585,23 @@ def reject_buyer_quotation(
     quotation.decision_reason = payload.reason if payload is not None else None
 
     if rfq.status == RFQStatus.QUOTED.value:
-        rfq.status = RFQStatus.OPEN.value
+        today = date.today()
+        remaining_active = (
+            db.scalar(
+                select(func.count(Quotation.id)).where(
+                    Quotation.rfq_id == rfq.id,
+                    Quotation.id != quotation.id,
+                    Quotation.status == QuotationStatus.PENDING.value,
+                    or_(
+                        Quotation.valid_until.is_(None),
+                        Quotation.valid_until >= today,
+                    ),
+                )
+            )
+            or 0
+        )
+        if remaining_active == 0:
+            rfq.status = RFQStatus.OPEN.value
 
     db.commit()
 

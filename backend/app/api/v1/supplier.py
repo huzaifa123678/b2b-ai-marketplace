@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
+from app.core.exact_json import ExactDecimalAPIRoute
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
 from app.models import QuotationStatus, RFQStatus, RoleName, User
@@ -37,7 +38,7 @@ from app.schemas.supplier import (
 )
 from app.services import marketplace_service, profile_service, quotation_service, rfq_service
 
-router = APIRouter(prefix="/supplier", tags=["Supplier"])
+router = APIRouter(prefix="/supplier", tags=["Supplier"], route_class=ExactDecimalAPIRoute)
 
 
 @router.get("/dashboard", response_model=SupplierDashboardResponse)
