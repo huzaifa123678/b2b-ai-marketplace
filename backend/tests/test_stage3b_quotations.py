@@ -1199,4 +1199,40 @@ def test_stage3b_expired_reconciliation_replacement_permissions_and_terminal_gua
     assert client.post(f"/api/v1/buyer/quotations/{q1['id']}/reject", headers=buy_headers).status_code == 409
 
 
+def test_stage3b_0008_offline_upgrade_and_downgrade_sql_and_zero_archive_leak(
+    db_session: Session,
+) -> None:
+    """Offline SQL generation succeeds for 0008 upgrade and downgrade and leaves no stray archive table at head."""
+    from io import StringIO
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import inspect as sa_inspect
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    down_buf = StringIO()
+    down_cfg = Config(str(backend_dir / "alembic.ini"))
+    down_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    down_cfg.output_buffer = down_buf
+    command.downgrade(down_cfg, "0008_stage3b_multi_supplier:0007_stage3b_quotations", sql=True)
+    down_sql = down_buf.getvalue()
+    assert "RAISE EXCEPTION" in down_sql
+    assert "rfq_invited_suppliers_0008_archive" in down_sql
+    assert "ix_quotations_one_active_per_rfq" in down_sql
+
+    up_buf = StringIO()
+    up_cfg = Config(str(backend_dir / "alembic.ini"))
+    up_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    up_cfg.output_buffer = up_buf
+    command.upgrade(up_cfg, "0007_stage3b_quotations:0008_stage3b_multi_supplier", sql=True)
+    up_sql = up_buf.getvalue()
+    assert "DROP TABLE rfq_invited_suppliers_0008_archive" in up_sql
+    assert "ix_quotations_one_pending_per_rfq_supplier" in up_sql
+    assert "ix_quotations_one_accepted_per_rfq" in up_sql
+
+    inspector = sa_inspect(db_session.connection())
+    assert "rfq_invited_suppliers_0008_archive" not in inspector.get_table_names()
+
+
+
 

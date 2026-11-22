@@ -140,6 +140,7 @@ export function ProductDetailPage() {
   }, [user?.role]);
 
   const MAX_RFQ_QUANTITY = 10_000_000;
+  const MAX_INVITED_SUPPLIERS = 20;
 
   const additionalInviteSuppliers = product
     ? availableSuppliers.filter((s) => s.id !== product.supplier_id)
@@ -176,6 +177,12 @@ export function ProductDetailPage() {
     if (rfqRequirements.trim().length < 10) {
       setRfqError(
         "Please provide at least 10 characters describing your bulk requirements."
+      );
+      return;
+    }
+    if (selectedInvitedSupplierIds.length > MAX_INVITED_SUPPLIERS) {
+      setRfqError(
+        `You can invite at most ${MAX_INVITED_SUPPLIERS} additional suppliers when creating an RFQ.`
       );
       return;
     }
@@ -619,9 +626,25 @@ export function ProductDetailPage() {
                       <legend className="px-1 text-xs font-semibold text-slate-700">
                         Invite Additional Suppliers for Competing Quotes (Optional)
                       </legend>
-                      <p className="mb-2 text-[11px] text-slate-500">
-                        {product.supplier.company_name} is automatically included. Select other active suppliers to compare offers on this RFQ.
-                      </p>
+                      <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-500">
+                          {product.supplier.company_name} is automatically included. Select up to {MAX_INVITED_SUPPLIERS} other active suppliers.
+                        </span>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            selectedInvitedSupplierIds.length > MAX_INVITED_SUPPLIERS
+                              ? "text-rose-700"
+                              : "text-slate-600"
+                          }`}
+                        >
+                          {selectedInvitedSupplierIds.length} / {MAX_INVITED_SUPPLIERS}
+                        </span>
+                      </div>
+                      {selectedInvitedSupplierIds.length > MAX_INVITED_SUPPLIERS && (
+                        <p className="mb-2 text-[11px] font-medium text-rose-700">
+                          At most {MAX_INVITED_SUPPLIERS} additional suppliers can be invited per RFQ.
+                        </p>
+                      )}
                       <div className="max-h-36 space-y-1.5 overflow-y-auto">
                         {additionalInviteSuppliers.map((sup) => (
                           <label

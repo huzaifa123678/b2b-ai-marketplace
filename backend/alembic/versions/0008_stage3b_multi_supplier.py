@@ -1,12 +1,13 @@
-"""Stage 3B Fix Round 1: Multi-supplier RFQ eligibility and per-supplier pending / per-RFQ accepted quotation indexes.
+"""Stage 3B Fix Round 1/2/3: Multi-supplier RFQ eligibility and per-supplier pending / per-RFQ accepted quotation indexes.
 
 Revision ID: 0008_stage3b_multi_supplier
 Revises: 0007_stage3b_quotations
 Create Date: 2026-11-22 14:15:00
 
-Rollback Policy (0008 -> 0007):
+Rollback & Restoration Policy (0008 <-> 0007):
 - Never delete quotation rows or modify ACCEPTED commercial agreements.
-- Fail safely if more than one ACCEPTED quotation exists for any RFQ.
+- Executable PostgreSQL integrity check (`DO $$ ... RAISE EXCEPTION`) aborts safely in both
+  online and offline (`--sql`) migrations if more than one ACCEPTED quotation exists per RFQ.
 - Before restoring 0007's single-active-offer index (`ix_quotations_one_active_per_rfq`),
   deterministically reconcile competing PENDING rows without data loss:
   1. Any PENDING quotation on an RFQ that already has an ACCEPTED quotation is transitioned
@@ -14,7 +15,12 @@ Rollback Policy (0008 -> 0007):
   2. When multiple PENDING quotations exist for the same RFQ (with no ACCEPTED quotation),
      retain one canonical PENDING offer (preferring the RFQ's primary supplier first, then
      earliest `created_at ASC, id ASC`) and transition extra competing PENDING rows to
-     `WITHDRAWN` with a clear audit `decision_reason`, preserving full quotation history.
+     `WITHDRAWN` with an audit `decision_reason`, preserving full quotation history.
+- Before dropping `rfq_invited_suppliers` during downgrade, preserve any non-primary supplier
+  invitations in `rfq_invited_suppliers_0008_archive` (only created when non-primary rows exist,
+  so empty/single-supplier rollbacks leave zero extra tables). On subsequent `0007 -> 0008`
+  upgrade, restore preserved invitations (for still-existing RFQs and suppliers) alongside
+  primary and quoted suppliers, then drop the temporary archive table cleanly.
 """
 
 from typing import Sequence, Union
@@ -66,14 +72,50 @@ def upgrade() -> None:
         unique=True,
     )
 
-    # Backfill existing RFQs so each RFQ's primary supplier is explicitly registered as eligible.
-    # gen_random_uuid() is built into PostgreSQL 13+ (no extension required).
+    # 1) Backfill each RFQ's primary supplier as explicitly eligible.
+    #    gen_random_uuid() is built into PostgreSQL 13+ (no extension required).
     op.execute(
         """
         INSERT INTO rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at)
         SELECT gen_random_uuid(), id, supplier_id, created_at, updated_at
         FROM rfqs
         ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
+        """
+    )
+
+    # 2) Backfill any supplier that already has quotation history on an RFQ (defense-in-depth).
+    op.execute(
+        """
+        INSERT INTO rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at)
+        SELECT
+            gen_random_uuid(),
+            q.rfq_id,
+            q.supplier_id,
+            MIN(q.created_at),
+            MAX(q.updated_at)
+        FROM quotations q
+        GROUP BY q.rfq_id, q.supplier_id
+        ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
+        """
+    )
+
+    # 3) Restore any non-primary invitations archived during a prior 0008 -> 0007 downgrade,
+    #    then remove the temporary archive table so the 0008 schema remains drift-free.
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF to_regclass('public.rfq_invited_suppliers_0008_archive') IS NOT NULL THEN
+                INSERT INTO rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at)
+                SELECT a.id, a.rfq_id, a.supplier_id, a.created_at, a.updated_at
+                FROM rfq_invited_suppliers_0008_archive a
+                WHERE EXISTS (SELECT 1 FROM rfqs r WHERE r.id = a.rfq_id)
+                  AND EXISTS (SELECT 1 FROM supplier_profiles sp WHERE sp.id = a.supplier_id)
+                ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
+
+                DROP TABLE rfq_invited_suppliers_0008_archive;
+            END IF;
+        END $$;
         """
     )
 
@@ -98,29 +140,62 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-
-    # Safety guard: never drop or alter ACCEPTED agreements; abort loudly if multiple ACCEPTED exist per RFQ.
-    duplicate_accepted_count = bind.execute(
-        sa.text(
-            """
-            SELECT COUNT(*) FROM (
-                SELECT rfq_id
+    # Pure SQL integrity guard (executable in both online and offline --sql migrations):
+    # abort loudly if multiple ACCEPTED agreements exist for any RFQ.
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1
                 FROM quotations
                 WHERE status = 'ACCEPTED'
                 GROUP BY rfq_id
                 HAVING COUNT(*) > 1
-            ) dup
-            """
-        )
-    ).scalar_one()
-    if duplicate_accepted_count:
-        raise RuntimeError(
-            "Cannot safely downgrade migration 0008: multiple ACCEPTED quotations exist for an RFQ. "
-            "Resolve conflicting accepted agreements manually before downgrading."
-        )
+            ) THEN
+                RAISE EXCEPTION
+                    'Cannot safely downgrade migration 0008: multiple ACCEPTED quotations exist for an RFQ. Resolve conflicting accepted agreements manually before downgrading.';
+            END IF;
+        END $$;
+        """
+    )
 
-    # 1) Transition any stray PENDING quotations on RFQs that already have an ACCEPTED agreement to WITHDRAWN.
+    # 1) Preserve non-primary supplier invitations across 0008 -> 0007 -> 0008 round-trips
+    #    without attaching FKs that would block deeper downgrades (e.g., downgrade base).
+    #    The archive table is created only when non-primary invitation rows exist.
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1
+                FROM rfq_invited_suppliers ris
+                JOIN rfqs r ON r.id = ris.rfq_id
+                WHERE ris.supplier_id <> r.supplier_id
+            ) THEN
+                CREATE TABLE IF NOT EXISTS rfq_invited_suppliers_0008_archive (
+                    id UUID NOT NULL,
+                    rfq_id UUID NOT NULL,
+                    supplier_id UUID NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL,
+                    PRIMARY KEY (rfq_id, supplier_id)
+                );
+
+                INSERT INTO rfq_invited_suppliers_0008_archive (
+                    id, rfq_id, supplier_id, created_at, updated_at
+                )
+                SELECT ris.id, ris.rfq_id, ris.supplier_id, ris.created_at, ris.updated_at
+                FROM rfq_invited_suppliers ris
+                JOIN rfqs r ON r.id = ris.rfq_id
+                WHERE ris.supplier_id <> r.supplier_id
+                ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
+            END IF;
+        END $$;
+        """
+    )
+
+    # 2) Transition any stray PENDING quotations on RFQs that already have an ACCEPTED agreement to WITHDRAWN.
     op.execute(
         """
         UPDATE quotations q
@@ -140,7 +215,7 @@ def downgrade() -> None:
         """
     )
 
-    # 2) When an RFQ has multiple competing PENDING quotations, keep one canonical PENDING offer
+    # 3) When an RFQ has multiple competing PENDING quotations, keep one canonical PENDING offer
     #    (primary supplier first, then earliest created_at, id) and archive the others as WITHDRAWN.
     op.execute(
         """

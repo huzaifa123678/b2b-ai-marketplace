@@ -662,7 +662,7 @@ export function BuyerQuotationsPage() {
                           </button>
                           <button
                             type="button"
-                            disabled={actionsDisabled}
+                            disabled={q.is_expired || actionsDisabled}
                             onClick={() =>
                               setDraftActions((prev) => ({
                                 ...prev,

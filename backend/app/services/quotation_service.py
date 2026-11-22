@@ -609,6 +609,12 @@ def reject_buyer_quotation(
             detail=f"Cannot reject quotation because its current status is {quotation.status}.",
         )
 
+    if quotation.valid_until is not None and quotation.valid_until < date.today():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This quotation has expired and cannot be rejected.",
+        )
+
     # Reconcile any other lapsed PENDING offers under the RFQ transaction lock
     reconcile_expired_quotations_for_rfq(db, rfq.id, exclude_quotation_id=quotation.id)
 

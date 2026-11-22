@@ -20,6 +20,8 @@ import { formatPkr } from "../lib/format";
 import type { PublicSupplierSummary } from "../types/marketplace";
 import type { RFQDetail, RFQStatus } from "../types/rfq";
 
+const MAX_INVITED_SUPPLIERS = 20;
+
 const STATUS_FILTERS: Array<{ label: string; value: RFQStatus | "ALL" }> = [
   { label: "All RFQs", value: "ALL" },
   { label: "Open", value: "OPEN" },
@@ -190,6 +192,12 @@ export function BuyerRfqsPage() {
     const selectedIds = inviteDrafts[rfqId] ?? [];
     if (selectedIds.length === 0) {
       setError("Select at least one supplier to invite.");
+      return;
+    }
+    if (selectedIds.length > MAX_INVITED_SUPPLIERS) {
+      setError(
+        `You can invite at most ${MAX_INVITED_SUPPLIERS} suppliers per request.`
+      );
       return;
     }
 
@@ -471,9 +479,29 @@ export function BuyerRfqsPage() {
                   <div className="mt-4 border-t border-slate-100 pt-3">
                     {isActiveRfq && isInviting ? (
                       <div className="space-y-3 rounded-lg border border-brand-100 bg-brand-50/40 p-4">
-                        <p className="text-xs font-bold uppercase tracking-wide text-brand-900">
-                          Invite Additional Suppliers to Quote
-                        </p>
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-bold uppercase tracking-wide text-brand-900">
+                            Invite Additional Suppliers to Quote
+                          </p>
+                          <span
+                            className={`text-xs font-semibold ${
+                              selectedInviteIds.length > MAX_INVITED_SUPPLIERS
+                                ? "text-rose-700"
+                                : "text-slate-600"
+                            }`}
+                          >
+                            Selected: {selectedInviteIds.length} /{" "}
+                            {MAX_INVITED_SUPPLIERS}
+                          </span>
+                        </div>
+                        {selectedInviteIds.length > MAX_INVITED_SUPPLIERS && (
+                          <p className="text-xs font-medium text-rose-700">
+                            You can invite at most {MAX_INVITED_SUPPLIERS}{" "}
+                            suppliers per request. Please deselect{" "}
+                            {selectedInviteIds.length - MAX_INVITED_SUPPLIERS}{" "}
+                            supplier(s).
+                          </p>
+                        )}
                         {suppliersLoading ? (
                           <p className="text-xs text-slate-600">
                             Loading active marketplace suppliers...

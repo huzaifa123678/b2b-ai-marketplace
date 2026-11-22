@@ -922,4 +922,106 @@ describe("Stage 3B Quotation UI Workflows", () => {
       invited_supplier_ids: ["supplier-2"],
     });
   });
+
+  it("blocks selecting more than 20 additional suppliers when creating an RFQ on ProductDetailPage", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    let createCalls = 0;
+    const extraSuppliers = Array.from({ length: 21 }, (_, idx) => ({
+      id: `extra-sup-${idx + 1}`,
+      company_name: `Extra Supplier ${idx + 1}`,
+      business_type: "Manufacturer",
+      city: "Lahore",
+      country: "Pakistan",
+      verification_status: "VERIFIED",
+      active_products_count: 1,
+    }));
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.endsWith("/marketplace/products/prod-1")) {
+        return mockJsonResponse({
+          id: "prod-1",
+          supplier_id: "supplier-1",
+          supplier: {
+            id: "supplier-1",
+            company_name: "Indus Industrial Supply",
+            business_type: "Manufacturer",
+            city: "Karachi",
+            country: "Pakistan",
+            verification_status: "VERIFIED",
+          },
+          category: { id: "cat-1", name: "Electronics", slug: "electronics" },
+          subcategory: null,
+          name: "Managed 24-Port PoE Switch",
+          sku: "SW-24P",
+          description: "Enterprise PoE switch",
+          unit_of_measure: "unit",
+          base_price_pkr: "1200.00",
+          min_order_quantity: 10,
+          is_active: true,
+          is_admin_suspended: false,
+          inventory: {
+            available_quantity: 100,
+            reserved_quantity: 0,
+            low_stock_threshold: 10,
+            stock_status: "IN_STOCK",
+          },
+          pricing_tiers: [],
+          images: [],
+          created_at: "2026-11-22T00:00:00Z",
+          updated_at: "2026-11-22T00:00:00Z",
+        });
+      }
+      if (url.includes("/calculate-price") && method === "POST") {
+        return mockJsonResponse({
+          product_id: "prod-1",
+          currency: "PKR",
+          quantity: 10,
+          unit_price_pkr: "1200.00",
+          total_amount_pkr: "12000.00",
+          base_unit_price_pkr: "1200.00",
+          savings_pkr: "0.00",
+          applied_tier_id: null,
+          applied_tier_label: null,
+          available_stock: 100,
+        });
+      }
+      if (url.endsWith("/marketplace/suppliers")) {
+        return mockJsonResponse(extraSuppliers);
+      }
+      if (url.endsWith("/buyer/rfqs") && method === "POST") {
+        createCalls += 1;
+        return mockJsonResponse(sampleOpenRfq, 201);
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/marketplace/products/prod-1"]);
+
+    const checkboxes = await screen.findAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(21);
+    for (const cb of checkboxes) {
+      await user.click(cb);
+    }
+    fireEvent.change(screen.getByLabelText(/Specifications & Delivery Requirements/i), {
+      target: { value: "Attempting to invite 21 suppliers at once." },
+    });
+    await user.click(screen.getByRole("button", { name: "Submit RFQ" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/at most 20/i);
+    expect(createCalls).toBe(0);
+  });
 });

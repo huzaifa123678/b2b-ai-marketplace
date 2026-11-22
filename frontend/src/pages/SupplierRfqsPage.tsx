@@ -506,8 +506,9 @@ export function SupplierRfqsPage() {
               rfq.eligible_supplier_ids.length > 0 &&
               !rfq.eligible_supplier_ids.includes(rfq.supplier_id);
             const hasActiveOffer =
-              rfq.has_active_quotation === true ||
-              activePendingRfqIds.has(rfq.id);
+              typeof rfq.has_active_quotation === "boolean"
+                ? rfq.has_active_quotation
+                : activePendingRfqIds.has(rfq.id);
             const canQuote =
               (rfq.status === "OPEN" || rfq.status === "QUOTED") &&
               !hasActiveOffer;
