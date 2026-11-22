@@ -574,13 +574,23 @@ def _cancel_order_locked(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Associated inventory record is missing; cannot safely release order reservation.",
             )
-        if inv.reserved_quantity < order.reserved_quantity:
+        aggregate_active_reserved = int(
+            db.scalar(
+                select(func.coalesce(func.sum(Order.reserved_quantity), 0)).where(
+                    Order.inventory_record_id == inv.id,
+                    Order.status == OrderStatus.CONFIRMED.value,
+                    Order.reservation_status == ReservationStatus.RESERVED.value,
+                )
+            )
+            or 0
+        )
+        if inv.reserved_quantity != aggregate_active_reserved or inv.reserved_quantity < order.reserved_quantity:
             db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Inventory reserved balance ({inv.reserved_quantity}) is inconsistent with "
-                    f"this order's recorded reservation ({order.reserved_quantity}); cannot safely release."
+                    f"Inventory reserved balance ({inv.reserved_quantity}) does not match "
+                    f"aggregate active order reservations ({aggregate_active_reserved}); cannot safely release."
                 ),
             )
         if inv.available_quantity + order.reserved_quantity > MAX_TOTAL_INVENTORY_CAPACITY:

@@ -540,4 +540,47 @@ describe("Stage 3C Bulk Orders & Inventory Reservation UI", () => {
     ).toBeInTheDocument();
     expect(screen.queryByTestId(/buyer-order-card-/i)).not.toBeInTheDocument();
   });
+
+  it("displays accurate status and reservation messaging for replayed CANCELLED catalog and external orders", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const cancelledCatalogOrder = {
+      ...confirmedOrder,
+      id: "ord-replayed-cancelled",
+      order_number: "ORD-20261122-REPLAY01",
+      status: "CANCELLED",
+      reservation_status: "RELEASED",
+      cancelled_by_role: "BUYER",
+      cancellation_reason: "Changed plan",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/me")) return mockJsonResponse(buyerUser);
+      if (url.includes("/buyer/quotations") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse({
+          items: [{ ...acceptedQuotation, is_catalog_backed: true }],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      if (url.endsWith(`/buyer/quotations/${acceptedQuotation.id}/orders`) && init?.method === "POST") {
+        return mockJsonResponse(cancelledCatalogOrder, 200);
+      }
+      return mockJsonResponse({ detail: "Not found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/buyer/quotations"]);
+
+    await user.click(await screen.findByRole("button", { name: /Place Bulk Order/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm & Place Order/i }));
+
+    const banner = await screen.findByText(/ORD-20261122-REPLAY01/i);
+    expect(banner).toHaveTextContent(/was cancelled by buyer/i);
+    expect(banner).toHaveTextContent(/released back to catalog inventory/i);
+    expect(banner).not.toHaveTextContent(/confirmed/i);
+    expect(banner).not.toHaveTextContent(/external supplier/i);
+  });
 });

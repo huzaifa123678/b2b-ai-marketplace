@@ -5,18 +5,27 @@ Revises: 0008_stage3b_multi_supplier
 Create Date: 2026-11-22 16:40:00
 
 Rollback & Restoration Policy (0009 <-> 0008):
+- Transaction Isolation Policy: Populated downgrade and archive restoration require
+  PostgreSQL `READ COMMITTED` transaction isolation (`current_setting('transaction_isolation') = 'read committed'`).
+  Under `REPEATABLE READ` or `SERIALIZABLE`, a transaction snapshot frozen before
+  acquiring `ACCESS EXCLUSIVE` table locks could omit concurrently committed orders
+  prior to `DROP TABLE orders`. Unsupported isolation levels are refused atomically
+  before modifying any data or schema (without changing isolation mid-transaction).
 - Downgrade acquires `LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE`
   so no concurrent order placement or cancellation can race during rollback.
-- Strict reservation accounting validation runs BEFORE any inventory mutation:
-  inconsistent reservation rows, missing inventory records, short `reserved_quantity`,
-  or capacity overflows abort atomically with `RAISE EXCEPTION` (never clamped).
+- Strict aggregate reservation accounting validation runs BEFORE any inventory mutation:
+  every `inventory_records.reserved_quantity` must exactly equal the sum of active
+  `CONFIRMED + RESERVED` orders for that record, and capacity must not overflow.
+  Inconsistent balances abort atomically with `RAISE EXCEPTION` (never clamped).
 - When `orders` is populated, all order rows (active, cancelled, external, immutable
   commercial snapshots, quotation links, and idempotency keys) are archived into
   `<current_schema>.orders_0009_archive` before active `RESERVED` stock is restored
   to `inventory_records` and `orders` is dropped. Empty downgrades leave no archive table.
-- Re-upgrade (`0008 -> 0009`) atomically validates parent integrity and stock capacity,
-  re-reserves active `CONFIRMED + RESERVED` stock, restores every archived order row
-  with exact IDs/snapshots/idempotency keys, and drops `<current_schema>.orders_0009_archive`.
+- Re-upgrade (`0008 -> 0009`) requires `READ COMMITTED` when restoring an archive,
+  validates parent integrity and clean inventory accounting (`reserved_quantity = 0`
+  and sufficient `available_quantity`), re-reserves active `CONFIRMED + RESERVED` stock,
+  restores every archived order row with exact IDs/snapshots/idempotency keys, and drops
+  `<current_schema>.orders_0009_archive`.
 - Pure SQL/DDL compatible with online execution, offline `--sql` generation, and non-public schemas.
 """
 
@@ -140,6 +149,11 @@ def upgrade() -> None:
             v_bad_count BIGINT;
         BEGIN
             IF to_regclass(v_archive) IS NOT NULL THEN
+                IF current_setting('transaction_isolation') <> 'read committed' THEN
+                    RAISE EXCEPTION 'Migration 0009_stage3c_orders archive restoration requires READ COMMITTED transaction isolation (current: %).',
+                        current_setting('transaction_isolation');
+                END IF;
+
                 EXECUTE format(
                     'LOCK TABLE %I.orders, %I.inventory_records, %s IN ACCESS EXCLUSIVE MODE',
                     v_schema, v_schema, v_archive
@@ -158,7 +172,7 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: inconsistent reservation metadata detected.';
                 END IF;
 
-                -- Validate archived active reservations have valid inventory records and sufficient available stock
+                -- Validate archived active reservations have valid inventory records, clean reserved_quantity = 0, and sufficient available stock
                 EXECUTE format($q$
                     WITH active_res AS (
                         SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
@@ -171,11 +185,12 @@ def upgrade() -> None:
                     FROM active_res ar
                     LEFT JOIN %I.inventory_records ir ON ir.id = ar.inventory_record_id
                     WHERE ir.id IS NULL
+                       OR ir.reserved_quantity <> 0
                        OR ir.available_quantity < ar.total_reserved
                        OR ir.reserved_quantity + ar.total_reserved > 100000000
                 $q$, v_archive, v_schema) INTO v_bad_count;
                 IF v_bad_count > 0 THEN
-                    RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: insufficient available stock or missing inventory record to re-reserve active orders.';
+                    RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: insufficient available stock, non-zero reserved balance, or missing inventory record to re-reserve active orders.';
                 END IF;
 
                 -- Re-apply exact active stock reservations before restoring archived order records
@@ -228,6 +243,22 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Enforce READ COMMITTED before taking locks or establishing any archive snapshot so
+    # transactions running under REPEATABLE READ / SERIALIZABLE cannot silently drop
+    # concurrently committed orders via a stale snapshot.
+    op.execute(
+        """
+        DO $stage3c_iso$
+        BEGIN
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Migration 0009_stage3c_orders downgrade requires READ COMMITTED transaction isolation (current: %) so archived snapshots include all committed orders after acquiring table locks.',
+                    current_setting('transaction_isolation');
+            END IF;
+        END
+        $stage3c_iso$;
+        """
+    )
+
     # Acquire table locks in deterministic global order (orders -> inventory_records)
     # so no concurrent placement/cancellation can race between validation, archiving,
     # stock restoration, and DROP TABLE.
@@ -255,7 +286,7 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'Cannot downgrade migration 0009_stage3c_orders: inconsistent order reservation metadata detected.';
             END IF;
 
-            -- 2. Validate aggregate active reservations against inventory_records.reserved_quantity & capacity
+            -- 2. Validate exact aggregate active reservations against inventory_records.reserved_quantity & capacity
             EXECUTE format($q$
                 WITH active_res AS (
                     SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
@@ -266,13 +297,14 @@ def downgrade() -> None:
                 )
                 SELECT COUNT(*)
                 FROM active_res ar
-                LEFT JOIN %I.inventory_records ir ON ir.id = ar.inventory_record_id
-                WHERE ir.id IS NULL
-                   OR ir.reserved_quantity < ar.total_reserved
-                   OR ir.available_quantity + ar.total_reserved > 100000000
+                FULL OUTER JOIN %I.inventory_records ir ON ir.id = ar.inventory_record_id
+                WHERE (ar.inventory_record_id IS NOT NULL AND ir.id IS NULL)
+                   OR (ir.id IS NOT NULL AND ir.reserved_quantity <> COALESCE(ar.total_reserved, 0))
+                   OR (ir.id IS NOT NULL AND ar.total_reserved IS NOT NULL
+                       AND ir.available_quantity + ar.total_reserved > 100000000)
             $q$, v_schema, v_schema) INTO v_bad_count;
             IF v_bad_count > 0 THEN
-                RAISE EXCEPTION 'Cannot downgrade migration 0009_stage3c_orders: inventory_records.reserved_quantity is inconsistent with active order reservations.';
+                RAISE EXCEPTION 'Cannot downgrade migration 0009_stage3c_orders: inventory_records.reserved_quantity does not match aggregate active order reservations.';
             END IF;
 
             -- 3. Preserve order, status, commercial snapshot, and idempotency history in active-schema archive

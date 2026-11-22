@@ -838,3 +838,124 @@ def test_concurrent_product_deactivation_vs_order_placement_and_idempotent_repla
         inv["available_quantity"],
         inv["reserved_quantity"],
     )
+
+
+def test_aggregate_reservation_accounting_and_concurrent_cancel_vs_placement(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Aggregate reservation validation catches shortfall/excess atomically and serializes cancel vs placement without deadlock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from sqlalchemy import text
+    from app.db.session import get_db
+    from app.main import app
+    from tests.conftest import TestingSessionLocal
+
+    sup_headers, _ = _register_supplier(client, "s3c.agg.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.agg.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=100)
+
+    _, q1 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=25)
+    _, q2 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=25)
+    _, q3 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=30)
+
+    o1 = client.post(f"/api/v1/buyer/quotations/{q1['id']}/orders", headers=buy_headers)
+    o2 = client.post(f"/api/v1/buyer/quotations/{q2['id']}/orders", headers=buy_headers)
+    assert (o1.status_code, o2.status_code) == (201, 201)
+    o1_id = o1.json()["id"]
+
+    # Corrupt aggregate reserved_quantity to EXCESS (75 vs aggregate 50) -> 409, nothing mutated
+    db_session.execute(
+        text("UPDATE inventory_records SET reserved_quantity = 75 WHERE product_id = :pid"),
+        {"pid": product["id"]},
+    )
+    db_session.commit()
+    excess_cancel = client.post(f"/api/v1/buyer/orders/{o1_id}/cancel", headers=buy_headers)
+    assert excess_cancel.status_code == 409
+    assert client.get(f"/api/v1/buyer/orders/{o1_id}", headers=buy_headers).json()["status"] == "CONFIRMED"
+
+    # Restore exact aggregate balance (50) and race cancel(o1) vs place(q3) on the same InventoryRecord
+    db_session.execute(
+        text("UPDATE inventory_records SET reserved_quantity = 50 WHERE product_id = :pid"),
+        {"pid": product["id"]},
+    )
+    db_session.commit()
+
+    barrier = Barrier(2, timeout=10)
+    original_override = app.dependency_overrides[get_db]
+
+    def _thread_db():
+        with TestingSessionLocal() as session:
+            yield session
+
+    def _cancel_o1():
+        with TestClient(app, raise_server_exceptions=False) as worker:
+            barrier.wait()
+            return worker.post(f"/api/v1/buyer/orders/{o1_id}/cancel", headers=buy_headers).status_code
+
+    def _place_q3():
+        with TestClient(app, raise_server_exceptions=False) as worker:
+            barrier.wait()
+            return worker.post(f"/api/v1/buyer/quotations/{q3['id']}/orders", headers=buy_headers).status_code
+
+    app.dependency_overrides[get_db] = _thread_db
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_c = pool.submit(_cancel_o1)
+            f_p = pool.submit(_place_q3)
+            cancel_code, place_code = f_c.result(timeout=15), f_p.result(timeout=15)
+    finally:
+        app.dependency_overrides[get_db] = original_override
+
+    assert (cancel_code, place_code) == (200, 201)
+    inv_final = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    # Initial 100 -> o1(25) + o2(25) reserved -> cancel o1 (-25) + place q3 (+30) => 45 available, 55 reserved
+    assert (inv_final["available_quantity"], inv_final["reserved_quantity"]) == (45, 55)
+
+
+def test_migration_0009_isolation_and_orphaned_reserved_accounting_guards(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Offline SQL enforces READ COMMITTED isolation and rejects orphaned reserved_quantity atomically."""
+    from io import StringIO
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import Error as PostgreSQLError, connect
+    from sqlalchemy import make_url, text
+    from tests.conftest import TEST_DB_URL
+
+    sup_headers, _ = _register_supplier(client, "s3c.iso.sup@example.com")
+    product = _create_product(client, sup_headers, available_quantity=100)
+
+    # Corrupt inventory with orphaned reserved_quantity = 10 while 0 active orders exist
+    db_session.execute(
+        text("UPDATE inventory_records SET reserved_quantity = 10 WHERE product_id = :pid"),
+        {"pid": product["id"]},
+    )
+    db_session.commit()
+    db_session.close()
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    buf = StringIO()
+    cfg.output_buffer = buf
+    command.downgrade(cfg, "0009_stage3c_orders:0008_stage3b_multi_supplier", sql=True)
+    sql_script = buf.getvalue()
+    assert "current_setting('transaction_isolation') <> 'read committed'" in sql_script
+
+    body = sql_script.split("BEGIN;", 1)[1].rsplit("COMMIT;", 1)[0]
+    dsn = make_url(TEST_DB_URL).set(drivername="postgresql").render_as_string(hide_password=False)
+    with connect(dsn) as conn:
+        try:
+            conn.execute(body)
+        except PostgreSQLError as exc:
+            assert "aggregate active order reservations" in str(exc)
+            conn.rollback()
+        else:
+            raise AssertionError("Expected 0009 downgrade to reject orphaned reserved_quantity=10")
+
+        rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        assert rev == "0009_stage3c_orders"

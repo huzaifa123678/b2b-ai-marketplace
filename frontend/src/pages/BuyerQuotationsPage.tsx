@@ -18,6 +18,7 @@ import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
 import { api, ApiError } from "../lib/api";
 import { formatPkr } from "../lib/format";
+import type { OrderDetail } from "../types/order";
 import type { QuotationDetail, QuotationStatus } from "../types/quotation";
 
 const STATUS_FILTERS: Array<{ label: string; value: QuotationStatus | "ALL" }> = [
@@ -46,6 +47,56 @@ function createOrderIdempotencyKey(): string {
     return `ord-${crypto.randomUUID()}`;
   }
   return `ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatOrderPlacementFeedback(order: OrderDetail): {
+  variant: "success" | "info";
+  message: string;
+} {
+  if (order.status === "CANCELLED") {
+    const actor = order.cancelled_by_role
+      ? ` by ${order.cancelled_by_role.toLowerCase()}`
+      : "";
+    if (order.reservation_status === "RELEASED") {
+      return {
+        variant: "info",
+        message: `Existing order ${order.order_number} was cancelled${actor}; ${order.reserved_quantity} ${order.unit_of_measure_snapshot}(s) previously reserved were released back to catalog inventory.`,
+      };
+    }
+    if (order.reservation_status === "NOT_APPLICABLE") {
+      return {
+        variant: "info",
+        message: `Existing order ${order.order_number} was cancelled${actor} (inventory reservation was NOT_APPLICABLE; 0 catalog units reserved).`,
+      };
+    }
+    return {
+      variant: "info",
+      message: `Existing order ${order.order_number} was cancelled${actor}.`,
+    };
+  }
+
+  if (order.reservation_status === "RESERVED" && order.reserved_quantity > 0) {
+    return {
+      variant: "success",
+      message: `Order ${order.order_number} confirmed for ${formatPkr(order.total_price_pkr)}. ${order.reserved_quantity} ${order.unit_of_measure_snapshot}(s) reserved from catalog inventory.`,
+    };
+  }
+  if (order.reservation_status === "NOT_APPLICABLE") {
+    return {
+      variant: "success",
+      message: `Order ${order.order_number} confirmed for ${formatPkr(order.total_price_pkr)}. Inventory reservation is NOT_APPLICABLE (0 catalog units reserved); external supplier ${order.supplier_company_name} is responsible for fulfillment.`,
+    };
+  }
+  if (order.reservation_status === "RELEASED") {
+    return {
+      variant: "info",
+      message: `Order ${order.order_number} confirmed for ${formatPkr(order.total_price_pkr)}. Inventory reservation has been released.`,
+    };
+  }
+  return {
+    variant: "success",
+    message: `Order ${order.order_number} confirmed for ${formatPkr(order.total_price_pkr)}.`,
+  };
 }
 
 function quotationBadgeClass(status: QuotationStatus, isExpired: boolean): string {
@@ -86,6 +137,7 @@ export function BuyerQuotationsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackVariant, setFeedbackVariant] = useState<"success" | "info">("success");
 
   // Per-quotation isolated drafts, submission states, and conflict invalidation guards
   const [draftActions, setDraftActions] = useState<Record<string, DecisionDraft>>({});
@@ -254,6 +306,7 @@ export function BuyerQuotationsPage() {
       if (!mountedRef.current) {
         return;
       }
+      setFeedbackVariant("success");
       setFeedback(
         action === "accept"
           ? `Quotation ${updated.quotation_number} accepted. Terms frozen for Stage 3C order creation.`
@@ -325,13 +378,9 @@ export function BuyerQuotationsPage() {
       if (!mountedRef.current) {
         return;
       }
-      const reservationSummary =
-        created.reservation_status === "RESERVED" && created.reserved_quantity > 0
-          ? `${created.reserved_quantity} ${created.unit_of_measure_snapshot}(s) reserved from catalog inventory.`
-          : `Inventory reservation is NOT_APPLICABLE (0 catalog units reserved); external supplier ${created.supplier_company_name} is responsible for fulfillment.`;
-      setFeedback(
-        `Order ${created.order_number} confirmed for ${formatPkr(created.total_price_pkr)}. ${reservationSummary}`
-      );
+      const placementFeedback = formatOrderPlacementFeedback(created);
+      setFeedbackVariant(placementFeedback.variant);
+      setFeedback(placementFeedback.message);
       setOrderDrafts((prev) => {
         const next = { ...prev };
         delete next[quotationId];
@@ -450,7 +499,7 @@ export function BuyerQuotationsPage() {
 
       {feedback && (
         <div className="mb-4">
-          <AlertBanner variant="success" message={feedback} />
+          <AlertBanner variant={feedbackVariant} message={feedback} />
         </div>
       )}
       {error && (

@@ -75,21 +75,35 @@
 
 ---
 
-## 3. Verification Summary
+## 3. Fix Round 2 — Resolution of All Three Codex P2 Findings
 
-- **Fix Round 1 TDD Red Phase (Before Fixes):**
-  - `pytest tests/test_stage3c_independent_review.py` → `6 failed, 4 passed` (reproduced `SQLSTATE 40P01` on both inventory update endpoints, deactivated product `201`, migration history loss, offline downgrade silent clamp, and short-reservation cancellation clamp).
-  - `vitest run Stage3CIndependentReview.test.tsx` → `2 failed, 0 passed`.
-- **Stage 3C Backend Suites:** `20/20 PASSED` (`10/10` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py`).
-- **Full Backend Regression (`pytest`):** `170/170 PASSED` across 21 test files.
-- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + populated active/cancelled/external `0009 → 0008 → 0009` preservation verified online & offline.
-- **Frontend Vitest (`npm test -- --run`):** `12 test files, 70/70 PASSED` (including `2/2` unchanged in `Stage3CIndependentReview.test.tsx` and `7/7` in `Stage3COrders.test.tsx`).
+1. **P2 — Migration `0009` Transaction Isolation Guard (`READ COMMITTED` Required):**
+   - **Root Cause:** Under `REPEATABLE READ` (or `SERIALIZABLE`), PostgreSQL freezes the transaction snapshot on the first statement, so after `LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE` waits for a concurrent writer to commit, `CREATE TABLE orders_0009_archive AS SELECT * FROM orders` still reads the stale snapshot and silently omits the newly committed order before `DROP TABLE orders`.
+   - **Fix:** Added a pre-mutation isolation check (`current_setting('transaction_isolation') <> 'read committed'`) at the start of `0009` `downgrade()` and before archive restoration in `upgrade()` (without altering transaction isolation mid-transaction). Unsupported isolation levels abort atomically before changing any data or schema; under `READ COMMITTED`, PostgreSQL establishes fresh per-statement snapshots after acquiring `ACCESS EXCLUSIVE` locks, preserving all committed orders.
+2. **P2 — Aggregate Reservation Accounting Validation:**
+   - **Root Cause:** Cancellation only verified `inv.reserved_quantity >= order.reserved_quantity` for the single cancelled order, missing aggregate shortfalls or excesses across multiple active orders sharing the same `InventoryRecord`.
+   - **Fix:** Under `Order (FOR UPDATE)` → `InventoryRecord (FOR UPDATE)`, `_cancel_order_locked` now computes `SUM(Order.reserved_quantity)` across all active `CONFIRMED + RESERVED` orders for that `inventory_record_id` and requires exact equality `inv.reserved_quantity == aggregate_active_reserved`, rejecting shortfalls or excesses atomically with `HTTP 409`. Applied matching `FULL OUTER JOIN` aggregate accounting validation in `0009` `downgrade()` (also rejecting orphaned `reserved_quantity > 0`) and clean `reserved_quantity = 0` validation before archive restoration in `upgrade()`.
+3. **P2 — Accurate Idempotent Replay Feedback (`BuyerQuotationsPage.tsx`):**
+   - **Root Cause:** `handleConfirmPlaceOrder` unconditionally rendered `"Order ... confirmed ..."` and fell through to external-fulfillment text whenever `reservation_status !== "RESERVED"`, misreporting a replayed `CANCELLED` + `RELEASED` catalog order as a newly confirmed external-fulfillment order.
+   - **Fix:** Added `formatOrderPlacementFeedback(order)` inspecting `order.status` first (`CANCELLED` vs `CONFIRMED`) and handling `RESERVED`, `RELEASED`, and `NOT_APPLICABLE` explicitly, rendering replayed `CANCELLED` orders with `AlertBanner` `variant="info"` and truthful release/cancellation wording.
+
+---
+
+## 4. Verification Summary
+
+- **Fix Round 2 TDD Red Phase (Before Fixes):**
+  - `pytest tests/test_stage3c_fix_round1_independent.py` → `2 failed, 6 passed` (reproduced aggregate shortfall cancellation `200` and `REPEATABLE READ` downgrade losing committed order).
+  - `vitest run Stage3CFixRound1Independent.test.tsx` → `1 failed, 0 passed`.
+- **Stage 3C Backend Suites:** `30/30 PASSED` (`12/12` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py` + `8/8` unchanged in `test_stage3c_fix_round1_independent.py`).
+- **Full Backend Regression (`pytest`):** `180/180 PASSED` across 22 test files.
+- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + `READ COMMITTED` / `REPEATABLE READ` online & offline checks passing.
+- **Frontend Vitest (`npm test -- --run`):** `13 test files, 72/72 PASSED` (including `Stage3CIndependentReview.test.tsx`, `Stage3CFixRound1Independent.test.tsx`, and `8/8` in `Stage3COrders.test.tsx`).
 - **Frontend Build (`npm run build`):** `tsc -b && vite build` succeeded with 0 errors.
 - **Full Playwright Chrome E2E (`7/7 PASSED`):** All Stages 1, 2, 3A, 3B, and `stage3c_orders.spec.ts` passed against live FastAPI + PostgreSQL + Vite with verified zero-query / zero-secret Uvicorn logs.
 
 ---
 
-## 4. Known Pre-Existing Risk (Tracked & Open)
+## 5. Known Pre-Existing Risk (Tracked & Open)
 
 - **Stage 3B Migration 0008 Concurrency P2 Defect — GitHub Issue `#3`:**
   - Link: `https://github.com/huzaifa123678/b2b-ai-marketplace/issues/3`
@@ -98,7 +112,7 @@
 
 ---
 
-## 5. Scope Boundaries Respected
+## 6. Scope Boundaries Respected
 
 - No PR created or merged into `main`.
 - No Stage 3D (shipment tracking), payment gateway, or AI features added.
