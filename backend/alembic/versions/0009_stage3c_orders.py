@@ -21,11 +21,12 @@ Rollback & Restoration Policy (0009 <-> 0008):
   commercial snapshots, quotation links, and idempotency keys) are archived into
   `<current_schema>.orders_0009_archive` before active `RESERVED` stock is restored
   to `inventory_records` and `orders` is dropped. Empty downgrades leave no archive table.
-- Re-upgrade (`0008 -> 0009`) requires `READ COMMITTED` when restoring an archive,
-  validates parent integrity and clean inventory accounting (`reserved_quantity = 0`
-  and sufficient `available_quantity`), re-reserves active `CONFIRMED + RESERVED` stock,
-  restores every archived order row with exact IDs/snapshots/idempotency keys, and drops
-  `<current_schema>.orders_0009_archive`.
+- Re-upgrade (`0008 -> 0009`) validates `READ COMMITTED` BEFORE executing any DDL
+  when an archive exists, validates parent integrity and clean baseline inventory
+  accounting (`reserved_quantity = 0` across ALL `inventory_records` in the active
+  schema, including unrelated records, plus sufficient `available_quantity`),
+  re-reserves active `CONFIRMED + RESERVED` stock, restores every archived order row
+  with exact IDs/snapshots/idempotency keys, and drops `<current_schema>.orders_0009_archive`.
 - Pure SQL/DDL compatible with online execution, offline `--sql` generation, and non-public schemas.
 """
 
@@ -43,6 +44,25 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # Enforce READ COMMITTED BEFORE any DDL (such as CREATE TABLE orders acquiring FK locks)
+    # whenever an orders_0009_archive exists in the active schema.
+    op.execute(
+        """
+        DO $stage3c_up_iso$
+        DECLARE
+            v_schema TEXT := current_schema();
+            v_archive TEXT := format('%I.orders_0009_archive', v_schema);
+        BEGIN
+            IF to_regclass(v_archive) IS NOT NULL
+               AND current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Migration 0009_stage3c_orders archive restoration requires READ COMMITTED transaction isolation (current: %).',
+                    current_setting('transaction_isolation');
+            END IF;
+        END
+        $stage3c_up_iso$;
+        """
+    )
+
     op.create_table(
         "orders",
         sa.Column("id", postgresql.UUID(as_uuid=True), nullable=False),
@@ -159,6 +179,16 @@ def upgrade() -> None:
                     v_schema, v_schema, v_archive
                 );
 
+                -- Validate ALL inventory_records in the active schema have a clean baseline reserved_quantity = 0
+                -- before re-applying archived reservations (catches orphaned balances on unrelated records too).
+                EXECUTE format(
+                    'SELECT COUNT(*) FROM %I.inventory_records WHERE reserved_quantity <> 0',
+                    v_schema
+                ) INTO v_bad_count;
+                IF v_bad_count > 0 THEN
+                    RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: non-zero orphaned reserved_quantity detected in inventory_records.';
+                END IF;
+
                 -- Validate archived reservation metadata before mutating inventory
                 EXECUTE format($q$
                     SELECT COUNT(*) FROM %s a
@@ -172,7 +202,7 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: inconsistent reservation metadata detected.';
                 END IF;
 
-                -- Validate archived active reservations have valid inventory records, clean reserved_quantity = 0, and sufficient available stock
+                -- Validate archived active reservations have valid inventory records and sufficient available stock
                 EXECUTE format($q$
                     WITH active_res AS (
                         SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
@@ -235,6 +265,16 @@ def upgrade() -> None:
                 $q$, v_schema, v_archive);
 
                 EXECUTE format('DROP TABLE %s', v_archive);
+            ELSE
+                -- Fresh upgrade without archive: verify no orphaned reserved balances exist in inventory_records
+                EXECUTE format('LOCK TABLE %I.inventory_records IN SHARE MODE', v_schema);
+                EXECUTE format(
+                    'SELECT COUNT(*) FROM %I.inventory_records WHERE reserved_quantity <> 0',
+                    v_schema
+                ) INTO v_bad_count;
+                IF v_bad_count > 0 THEN
+                    RAISE EXCEPTION 'Cannot upgrade to 0009_stage3c_orders: non-zero orphaned reserved_quantity detected in inventory_records.';
+                END IF;
             END IF;
         END
         $stage3c_up$;

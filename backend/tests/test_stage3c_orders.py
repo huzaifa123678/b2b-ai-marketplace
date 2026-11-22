@@ -10,6 +10,7 @@ import threading
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -959,3 +960,186 @@ def test_migration_0009_isolation_and_orphaned_reserved_accounting_guards(
 
         rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
         assert rev == "0009_stage3c_orders"
+
+
+def test_migration_0009_upgrade_refuses_serializable_and_offline_orphaned_reserved_atomically(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SERIALIZABLE fails before DDL under quotation lock; offline upgrade rejects orphaned stock and restores multiple active orders cleanly under READ COMMITTED."""
+    from io import StringIO
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import Error as PostgreSQLError, connect
+    from sqlalchemy import make_url, text
+    from sqlalchemy.exc import DBAPIError
+    from tests.conftest import TEST_DB_URL
+
+    sup_headers, _ = _register_supplier(client, "s3c.upguard.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.upguard.buy@example.com")
+    prod_a = _create_product(client, sup_headers, available_quantity=100, sku="UPG-A")
+    prod_b = _create_product(client, sup_headers, available_quantity=80, sku="UPG-B")
+
+    _, q1 = _create_accepted_quotation(client, sup_headers, buy_headers, prod_a["id"], quantity=25)
+    _, q2 = _create_accepted_quotation(client, sup_headers, buy_headers, prod_a["id"], quantity=15)
+    o1 = client.post(f"/api/v1/buyer/quotations/{q1['id']}/orders", headers=buy_headers)
+    o2 = client.post(f"/api/v1/buyer/quotations/{q2['id']}/orders", headers=buy_headers)
+    assert (o1.status_code, o2.status_code) == (201, 201)
+    db_session.commit()
+    db_session.close()
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    url = make_url(TEST_DB_URL)
+    dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+    monkeypatch.setenv("DATABASE_URL", TEST_DB_URL)
+    command.downgrade(cfg, "0008_stage3b_multi_supplier")
+    try:
+        # 1) SERIALIZABLE with quotations locked in ACCESS EXCLUSIVE mode fails BEFORE CREATE TABLE orders
+        existing_opts = url.query.get("options", "")
+        serializable_url = url.update_query_dict({
+            "options": f"{existing_opts} -cdefault_transaction_isolation=serializable -clock_timeout=1000"
+        }).render_as_string(hide_password=False)
+        with connect(dsn) as holder, monkeypatch.context() as mp:
+            holder.execute("LOCK TABLE quotations IN ACCESS EXCLUSIVE MODE")
+            mp.setenv("DATABASE_URL", serializable_url)
+            with pytest.raises(DBAPIError) as exc_info:
+                command.upgrade(cfg, "head")
+        assert "requires READ COMMITTED" in str(exc_info.value.orig)
+
+        # 2) Generate offline upgrade SQL and verify it atomically rejects orphaned reserved_quantity on unrelated prod_b
+        buf = StringIO()
+        cfg.output_buffer = buf
+        command.upgrade(cfg, "0008_stage3b_multi_supplier:0009_stage3c_orders", sql=True)
+        sql_script = buf.getvalue()
+        assert sql_script.index("requires READ COMMITTED") < sql_script.index("CREATE TABLE orders")
+        body = sql_script.split("BEGIN;", 1)[1].rsplit("COMMIT;", 1)[0]
+
+        with connect(dsn) as conn:
+            conn.execute("UPDATE inventory_records SET reserved_quantity = 5 WHERE product_id = %s", (prod_b["id"],))
+            conn.commit()
+            try:
+                conn.execute(body)
+            except PostgreSQLError as err:
+                assert "orphaned reserved_quantity" in str(err)
+                conn.rollback()
+            else:
+                raise AssertionError("Expected offline 0009 upgrade to reject orphaned reserved stock on unrelated product")
+
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0008_stage3b_multi_supplier"
+            assert conn.execute("SELECT to_regclass('orders')").fetchone()[0] is None
+            assert conn.execute("SELECT COUNT(*) FROM orders_0009_archive").fetchone()[0] == 2
+
+            # 3) Clean baseline -> offline READ COMMITTED upgrade restores both active orders & exact stock
+            conn.execute("UPDATE inventory_records SET reserved_quantity = 0 WHERE product_id = %s", (prod_b["id"],))
+            conn.commit()
+            conn.execute(body)
+            conn.commit()
+
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0009_stage3c_orders"
+            assert conn.execute("SELECT to_regclass('orders_0009_archive')").fetchone()[0] is None
+            assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 2
+            assert conn.execute(
+                "SELECT available_quantity, reserved_quantity FROM inventory_records WHERE product_id = %s",
+                (prod_a["id"],),
+            ).fetchone() == (60, 40)
+            assert conn.execute(
+                "SELECT available_quantity, reserved_quantity FROM inventory_records WHERE product_id = %s",
+                (prod_b["id"],),
+            ).fetchone() == (80, 0)
+    finally:
+        with connect(dsn) as conn:
+            conn.execute("UPDATE inventory_records SET reserved_quantity = 0 WHERE product_id = %s", (prod_b["id"],))
+            conn.commit()
+        monkeypatch.setenv("DATABASE_URL", TEST_DB_URL)
+        command.upgrade(cfg, "head")
+
+
+def test_migration_0009_non_public_schema_round_trip_and_public_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Populated 0009 -> 0008 -> 0009 inside search_path=review_stage3c_schema isolates public archive sentinel."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine, inspect as sa_inspect, text
+    from sqlalchemy.orm import sessionmaker
+    from app.db.session import get_db
+    from app.main import app
+    from tests.conftest import TEST_DB_URL
+
+    def _with_sp(base_url: str, sp: str) -> str:
+        parts = urlsplit(base_url)
+        params = dict(parse_qsl(parts.query))
+        params["options"] = f"-csearch_path={sp}"
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+
+    schema_name = "review_stage3c_schema"
+    bootstrap_url = _with_sp(TEST_DB_URL, f"{schema_name},public")
+    strict_url = _with_sp(TEST_DB_URL, schema_name)
+    admin_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
+
+    with admin_engine.begin() as conn:
+        conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+        conn.execute(text(f'CREATE TABLE "{schema_name}".alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)'))
+        conn.execute(text("DROP TABLE IF EXISTS public.orders_0009_archive"))
+        conn.execute(text("CREATE TABLE public.orders_0009_archive (sentinel TEXT PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO public.orders_0009_archive (sentinel) VALUES ('keep-public-safe')"))
+
+    schema_engine = create_engine(strict_url, pool_pre_ping=True, future=True)
+    SchemaSession = sessionmaker(bind=schema_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    def _override_db():
+        db = SchemaSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    original_overrides = dict(app.dependency_overrides)
+    try:
+        cfg = Config(str(backend_dir / "alembic.ini"))
+        cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        monkeypatch.setenv("DATABASE_URL", bootstrap_url)
+        command.upgrade(cfg, "head")
+
+        app.dependency_overrides[get_db] = _override_db
+        with TestClient(app) as sc:
+            sup_h, _ = _register_supplier(sc, "nonpub.s3c.sup@example.com")
+            buy_h, _ = _register_buyer(sc, "nonpub.s3c.buy@example.com")
+            prod = _create_product(sc, sup_h, available_quantity=100)
+            _, quote = _create_accepted_quotation(sc, sup_h, buy_h, prod["id"], quantity=25)
+            order = sc.post(f"/api/v1/buyer/quotations/{quote['id']}/orders", headers=buy_h)
+            assert order.status_code == 201
+            order_id = order.json()["id"]
+
+        monkeypatch.setenv("DATABASE_URL", strict_url)
+        command.downgrade(cfg, "0008_stage3b_multi_supplier")
+        with admin_engine.connect() as conn:
+            assert "orders_0009_archive" in sa_inspect(conn).get_table_names(schema=schema_name)
+            assert conn.execute(text("SELECT sentinel FROM public.orders_0009_archive")).scalar_one() == "keep-public-safe"
+
+        command.upgrade(cfg, "head")
+        with admin_engine.connect() as conn:
+            assert "orders_0009_archive" not in sa_inspect(conn).get_table_names(schema=schema_name)
+            assert conn.execute(text("SELECT sentinel FROM public.orders_0009_archive")).scalar_one() == "keep-public-safe"
+
+        with TestClient(app) as sc:
+            restored = sc.get(f"/api/v1/buyer/orders/{order_id}", headers=buy_h)
+            assert restored.status_code == 200
+            assert restored.json()["reserved_quantity"] == 25
+            inv = sc.get(f"/api/v1/supplier/products/{prod['id']}", headers=sup_h).json()["inventory"]
+            assert (inv["available_quantity"], inv["reserved_quantity"]) == (75, 25)
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(original_overrides)
+        schema_engine.dispose()
+        with admin_engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+            conn.execute(text("DROP TABLE IF EXISTS public.orders_0009_archive"))
+        admin_engine.dispose()

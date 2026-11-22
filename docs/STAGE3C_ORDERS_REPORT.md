@@ -89,21 +89,31 @@
 
 ---
 
-## 4. Verification Summary
+## 4. Fix Round 3 — Resolution of Remaining Migration `0009` Defects
 
-- **Fix Round 2 TDD Red Phase (Before Fixes):**
-  - `pytest tests/test_stage3c_fix_round1_independent.py` → `2 failed, 6 passed` (reproduced aggregate shortfall cancellation `200` and `REPEATABLE READ` downgrade losing committed order).
-  - `vitest run Stage3CFixRound1Independent.test.tsx` → `1 failed, 0 passed`.
-- **Stage 3C Backend Suites:** `30/30 PASSED` (`12/12` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py` + `8/8` unchanged in `test_stage3c_fix_round1_independent.py`).
-- **Full Backend Regression (`pytest`):** `180/180 PASSED` across 22 test files.
-- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + `READ COMMITTED` / `REPEATABLE READ` online & offline checks passing.
-- **Frontend Vitest (`npm test -- --run`):** `13 test files, 72/72 PASSED` (including `Stage3CIndependentReview.test.tsx`, `Stage3CFixRound1Independent.test.tsx`, and `8/8` in `Stage3COrders.test.tsx`).
+1. **P2 — Orphaned Reserved Inventory During Restoration:**
+   - **Root Cause:** `0009` `upgrade()` archive restoration previously checked `ir.reserved_quantity <> 0` only on `inventory_records` joined to archived active orders, missing orphaned positive `reserved_quantity` balances on unrelated `inventory_records` rows.
+   - **Fix:** Inside `0009` `upgrade()`, after acquiring `ACCESS EXCLUSIVE` locks, validated **ALL** `inventory_records` rows in `current_schema()` have clean baseline `reserved_quantity = 0` before re-applying archived active reservations (and also verified `reserved_quantity = 0` on fresh non-archive upgrades), aborting atomically without dropping `orders_0009_archive` or mutating stock if any orphaned balance exists.
+2. **P3 — Isolation Guard Runs After DDL Begins:**
+   - **Root Cause:** In `0009` `upgrade()`, `CREATE TABLE orders` and index creation ran before the archive-aware `READ COMMITTED` check, causing FK lock waits/timeouts on `quotations` under `REPEATABLE READ` or `SERIALIZABLE` instead of immediate isolation rejection.
+   - **Fix:** Moved the archive-aware `READ COMMITTED` check (`to_regclass(format('%I.orders_0009_archive', current_schema())) IS NOT NULL AND current_setting('transaction_isolation') <> 'read committed'`) to the very start of `upgrade()`, before `CREATE TABLE orders` or any DDL/data mutation, rejecting unsupported isolation levels immediately and atomically in both online and offline `--sql` execution.
+
+---
+
+## 5. Verification Summary
+
+- **Fix Round 3 TDD Red Phase (Before Fixes):**
+  - `pytest tests/test_stage3c_fix_round2_independent.py` → `2 failed, 0 passed` (reproduced acceptance of orphaned `reserved_quantity=10` on unrelated inventory record and `LockNotAvailable` timeout under `REPEATABLE READ` before isolation guard).
+- **Stage 3C Backend Suites:** `34/34 PASSED` (`14/14` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py` + `8/8` unchanged in `test_stage3c_fix_round1_independent.py` + `2/2` unchanged in `test_stage3c_fix_round2_independent.py`).
+- **Full Backend Regression (`pytest`):** `184/184 PASSED` across 23 test files.
+- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + `READ COMMITTED` / `REPEATABLE READ` / `SERIALIZABLE`, online/offline, and non-public schema checks passing.
+- **Frontend Vitest (`npm test -- --run`):** `13 test files, 72/72 PASSED`.
 - **Frontend Build (`npm run build`):** `tsc -b && vite build` succeeded with 0 errors.
 - **Full Playwright Chrome E2E (`7/7 PASSED`):** All Stages 1, 2, 3A, 3B, and `stage3c_orders.spec.ts` passed against live FastAPI + PostgreSQL + Vite with verified zero-query / zero-secret Uvicorn logs.
 
 ---
 
-## 5. Known Pre-Existing Risk (Tracked & Open)
+## 6. Known Pre-Existing Risk (Tracked & Open)
 
 - **Stage 3B Migration 0008 Concurrency P2 Defect — GitHub Issue `#3`:**
   - Link: `https://github.com/huzaifa123678/b2b-ai-marketplace/issues/3`
@@ -112,7 +122,7 @@
 
 ---
 
-## 6. Scope Boundaries Respected
+## 7. Scope Boundaries Respected
 
 - No PR created or merged into `main`.
 - No Stage 3D (shipment tracking), payment gateway, or AI features added.
