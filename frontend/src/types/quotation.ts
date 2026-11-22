@@ -44,6 +44,7 @@ export interface QuotationDetail {
   decision_reason: string | null;
   accepted_at: string | null;
   rejected_at: string | null;
+  is_catalog_backed?: boolean | null;
   order_id?: string | null;
   order_number?: string | null;
   created_at: string;

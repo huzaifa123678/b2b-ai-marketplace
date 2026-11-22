@@ -1,8 +1,8 @@
 """Stage 3C Bulk Order & Atomic Inventory Reservation service.
 
 Deterministic Lock Order (deadlock-free across Stage 2/3A/3B/3C):
-1. Product (supplier product/inventory edits)
-2. Quotation (`SELECT ... FOR UPDATE` on order creation)
+1. Product (`SELECT ... FOR UPDATE` on supplier/admin edits; `SELECT ... FOR SHARE` on order placement)
+2. Quotation (`SELECT ... FOR UPDATE` on order placement)
 3. Order (`SELECT ... FOR UPDATE` on order cancellation)
 4. InventoryRecord (`SELECT ... FOR UPDATE` on reservation, release, and supplier stock updates)
 """
@@ -209,13 +209,13 @@ def place_buyer_order(
     buyer = _get_buyer_profile_or_404(db, current_user)
 
     # Non-locking ownership pre-check so unauthorized callers never wait on another tenant's row lock
-    owned_q_id = db.scalar(
-        select(Quotation.id).where(
+    owned_row = db.execute(
+        select(Quotation.id, Quotation.product_id).where(
             Quotation.id == quotation_id,
             Quotation.buyer_id == buyer.id,
         )
-    )
-    if owned_q_id is None:
+    ).first()
+    if owned_row is None:
         exists_row = db.scalar(select(Quotation.id).where(Quotation.id == quotation_id))
         if exists_row is not None:
             raise HTTPException(
@@ -227,7 +227,22 @@ def place_buyer_order(
             detail="Quotation not found.",
         )
 
-    # Lock Quotation row first (consistent lock order: Quotation -> InventoryRecord)
+    owned_product_id: UUID = owned_row[1]
+
+    # Consistent global lock order: Product (FOR SHARE) -> Quotation (FOR UPDATE) -> InventoryRecord (FOR UPDATE).
+    # FOR SHARE serializes with supplier/admin Product FOR UPDATE edits (eliminating 40P01 deadlocks and
+    # deactivation races) while remaining compatible with concurrent FOR KEY SHARE / FOR SHARE readers.
+    product = db.scalar(
+        select(Product)
+        .where(Product.id == owned_product_id)
+        .with_for_update(read=True)
+    )
+    if product is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Associated product record not found.",
+        )
+
     quotation = db.scalar(
         select(Quotation)
         .where(Quotation.id == quotation_id, Quotation.buyer_id == buyer.id)
@@ -291,16 +306,18 @@ def place_buyer_order(
             detail=f"Only ACCEPTED quotations can be converted into orders (current status: {quotation.status}).",
         )
 
-    product = db.scalar(select(Product).where(Product.id == quotation.product_id))
-    if product is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Associated product record not found.",
-        )
+    # Revalidate product listing eligibility under the held Product FOR SHARE lock
     if product.is_admin_suspended:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot place order because the product listing is currently suspended by an administrator.",
+        )
+
+    is_catalog_backed = quotation.supplier_id == product.supplier_id
+    if is_catalog_backed and not product.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot place order because the product listing is currently inactive.",
         )
 
     now_utc = datetime.now(timezone.utc)
@@ -314,7 +331,7 @@ def place_buyer_order(
     reserved_at: datetime | None = None
 
     # 4) Catalog-backed atomic inventory reservation strictly for the product-owning supplier
-    if quotation.supplier_id == product.supplier_id:
+    if is_catalog_backed:
         inv = db.scalar(
             select(InventoryRecord)
             .where(InventoryRecord.product_id == product.id)
@@ -538,29 +555,57 @@ def _cancel_order_locked(
 
     now_utc = datetime.now(timezone.utc)
 
-    # Atomic reservation release (Order lock already held -> lock InventoryRecord in deterministic order)
-    if (
-        order.reservation_status == ReservationStatus.RESERVED.value
-        and order.inventory_record_id is not None
-        and order.reserved_quantity > 0
-    ):
+    # Atomic reservation release with strict accounting validation (never silently clamp corrupted stock)
+    if order.reservation_status == ReservationStatus.RESERVED.value:
+        if order.inventory_record_id is None or order.reserved_quantity <= 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order reservation record is inconsistent and cannot be released.",
+            )
         inv = db.scalar(
             select(InventoryRecord)
             .where(InventoryRecord.id == order.inventory_record_id)
             .with_for_update()
         )
-        if inv is not None:
-            release_qty = min(order.reserved_quantity, inv.reserved_quantity)
-            if inv.available_quantity + release_qty > MAX_TOTAL_INVENTORY_CAPACITY:
-                db.rollback()
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Releasing reserved stock would exceed supported inventory capacity.",
-                )
-            inv.reserved_quantity -= release_qty
-            inv.available_quantity += release_qty
+        if inv is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Associated inventory record is missing; cannot safely release order reservation.",
+            )
+        if inv.reserved_quantity < order.reserved_quantity:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Inventory reserved balance ({inv.reserved_quantity}) is inconsistent with "
+                    f"this order's recorded reservation ({order.reserved_quantity}); cannot safely release."
+                ),
+            )
+        if inv.available_quantity + order.reserved_quantity > MAX_TOTAL_INVENTORY_CAPACITY:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Releasing reserved stock would exceed supported inventory capacity.",
+            )
+        inv.reserved_quantity -= order.reserved_quantity
+        inv.available_quantity += order.reserved_quantity
         order.reservation_status = ReservationStatus.RELEASED.value
         order.reservation_released_at = now_utc
+    elif order.reservation_status == ReservationStatus.NOT_APPLICABLE.value:
+        if order.inventory_record_id is not None or order.reserved_quantity != 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="External order reservation metadata is inconsistent and cannot be cancelled safely.",
+            )
+    else:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot cancel CONFIRMED order with inconsistent reservation_status={order.reservation_status}.",
+        )
 
     order.status = OrderStatus.CANCELLED.value
     order.cancelled_at = now_utc

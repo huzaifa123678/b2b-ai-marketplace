@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ChevronLeft,
   ChevronRight,
@@ -58,6 +58,11 @@ function reservationBadge(status: ReservationStatus, qty: number, uom: string): 
 }
 
 export function BuyerOrdersPage() {
+  const { orderId: paramOrderId } = useParams<{ orderId?: string }>();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const focusedOrderId = paramOrderId || searchParams.get("order_id") || "";
+
   const [statusFilter, setStatusFilter] = useState<OrderStatus | "ALL">("ALL");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -75,8 +80,10 @@ export function BuyerOrdersPage() {
   const mountedRef = useRef(true);
   const statusFilterRef = useRef<OrderStatus | "ALL">(statusFilter);
   const pageRef = useRef<number>(page);
+  const focusedOrderIdRef = useRef<string>(focusedOrderId);
   statusFilterRef.current = statusFilter;
   pageRef.current = page;
+  focusedOrderIdRef.current = focusedOrderId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -90,6 +97,7 @@ export function BuyerOrdersPage() {
     async (
       selectedStatus: OrderStatus | "ALL",
       targetPage: number,
+      targetOrderId: string,
       options?: { preserveError?: boolean; silent?: boolean }
     ) => {
       const seq = ++requestSeqRef.current;
@@ -100,6 +108,17 @@ export function BuyerOrdersPage() {
         setError(null);
       }
       try {
+        if (targetOrderId) {
+          const single = await api.getBuyerOrder(targetOrderId);
+          if (!mountedRef.current || seq !== requestSeqRef.current) {
+            return;
+          }
+          setOrders([single]);
+          setTotal(1);
+          setTotalPages(1);
+          setStaleConflictIds({});
+          return;
+        }
         const res = await api.getBuyerOrders({
           status: selectedStatus === "ALL" ? undefined : selectedStatus,
           page: targetPage,
@@ -139,8 +158,8 @@ export function BuyerOrdersPage() {
   );
 
   useEffect(() => {
-    void loadOrders(statusFilter, page);
-  }, [loadOrders, statusFilter, page]);
+    void loadOrders(statusFilter, page, focusedOrderId);
+  }, [loadOrders, statusFilter, page, focusedOrderId]);
 
   const handleConfirmCancel = async (orderId: string) => {
     const reasonText = (cancelDrafts[orderId] ?? "").trim();
@@ -164,9 +183,12 @@ export function BuyerOrdersPage() {
         delete next[orderId];
         return next;
       });
-      await loadOrders(statusFilterRef.current, pageRef.current, {
-        silent: true,
-      });
+      await loadOrders(
+        statusFilterRef.current,
+        pageRef.current,
+        focusedOrderIdRef.current,
+        { silent: true }
+      );
     } catch (err) {
       if (!mountedRef.current) {
         return;
@@ -181,10 +203,15 @@ export function BuyerOrdersPage() {
           delete next[orderId];
           return next;
         });
-        await loadOrders(statusFilterRef.current, pageRef.current, {
-          preserveError: true,
-          silent: true,
-        });
+        await loadOrders(
+          statusFilterRef.current,
+          pageRef.current,
+          focusedOrderIdRef.current,
+          {
+            preserveError: true,
+            silent: true,
+          }
+        );
       }
     } finally {
       if (mountedRef.current) {
@@ -217,6 +244,10 @@ export function BuyerOrdersPage() {
                 pageRef.current = 1;
                 setStatusFilter(opt.value);
                 setPage(1);
+                if (focusedOrderId) {
+                  focusedOrderIdRef.current = "";
+                  navigate("/buyer/orders");
+                }
               }}
               className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 statusFilter === opt.value
@@ -229,12 +260,22 @@ export function BuyerOrdersPage() {
           ))}
         </div>
 
-        <Link
-          to="/buyer/quotations"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
-        >
-          View Quotations
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {focusedOrderId && (
+            <Link
+              to="/buyer/orders"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-brand-200 bg-brand-50 px-3.5 py-2 text-xs font-semibold text-brand-800 hover:bg-brand-100"
+            >
+              Show All Orders
+            </Link>
+          )}
+          <Link
+            to="/buyer/quotations"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+          >
+            View Quotations
+          </Link>
+        </div>
       </div>
 
       {feedback && (

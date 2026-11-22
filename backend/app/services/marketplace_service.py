@@ -1426,7 +1426,7 @@ def admin_update_product_moderation(
 ) -> ProductDetailResponse:
     """Admin-only moderation toggle; never overwritten by supplier self-service routes."""
     product = db.scalar(
-        select(Product).options(*_product_eager_options()).where(Product.id == product_id)
+        select(Product).where(Product.id == product_id).with_for_update()
     )
     if product is None:
         raise HTTPException(
@@ -1436,6 +1436,7 @@ def admin_update_product_moderation(
     product.is_admin_suspended = is_suspended
     product.admin_suspension_reason = reason if is_suspended else None
     db.commit()
+    db.expire_all()
     refreshed = db.scalar(
         select(Product).options(*_product_eager_options()).where(Product.id == product.id)
     )

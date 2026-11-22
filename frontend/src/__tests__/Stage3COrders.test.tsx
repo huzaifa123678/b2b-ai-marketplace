@@ -194,7 +194,7 @@ describe("Stage 3C Bulk Orders & Inventory Reservation UI", () => {
       expect(within(card).getByText(/Order Placed:/i)).toBeInTheDocument();
       expect(within(card).getByRole("link", { name: /View Order/i })).toHaveAttribute(
         "href",
-        "/buyer/orders"
+        `/buyer/orders/${confirmedOrder.id}`
       );
     });
   });
@@ -433,5 +433,111 @@ describe("Stage 3C Bulk Orders & Inventory Reservation UI", () => {
 
     renderApp(["/supplier/orders"]);
     expect(await screen.findByText(/Access Restricted/i)).toBeInTheDocument();
+  });
+
+  it("shows truthful external-supplier NOT_APPLICABLE reservation copy before and after confirming external orders", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const externalQuote = {
+      ...acceptedQuotation,
+      id: "quo-ext-1",
+      quotation_number: "QUO-20261122-EXT00001",
+      supplier_company_name: "Khyber External Trading",
+      is_catalog_backed: false,
+    };
+    const externalOrder = {
+      ...confirmedOrder,
+      id: "ord-ext-1",
+      order_number: "ORD-20261122-EXT00001",
+      quotation_id: externalQuote.id,
+      supplier_company_name: "Khyber External Trading",
+      inventory_record_id: null,
+      reserved_quantity: 0,
+      reservation_status: "NOT_APPLICABLE",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/me")) return mockJsonResponse(buyerUser);
+      if (url.includes("/buyer/quotations") && (!init?.method || init.method === "GET")) {
+        return mockJsonResponse({
+          items: [externalQuote],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      if (url.endsWith(`/buyer/quotations/${externalQuote.id}/orders`) && init?.method === "POST") {
+        return mockJsonResponse(externalOrder, 201);
+      }
+      return mockJsonResponse({ detail: "Not found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/buyer/quotations"]);
+
+    await user.click(await screen.findByRole("button", { name: /Place Bulk Order/i }));
+    expect(screen.getByText(/NOT_APPLICABLE \(0 catalog units reserved\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Khyber External Trading is responsible for fulfillment/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Confirm & Place Order/i }));
+    expect(
+      await screen.findByText(/Inventory reservation is NOT_APPLICABLE \(0 catalog units reserved\)/i)
+    ).toBeInTheDocument();
+  });
+
+  it("loads a deep-linked order directly by order_id even outside page 1 and displays backend 403 on unauthorized deep links", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const olderOrder = {
+      ...confirmedOrder,
+      id: "ord-older-page-9",
+      order_number: "ORD-20261101-OLDER999",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/me")) return mockJsonResponse(buyerUser);
+      if (url.endsWith(`/buyer/orders/${olderOrder.id}`)) {
+        return mockJsonResponse(olderOrder);
+      }
+      if (url.endsWith("/buyer/orders/ord-other-tenant")) {
+        return mockJsonResponse(
+          { detail: "You are not authorized to access another buyer's order." },
+          403
+        );
+      }
+      if (url.includes("/buyer/orders")) {
+        return mockJsonResponse({
+          items: [confirmedOrder],
+          total: 25,
+          page: 1,
+          page_size: 20,
+          total_pages: 2,
+        });
+      }
+      return mockJsonResponse({ detail: "Not found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    const { unmount } = renderApp([`/buyer/orders/${olderOrder.id}`]);
+
+    // Deep-linked older order renders directly via GET /buyer/orders/{id}
+    expect(
+      await screen.findByTestId(`buyer-order-card-${olderOrder.order_number}`)
+    ).toBeInTheDocument();
+
+    // Clicking Show All Orders loads full paginated list
+    await user.click(screen.getByRole("link", { name: /Show All Orders/i }));
+    expect(
+      await screen.findByTestId(`buyer-order-card-${confirmedOrder.order_number}`)
+    ).toBeInTheDocument();
+    unmount();
+
+    // Unauthorized deep link displays backend 403 error and renders no order cards
+    renderApp(["/buyer/orders/ord-other-tenant"]);
+    expect(
+      await screen.findByText(/not authorized to access another buyer's order/i)
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId(/buyer-order-card-/i)).not.toBeInTheDocument();
   });
 });

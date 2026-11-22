@@ -44,6 +44,7 @@ def _quotation_eager_options():
         joinedload(Quotation.rfq),
         joinedload(Quotation.buyer),
         joinedload(Quotation.supplier),
+        joinedload(Quotation.product),
     )
 
 
@@ -138,6 +139,11 @@ def _serialize_quotation(
         decision_reason=quotation.decision_reason,
         accepted_at=quotation.accepted_at,
         rejected_at=quotation.rejected_at,
+        is_catalog_backed=(
+            quotation.supplier_id == quotation.product.supplier_id
+            if quotation.product is not None
+            else None
+        ),
         order_id=order_info[0] if order_info is not None else None,
         order_number=order_info[1] if order_info is not None else None,
         created_at=quotation.created_at,

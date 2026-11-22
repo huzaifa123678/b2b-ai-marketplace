@@ -67,6 +67,14 @@ export function AppRoutes() {
         }
       />
       <Route
+        path="/buyer/orders/:orderId"
+        element={
+          <ProtectedRoute allowedRoles={["BUYER"]}>
+            <BuyerOrdersPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/marketplace"
         element={
           <ProtectedRoute allowedRoles={["BUYER", "SUPPLIER", "ADMIN"]}>
@@ -150,6 +158,14 @@ export function AppRoutes() {
       />
       <Route
         path="/supplier/orders"
+        element={
+          <ProtectedRoute allowedRoles={["SUPPLIER"]}>
+            <SupplierOrdersPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supplier/orders/:orderId"
         element={
           <ProtectedRoute allowedRoles={["SUPPLIER"]}>
             <SupplierOrdersPage />

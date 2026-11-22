@@ -326,9 +326,9 @@ export function BuyerQuotationsPage() {
         return;
       }
       const reservationSummary =
-        created.reservation_status === "RESERVED"
-          ? `${created.reserved_quantity} ${created.unit_of_measure_snapshot}(s) atomically reserved.`
-          : "External supplier fulfillment recorded.";
+        created.reservation_status === "RESERVED" && created.reserved_quantity > 0
+          ? `${created.reserved_quantity} ${created.unit_of_measure_snapshot}(s) reserved from catalog inventory.`
+          : `Inventory reservation is NOT_APPLICABLE (0 catalog units reserved); external supplier ${created.supplier_company_name} is responsible for fulfillment.`;
       setFeedback(
         `Order ${created.order_number} confirmed for ${formatPkr(created.total_price_pkr)}. ${reservationSummary}`
       );
@@ -673,7 +673,7 @@ export function BuyerQuotationsPage() {
                               </span>
                             </span>
                             <Link
-                              to="/buyer/orders"
+                              to={`/buyer/orders/${encodeURIComponent(q.order_id)}`}
                               className="inline-flex items-center gap-1 font-semibold text-brand-700 hover:underline"
                             >
                               View Order
@@ -687,9 +687,17 @@ export function BuyerQuotationsPage() {
                                 Confirm Bulk Order Placement
                               </h4>
                               <p className="mt-1 text-xs text-slate-600">
-                                Frozen terms: <strong>{q.quoted_quantity} {q.unit_of_measure_snapshot}(s)</strong> at{" "}
-                                <strong>{formatPkr(q.unit_price_pkr)}</strong> each (Total:{" "}
-                                <strong>{formatPkr(q.total_price_pkr)}</strong>). Available catalog stock will be atomically reserved upon confirmation.
+                                Frozen terms:{" "}
+                                <strong>
+                                  {q.quoted_quantity} {q.unit_of_measure_snapshot}(s)
+                                </strong>{" "}
+                                at <strong>{formatPkr(q.unit_price_pkr)}</strong> each
+                                (Total: <strong>{formatPkr(q.total_price_pkr)}</strong>).{" "}
+                                {q.is_catalog_backed === true
+                                  ? "Catalog-backed listing: stock is reserved only after successful backend order confirmation."
+                                  : q.is_catalog_backed === false
+                                    ? `External supplier fulfillment: inventory reservation is NOT_APPLICABLE (0 catalog units reserved); ${q.supplier_company_name} is responsible for fulfillment.`
+                                    : "Reservation policy: catalog-backed listings reserve stock only after successful order confirmation; invited external supplier quotes use NOT_APPLICABLE external fulfillment (0 catalog units reserved)."}
                               </p>
                             </div>
                             <div className="grid gap-3 sm:grid-cols-2">

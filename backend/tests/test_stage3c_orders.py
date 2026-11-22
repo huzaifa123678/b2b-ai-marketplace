@@ -656,19 +656,61 @@ def test_migration_0009_downgrade_restores_reserved_stock_and_reupgrades_cleanly
     client: TestClient,
     db_session: Session,
 ) -> None:
-    """Populated 0009 -> 0008 -> 0009 round-trip releases active reservations back to available stock."""
+    """Populated 0009 -> 0008 -> 0009 preserves active, cancelled, and external orders + idempotency and exact stock."""
     import os
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy import inspect as sa_inspect, text
     from tests.conftest import TEST_DB_URL
 
     sup_headers, _ = _register_supplier(client, "s3c.mig.sup@example.com")
+    ext_headers, ext_id = _register_supplier(client, "s3c.mig.ext@example.com", "External Supplier")
     buy_headers, _ = _register_buyer(client, "s3c.mig.buy@example.com")
     product = _create_product(client, sup_headers, available_quantity=100)
-    _, accepted = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=35)
 
-    res = client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_headers)
-    assert res.status_code == 201
+    # 1. Active catalog-backed order (35 units reserved -> 65 available, 35 reserved)
+    _, q_active = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=35)
+    active_res = client.post(
+        f"/api/v1/buyer/quotations/{q_active['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "mig-active-key"},
+    )
+    assert active_res.status_code == 201
+    active_order = active_res.json()
+
+    # 2. Cancelled order with idempotency key (10 units reserved then released -> still 65 available, 35 reserved)
+    _, q_cancelled = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=10)
+    cancelled_create = client.post(
+        f"/api/v1/buyer/quotations/{q_cancelled['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "mig-cancelled-key"},
+    )
+    assert cancelled_create.status_code == 201
+    cancelled_order_id = cancelled_create.json()["id"]
+    assert client.post(
+        f"/api/v1/buyer/orders/{cancelled_order_id}/cancel",
+        headers=buy_headers,
+        json={"reason": "Cancelled prior to downgrade"},
+    ).status_code == 200
+
+    # 3. External invited-supplier order (NOT_APPLICABLE, 0 catalog stock reserved)
+    ext_rfq = _create_open_rfq(client, buy_headers, product["id"])
+    assert client.post(
+        f"/api/v1/buyer/rfqs/{ext_rfq['id']}/invite-suppliers",
+        headers=buy_headers,
+        json={"supplier_ids": [ext_id]},
+    ).status_code == 200
+    ext_quote = client.post(
+        f"/api/v1/supplier/rfqs/{ext_rfq['id']}/quotations",
+        headers=ext_headers,
+        json={"quoted_quantity": 20, "unit_price_pkr": "950.00", "delivery_lead_time_days": 4},
+    ).json()
+    assert client.post(f"/api/v1/buyer/quotations/{ext_quote['id']}/accept", headers=buy_headers).status_code == 200
+    ext_order_res = client.post(
+        f"/api/v1/buyer/quotations/{ext_quote['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "mig-external-key"},
+    )
+    assert ext_order_res.status_code == 201
+    ext_order = ext_order_res.json()
+
     inv_before = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
     assert (inv_before["available_quantity"], inv_before["reserved_quantity"]) == (65, 35)
 
@@ -684,6 +726,12 @@ def test_migration_0009_downgrade_restores_reserved_stock_and_reupgrades_cleanly
     os.environ["DATABASE_URL"] = TEST_DB_URL
     try:
         command.downgrade(cfg, "0008_stage3b_multi_supplier")
+        # At 0008: active reservation is cleanly released and archive table preserves order history
+        inv_at_0008 = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+        assert (inv_at_0008["available_quantity"], inv_at_0008["reserved_quantity"]) == (100, 0)
+        db_session.commit()
+        db_session.close()
+
         command.upgrade(cfg, "0009_stage3c_orders")
     finally:
         if original_db_url is None:
@@ -691,7 +739,102 @@ def test_migration_0009_downgrade_restores_reserved_stock_and_reupgrades_cleanly
         else:
             os.environ["DATABASE_URL"] = original_db_url
 
-    # Reserved stock from the active order must have been returned to available_quantity
+    # After 0009 re-upgrade: archive removed, active reservation re-applied, all 3 orders + idempotency preserved
+    assert "orders_0009_archive" not in sa_inspect(db_session.connection()).get_table_names()
     inv_after = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
-    assert inv_after["available_quantity"] == 100
-    assert inv_after["reserved_quantity"] == 0
+    assert (inv_after["available_quantity"], inv_after["reserved_quantity"]) == (65, 35)
+
+    restored_active = client.get(f"/api/v1/buyer/orders/{active_order['id']}", headers=buy_headers).json()
+    assert restored_active["order_number"] == active_order["order_number"]
+    assert restored_active["status"] == "CONFIRMED"
+    assert restored_active["reservation_status"] == "RESERVED"
+    assert restored_active["reserved_quantity"] == 35
+
+    restored_ext = client.get(f"/api/v1/buyer/orders/{ext_order['id']}", headers=buy_headers).json()
+    assert restored_ext["reservation_status"] == "NOT_APPLICABLE"
+    assert restored_ext["reserved_quantity"] == 0
+    assert restored_ext["supplier_id"] == ext_id
+
+    # Cancelled order's idempotency key replays the CANCELLED order (never recreates a new CONFIRMED order)
+    replay_cancelled = client.post(
+        f"/api/v1/buyer/quotations/{q_cancelled['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "mig-cancelled-key"},
+    )
+    assert replay_cancelled.status_code == 200
+    assert replay_cancelled.json()["id"] == cancelled_order_id
+    assert replay_cancelled.json()["status"] == "CANCELLED"
+    assert db_session.scalar(text("SELECT COUNT(*) FROM orders")) == 3
+
+
+def test_concurrent_product_deactivation_vs_order_placement_and_idempotent_replay(
+    client: TestClient,
+) -> None:
+    """Concurrent product deactivation vs order placement serializes cleanly, and existing idempotent replays stay valid."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from app.db.session import get_db
+    from app.main import app
+    from tests.conftest import TestingSessionLocal
+
+    sup_headers, _ = _register_supplier(client, "s3c.deact.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.deact.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=100)
+    _, q_existing = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=15)
+    _, q_race = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=20)
+
+    # Place one order BEFORE deactivation with an Idempotency-Key
+    placed = client.post(
+        f"/api/v1/buyer/quotations/{q_existing['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "pre-deactivation-replay"},
+    )
+    assert placed.status_code == 201
+    existing_order_id = placed.json()["id"]
+
+    # Race supplier product deactivation against a new catalog-backed order placement
+    barrier = Barrier(2, timeout=10)
+    original_override = app.dependency_overrides[get_db]
+
+    def _thread_db():
+        with TestingSessionLocal() as session:
+            yield session
+
+    def _deactivate():
+        with TestClient(app, raise_server_exceptions=False) as worker:
+            barrier.wait()
+            return worker.delete(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).status_code
+
+    def _order_race():
+        with TestClient(app, raise_server_exceptions=False) as worker:
+            barrier.wait()
+            return worker.post(f"/api/v1/buyer/quotations/{q_race['id']}/orders", headers=buy_headers).status_code
+
+    app.dependency_overrides[get_db] = _thread_db
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_deact = pool.submit(_deactivate)
+            f_order = pool.submit(_order_race)
+            deact_code, order_code = f_deact.result(timeout=15), f_order.result(timeout=15)
+    finally:
+        app.dependency_overrides[get_db] = original_override
+
+    assert deact_code == 200
+    assert order_code in {201, 409}
+
+    inv = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    if order_code == 201:
+        assert (inv["available_quantity"], inv["reserved_quantity"]) == (65, 35)
+    else:
+        assert (inv["available_quantity"], inv["reserved_quantity"]) == (85, 15)
+
+    # Existing valid idempotent replay STILL succeeds (200 OK) after deactivation without touching stock
+    replay = client.post(
+        f"/api/v1/buyer/quotations/{q_existing['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "pre-deactivation-replay"},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["id"] == existing_order_id
+    inv_after_replay = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv_after_replay["available_quantity"], inv_after_replay["reserved_quantity"]) == (
+        inv["available_quantity"],
+        inv["reserved_quantity"],
+    )

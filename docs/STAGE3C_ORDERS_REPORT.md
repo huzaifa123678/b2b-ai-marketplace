@@ -52,19 +52,44 @@
 
 ---
 
-## 2. Verification Summary
+## 2. Fix Round 1 — Resolution of All Six Independent Codex Findings
 
-- **TDD Red Phase (Verified Before Implementation):** `pytest tests/test_stage3c_orders.py` → `8 failed, 0 passed`.
-- **Stage 3C Backend Suite (`tests/test_stage3c_orders.py`):** `9/9 PASSED` (lifecycle & snapshot immutability, price tampering/NUL/validation, insufficient stock rollback & reserved stock protection, CORS preflight + idempotency + duplicate prevention, RBAC/cross-tenant isolation + invited non-catalog supplier order, cancellation & double-release prevention, real multi-thread PostgreSQL concurrency races, tied-timestamp pagination + structured logging + Alembic zero-drift + offline `--sql`, populated `0009 -> 0008 -> 0009` stock restoration).
-- **Full Backend Regression (`pytest`):** `159/159 PASSED`.
-- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)`.
-- **Frontend Vitest (`npm test -- --run`):** `11 test files, 66/66 PASSED` (including 5 new Stage 3C UI & RBAC tests in `Stage3COrders.test.tsx`).
-- **Frontend Build (`npm run build`):** `tsc -b && vite build` succeeded with 0 errors.
-- **Full Playwright Chrome E2E (`7/7 PASSED`):** All Stages 1, 2, 3A, 3B, and new `stage3c_orders.spec.ts` passed against live FastAPI + PostgreSQL + Vite with verified zero-query / zero-secret Uvicorn logs.
+1. **P1 — PostgreSQL Deadlock During Order Placement (`SQLSTATE 40P01`):**
+   - **Root Cause:** Supplier inventory edits locked `Product (FOR UPDATE)` → `InventoryRecord (FOR UPDATE)`, while `place_buyer_order` locked `Quotation (FOR UPDATE)` → `InventoryRecord (FOR UPDATE)` without locking `Product`, so `INSERT INTO orders` acquired PostgreSQL's implicit FK `FOR KEY SHARE` on `Product` in reverse order.
+   - **Fix:** Enforced deterministic lock ordering `Product (FOR SHARE via with_for_update(read=True))` → `Quotation (FOR UPDATE)` → `InventoryRecord (FOR UPDATE)` in `order_service.py` (and added `Product FOR UPDATE` in `admin_update_product_moderation` in `marketplace_service.py`). `FOR SHARE` serializes cleanly with `Product FOR UPDATE` edits while remaining compatible with concurrent `FOR KEY SHARE` / `FOR SHARE` readers (no new deadlock cycles).
+2. **P2 — Deactivated Product Ordering:**
+   - **Root Cause:** `place_buyer_order` checked `product.is_admin_suspended` without checking `product.is_active` under the `Product` lock.
+   - **Fix:** Revalidates `not product.is_active` for catalog-backed orders and `product.is_admin_suspended` for all orders under the held `Product FOR SHARE` lock (returning `HTTP 409 Conflict`), evaluated *after* checking existing valid `Idempotency-Key` replays so existing replays remain `200 OK` without touching stock.
+3. **P2 — Migration `0009` Order & Idempotency History Preservation:**
+   - **Root Cause:** `0009_stage3c_orders.py` dropped `orders` on downgrade without archiving order/idempotency history, allowing a previously cancelled order's `Idempotency-Key` to create a new `CONFIRMED` order after `0009 → 0008 → 0009`.
+   - **Fix:** Populated downgrades archive all rows into `<current_schema>.orders_0009_archive` under `LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE` before restoring active reservations and dropping `orders` (empty downgrades create no archive table). Re-upgrade (`0008 → 0009`) atomically validates parent integrity and stock capacity, re-reserves active `CONFIRMED + RESERVED` stock, restores every archived order row with exact IDs/snapshots/status history/idempotency keys, and drops the archive table.
+4. **P2 — Reservation Accounting Corruption:**
+   - **Root Cause:** Both `_cancel_order_locked` (`min(order.reserved_quantity, inv.reserved_quantity)`) and `0009` downgrade (`GREATEST(0, ...)`) silently clamped short `inventory_records.reserved_quantity` balances and still marked orders `CANCELLED / RELEASED`.
+   - **Fix:** Removed all silent clamping in both `_cancel_order_locked` and `0009_stage3c_orders.py`. Inconsistent reservation metadata, missing `inventory_records`, short `reserved_quantity < order.reserved_quantity`, or capacity overflow now abort atomically (`HTTP 409` in API; `RAISE EXCEPTION` in online and offline `--sql` migrations) without mutating stock or order status.
+5. **P2 — Incorrect Buyer Reservation Message:**
+   - **Root Cause:** `BuyerQuotationsPage` unconditionally stated `"Available catalog stock will be atomically reserved upon confirmation."` even for invited external-supplier quotations where reservation is `NOT_APPLICABLE`.
+   - **Fix:** Exposed `is_catalog_backed` on `QuotationDetailResponse` and updated `BuyerQuotationsPage.tsx` pre-confirmation and post-confirmation copy to explicitly distinguish catalog-backed stock reservation (reserved only after successful backend confirmation) vs external supplier fulfillment (`NOT_APPLICABLE`, 0 catalog units reserved) and accurately qualify indeterminate quotes.
+6. **P3 — Direct `View Order` Navigation:**
+   - **Root Cause:** `View Order` linked to `/buyer/orders`, forcing buyers onto page 1 of the list instead of the specific order.
+   - **Fix:** Linked `View Order` directly to `/buyer/orders/:orderId`, added `/buyer/orders/:orderId` and `/supplier/orders/:orderId` protected routes in `App.tsx`, and updated `BuyerOrdersPage.tsx` and `SupplierOrdersPage.tsx` to fetch deep-linked orders directly via `GET /buyer/orders/{order_id}` / `GET /supplier/orders/{order_id}` (working beyond page 1 with full backend RBAC enforcement).
 
 ---
 
-## 3. Known Pre-Existing Risk (Tracked & Open)
+## 3. Verification Summary
+
+- **Fix Round 1 TDD Red Phase (Before Fixes):**
+  - `pytest tests/test_stage3c_independent_review.py` → `6 failed, 4 passed` (reproduced `SQLSTATE 40P01` on both inventory update endpoints, deactivated product `201`, migration history loss, offline downgrade silent clamp, and short-reservation cancellation clamp).
+  - `vitest run Stage3CIndependentReview.test.tsx` → `2 failed, 0 passed`.
+- **Stage 3C Backend Suites:** `20/20 PASSED` (`10/10` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py`).
+- **Full Backend Regression (`pytest`):** `170/170 PASSED` across 21 test files.
+- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + populated active/cancelled/external `0009 → 0008 → 0009` preservation verified online & offline.
+- **Frontend Vitest (`npm test -- --run`):** `12 test files, 70/70 PASSED` (including `2/2` unchanged in `Stage3CIndependentReview.test.tsx` and `7/7` in `Stage3COrders.test.tsx`).
+- **Frontend Build (`npm run build`):** `tsc -b && vite build` succeeded with 0 errors.
+- **Full Playwright Chrome E2E (`7/7 PASSED`):** All Stages 1, 2, 3A, 3B, and `stage3c_orders.spec.ts` passed against live FastAPI + PostgreSQL + Vite with verified zero-query / zero-secret Uvicorn logs.
+
+---
+
+## 4. Known Pre-Existing Risk (Tracked & Open)
 
 - **Stage 3B Migration 0008 Concurrency P2 Defect — GitHub Issue `#3`:**
   - Link: `https://github.com/huzaifa123678/b2b-ai-marketplace/issues/3`
@@ -73,7 +98,7 @@
 
 ---
 
-## 4. Scope Boundaries Respected
+## 5. Scope Boundaries Respected
 
 - No PR created or merged into `main`.
 - No Stage 3D (shipment tracking), payment gateway, or AI features added.

@@ -4,11 +4,20 @@ Revision ID: 0009_stage3c_orders
 Revises: 0008_stage3b_multi_supplier
 Create Date: 2026-11-22 16:40:00
 
-Rollback Policy (0009 -> 0008):
-- Before dropping `orders`, restore any active `RESERVED` order quantities back to
-  `inventory_records.available_quantity` and decrement `inventory_records.reserved_quantity`
-  atomically via pure SQL so no reserved stock is orphaned in `inventory_records`.
-- Compatible with online execution, offline `--sql` generation, and non-public schemas.
+Rollback & Restoration Policy (0009 <-> 0008):
+- Downgrade acquires `LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE`
+  so no concurrent order placement or cancellation can race during rollback.
+- Strict reservation accounting validation runs BEFORE any inventory mutation:
+  inconsistent reservation rows, missing inventory records, short `reserved_quantity`,
+  or capacity overflows abort atomically with `RAISE EXCEPTION` (never clamped).
+- When `orders` is populated, all order rows (active, cancelled, external, immutable
+  commercial snapshots, quotation links, and idempotency keys) are archived into
+  `<current_schema>.orders_0009_archive` before active `RESERVED` stock is restored
+  to `inventory_records` and `orders` is dropped. Empty downgrades leave no archive table.
+- Re-upgrade (`0008 -> 0009`) atomically validates parent integrity and stock capacity,
+  re-reserves active `CONFIRMED + RESERVED` stock, restores every archived order row
+  with exact IDs/snapshots/idempotency keys, and drops `<current_schema>.orders_0009_archive`.
+- Pure SQL/DDL compatible with online execution, offline `--sql` generation, and non-public schemas.
 """
 
 from typing import Sequence, Union
@@ -121,30 +130,178 @@ def upgrade() -> None:
         unique=False,
     )
 
+    # Restore preserved orders and re-apply active reservations if an archive exists in current_schema()
+    op.execute(
+        """
+        DO $stage3c_up$
+        DECLARE
+            v_schema TEXT := current_schema();
+            v_archive TEXT := format('%I.orders_0009_archive', v_schema);
+            v_bad_count BIGINT;
+        BEGIN
+            IF to_regclass(v_archive) IS NOT NULL THEN
+                EXECUTE format(
+                    'LOCK TABLE %I.orders, %I.inventory_records, %s IN ACCESS EXCLUSIVE MODE',
+                    v_schema, v_schema, v_archive
+                );
+
+                -- Validate archived reservation metadata before mutating inventory
+                EXECUTE format($q$
+                    SELECT COUNT(*) FROM %s a
+                    WHERE (a.status = 'CONFIRMED' AND a.reservation_status = 'RESERVED'
+                           AND (a.inventory_record_id IS NULL OR a.reserved_quantity <= 0))
+                       OR (a.status = 'CONFIRMED' AND a.reservation_status = 'RELEASED')
+                       OR (a.reservation_status = 'NOT_APPLICABLE'
+                           AND (a.inventory_record_id IS NOT NULL OR a.reserved_quantity <> 0))
+                $q$, v_archive) INTO v_bad_count;
+                IF v_bad_count > 0 THEN
+                    RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: inconsistent reservation metadata detected.';
+                END IF;
+
+                -- Validate archived active reservations have valid inventory records and sufficient available stock
+                EXECUTE format($q$
+                    WITH active_res AS (
+                        SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
+                        FROM %s
+                        WHERE status = 'CONFIRMED'
+                          AND reservation_status = 'RESERVED'
+                        GROUP BY inventory_record_id
+                    )
+                    SELECT COUNT(*)
+                    FROM active_res ar
+                    LEFT JOIN %I.inventory_records ir ON ir.id = ar.inventory_record_id
+                    WHERE ir.id IS NULL
+                       OR ir.available_quantity < ar.total_reserved
+                       OR ir.reserved_quantity + ar.total_reserved > 100000000
+                $q$, v_archive, v_schema) INTO v_bad_count;
+                IF v_bad_count > 0 THEN
+                    RAISE EXCEPTION 'Cannot restore archived orders in 0009_stage3c_orders: insufficient available stock or missing inventory record to re-reserve active orders.';
+                END IF;
+
+                -- Re-apply exact active stock reservations before restoring archived order records
+                EXECUTE format($q$
+                    WITH active_res AS (
+                        SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
+                        FROM %s
+                        WHERE status = 'CONFIRMED'
+                          AND reservation_status = 'RESERVED'
+                        GROUP BY inventory_record_id
+                    )
+                    UPDATE %I.inventory_records ir
+                    SET available_quantity = ir.available_quantity - active_res.total_reserved,
+                        reserved_quantity = ir.reserved_quantity + active_res.total_reserved,
+                        updated_at = now()
+                    FROM active_res
+                    WHERE ir.id = active_res.inventory_record_id
+                $q$, v_archive, v_schema);
+
+                -- Restore all archived orders with exact IDs, snapshots, status history, and idempotency keys
+                EXECUTE format($q$
+                    INSERT INTO %I.orders (
+                        id, order_number, quotation_id, rfq_id, buyer_id, supplier_id,
+                        product_id, inventory_record_id, product_name_snapshot,
+                        product_sku_snapshot, unit_of_measure_snapshot, ordered_quantity,
+                        unit_price_pkr, total_price_pkr, currency, delivery_lead_time_days,
+                        delivery_city, delivery_address, buyer_notes, reserved_quantity,
+                        reservation_status, reserved_at, reservation_released_at, status,
+                        confirmed_at, cancelled_at, cancelled_by_role, cancellation_reason,
+                        idempotency_key, created_at, updated_at
+                    )
+                    SELECT
+                        id, order_number, quotation_id, rfq_id, buyer_id, supplier_id,
+                        product_id, inventory_record_id, product_name_snapshot,
+                        product_sku_snapshot, unit_of_measure_snapshot, ordered_quantity,
+                        unit_price_pkr, total_price_pkr, currency, delivery_lead_time_days,
+                        delivery_city, delivery_address, buyer_notes, reserved_quantity,
+                        reservation_status, reserved_at, reservation_released_at, status,
+                        confirmed_at, cancelled_at, cancelled_by_role, cancellation_reason,
+                        idempotency_key, created_at, updated_at
+                    FROM %s
+                $q$, v_schema, v_archive);
+
+                EXECUTE format('DROP TABLE %s', v_archive);
+            END IF;
+        END
+        $stage3c_up$;
+        """
+    )
+
 
 def downgrade() -> None:
     # Acquire table locks in deterministic global order (orders -> inventory_records)
-    # so no concurrent placement/cancellation can race between stock restoration and DROP TABLE.
+    # so no concurrent placement/cancellation can race between validation, archiving,
+    # stock restoration, and DROP TABLE.
     op.execute("LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE;")
 
-    # Restore any active reserved quantities back to inventory_records before dropping orders
     op.execute(
         """
-        WITH active_res AS (
-            SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
-            FROM orders
-            WHERE status = 'CONFIRMED'
-              AND reservation_status = 'RESERVED'
-              AND inventory_record_id IS NOT NULL
-              AND reserved_quantity > 0
-            GROUP BY inventory_record_id
-        )
-        UPDATE inventory_records ir
-        SET available_quantity = ir.available_quantity + active_res.total_reserved,
-            reserved_quantity = GREATEST(0, ir.reserved_quantity - active_res.total_reserved),
-            updated_at = now()
-        FROM active_res
-        WHERE ir.id = active_res.inventory_record_id;
+        DO $stage3c_down$
+        DECLARE
+            v_schema TEXT := current_schema();
+            v_archive TEXT := format('%I.orders_0009_archive', v_schema);
+            v_bad_count BIGINT;
+            v_has_orders BOOLEAN;
+        BEGIN
+            -- 1. Validate order-level reservation invariants (never silently clamp corrupted data)
+            EXECUTE format($q$
+                SELECT COUNT(*) FROM %I.orders o
+                WHERE (o.status = 'CONFIRMED' AND o.reservation_status = 'RESERVED'
+                       AND (o.inventory_record_id IS NULL OR o.reserved_quantity <= 0))
+                   OR (o.status = 'CONFIRMED' AND o.reservation_status = 'RELEASED')
+                   OR (o.reservation_status = 'NOT_APPLICABLE'
+                       AND (o.inventory_record_id IS NOT NULL OR o.reserved_quantity <> 0))
+            $q$, v_schema) INTO v_bad_count;
+            IF v_bad_count > 0 THEN
+                RAISE EXCEPTION 'Cannot downgrade migration 0009_stage3c_orders: inconsistent order reservation metadata detected.';
+            END IF;
+
+            -- 2. Validate aggregate active reservations against inventory_records.reserved_quantity & capacity
+            EXECUTE format($q$
+                WITH active_res AS (
+                    SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
+                    FROM %I.orders
+                    WHERE status = 'CONFIRMED'
+                      AND reservation_status = 'RESERVED'
+                    GROUP BY inventory_record_id
+                )
+                SELECT COUNT(*)
+                FROM active_res ar
+                LEFT JOIN %I.inventory_records ir ON ir.id = ar.inventory_record_id
+                WHERE ir.id IS NULL
+                   OR ir.reserved_quantity < ar.total_reserved
+                   OR ir.available_quantity + ar.total_reserved > 100000000
+            $q$, v_schema, v_schema) INTO v_bad_count;
+            IF v_bad_count > 0 THEN
+                RAISE EXCEPTION 'Cannot downgrade migration 0009_stage3c_orders: inventory_records.reserved_quantity is inconsistent with active order reservations.';
+            END IF;
+
+            -- 3. Preserve order, status, commercial snapshot, and idempotency history in active-schema archive
+            EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.orders)', v_schema) INTO v_has_orders;
+            IF v_has_orders THEN
+                IF to_regclass(v_archive) IS NOT NULL THEN
+                    RAISE EXCEPTION 'Cannot downgrade migration 0009_stage3c_orders: archive table orders_0009_archive already exists in active schema.';
+                END IF;
+                EXECUTE format('CREATE TABLE %s AS SELECT * FROM %I.orders', v_archive, v_schema);
+            END IF;
+
+            -- 4. Restore exact active reserved quantities back to inventory_records (no silent clamping)
+            EXECUTE format($q$
+                WITH active_res AS (
+                    SELECT inventory_record_id, SUM(reserved_quantity) AS total_reserved
+                    FROM %I.orders
+                    WHERE status = 'CONFIRMED'
+                      AND reservation_status = 'RESERVED'
+                    GROUP BY inventory_record_id
+                )
+                UPDATE %I.inventory_records ir
+                SET available_quantity = ir.available_quantity + active_res.total_reserved,
+                    reserved_quantity = ir.reserved_quantity - active_res.total_reserved,
+                    updated_at = now()
+                FROM active_res
+                WHERE ir.id = active_res.inventory_record_id
+            $q$, v_schema, v_schema);
+        END
+        $stage3c_down$;
         """
     )
 
