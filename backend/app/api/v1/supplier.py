@@ -7,9 +7,10 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
+from app.core.exact_json import ExactDecimalAPIRoute
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import RFQStatus, RoleName, User
+from app.models import QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.marketplace import (
     InventoryUpdateRequest,
     PaginatedProductsResponse,
@@ -19,6 +20,11 @@ from app.schemas.marketplace import (
     ProductImageResponse,
     ProductUpdateRequest,
     SupplierInventoryDashboardResponse,
+)
+from app.schemas.quotation import (
+    PaginatedQuotationResponse,
+    QuotationCreateRequest,
+    QuotationDetailResponse,
 )
 from app.schemas.rfq import (
     PaginatedRFQResponse,
@@ -30,9 +36,9 @@ from app.schemas.supplier import (
     SupplierProfileResponse,
     SupplierProfileUpdateRequest,
 )
-from app.services import marketplace_service, profile_service, rfq_service
+from app.services import marketplace_service, profile_service, quotation_service, rfq_service
 
-router = APIRouter(prefix="/supplier", tags=["Supplier"])
+router = APIRouter(prefix="/supplier", tags=["Supplier"], route_class=ExactDecimalAPIRoute)
 
 
 @router.get("/dashboard", response_model=SupplierDashboardResponse)
@@ -264,3 +270,50 @@ def decline_incoming_rfq(
     db: Session = Depends(get_db),
 ) -> RFQDetailResponse:
     return rfq_service.decline_supplier_rfq(db, current_user, rfq_id, payload)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3B: Supplier Quotation Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/rfqs/{rfq_id}/quotations",
+    response_model=QuotationDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_quotation_for_rfq(
+    rfq_id: UUID,
+    payload: QuotationCreateRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> QuotationDetailResponse:
+    return quotation_service.submit_supplier_quotation(db, current_user, rfq_id, payload)
+
+
+@router.get("/quotations", response_model=PaginatedQuotationResponse)
+def list_own_quotations(
+    quotation_status: QuotationStatus | None = Query(default=None, alias="status"),
+    rfq_id: UUID | None = Query(default=None),
+    page: int = Query(default=1, ge=1, le=100_000),
+    page_size: int = Query(default=20, ge=1, le=50),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> PaginatedQuotationResponse:
+    return quotation_service.list_supplier_quotations(
+        db,
+        current_user,
+        status_filter=quotation_status.value if quotation_status is not None else None,
+        rfq_id=rfq_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/quotations/{quotation_id}", response_model=QuotationDetailResponse)
+def get_own_quotation(
+    quotation_id: UUID,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> QuotationDetailResponse:
+    return quotation_service.get_supplier_quotation(db, current_user, quotation_id)

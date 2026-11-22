@@ -1215,7 +1215,12 @@ def calculate_bulk_price(
 
 def list_public_suppliers(db: Session) -> list[PublicSupplierSummary]:
     suppliers = list(
-        db.scalars(select(SupplierProfile).order_by(SupplierProfile.company_name.asc())).all()
+        db.scalars(
+            select(SupplierProfile)
+            .join(User, User.id == SupplierProfile.user_id)
+            .where(User.is_active.is_(True))
+            .order_by(SupplierProfile.company_name.asc())
+        ).all()
     )
     visible_subq = _buyer_visible_products_query().subquery()
     active_counts_rows = db.execute(

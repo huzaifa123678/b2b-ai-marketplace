@@ -14,6 +14,7 @@ export interface RFQCreatePayload {
   delivery_city?: string | null;
   delivery_address?: string | null;
   required_delivery_date?: string | null;
+  invited_supplier_ids?: string[] | null;
 }
 
 export interface RFQStatusActionPayload {
@@ -29,6 +30,9 @@ export interface RFQDetail {
   supplier_id: string;
   supplier_company_name: string;
   supplier_city: string | null;
+  eligible_supplier_ids?: string[];
+  can_decline?: boolean | null;
+  has_active_quotation?: boolean | null;
   product_id: string;
   product_name_snapshot: string;
   product_sku_snapshot: string | null;

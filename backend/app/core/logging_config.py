@@ -54,6 +54,7 @@ ALLOWED_STRUCTURED_LOG_FIELDS: frozenset[str] = frozenset(
         "client_ip",
         "retry_after_seconds",
         "rfq_id",
+        "quotation_id",
     }
 )
 
@@ -458,6 +459,7 @@ def configure_logging() -> None:
         "app.access",
         "app.auth",
         "app.rfq",
+        "app.quotation",
         "fastapi",
         "uvicorn",
         "uvicorn.error",

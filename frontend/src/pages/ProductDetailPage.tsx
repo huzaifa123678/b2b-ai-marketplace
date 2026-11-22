@@ -19,6 +19,7 @@ import { formatPkr } from "../lib/format";
 import type {
   PriceCalculationResponse,
   ProductDetail,
+  PublicSupplierSummary,
 } from "../types/marketplace";
 import type { RFQDetail } from "../types/rfq";
 
@@ -33,12 +34,18 @@ export function ProductDetailPage() {
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [calculating, setCalculating] = useState(false);
 
-  // Stage 3A RFQ Form state (BUYER only)
+  // Stage 3A/3B RFQ Form state (BUYER only)
   const [rfqQuantity, setRfqQuantity] = useState("1");
   const [rfqTargetPrice, setRfqTargetPrice] = useState("");
   const [rfqDeliveryCity, setRfqDeliveryCity] = useState("");
   const [rfqDeliveryDate, setRfqDeliveryDate] = useState("");
   const [rfqRequirements, setRfqRequirements] = useState("");
+  const [availableSuppliers, setAvailableSuppliers] = useState<
+    PublicSupplierSummary[]
+  >([]);
+  const [selectedInvitedSupplierIds, setSelectedInvitedSupplierIds] = useState<
+    string[]
+  >([]);
   const [rfqSubmitting, setRfqSubmitting] = useState(false);
   const [rfqError, setRfqError] = useState<string | null>(null);
   const [createdRfq, setCreatedRfq] = useState<RFQDetail | null>(null);
@@ -114,7 +121,38 @@ export function ProductDetailPage() {
     };
   }, [product, quantityInput]);
 
+  useEffect(() => {
+    if (user?.role !== "BUYER") return;
+    let active = true;
+    api
+      .getMarketplaceSuppliers()
+      .then((list) => {
+        if (active && Array.isArray(list)) {
+          setAvailableSuppliers(list);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: primary supplier remains eligible even if directory fails to load
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.role]);
+
   const MAX_RFQ_QUANTITY = 10_000_000;
+  const MAX_INVITED_SUPPLIERS = 20;
+
+  const additionalInviteSuppliers = product
+    ? availableSuppliers.filter((s) => s.id !== product.supplier_id)
+    : [];
+
+  const toggleInvitedSupplier = (supplierId: string) => {
+    setSelectedInvitedSupplierIds((prev) =>
+      prev.includes(supplierId)
+        ? prev.filter((id) => id !== supplierId)
+        : [...prev, supplierId]
+    );
+  };
 
   const handleRfqSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -142,23 +180,40 @@ export function ProductDetailPage() {
       );
       return;
     }
+    if (selectedInvitedSupplierIds.length > MAX_INVITED_SUPPLIERS) {
+      setRfqError(
+        `You can invite at most ${MAX_INVITED_SUPPLIERS} additional suppliers when creating an RFQ.`
+      );
+      return;
+    }
 
     setRfqSubmitting(true);
     setRfqError(null);
     setCreatedRfq(null);
+    const rawTargetPrice = rfqTargetPrice.trim();
+    const normalizedTargetPrice = rawTargetPrice
+      ? rawTargetPrice.startsWith(".")
+        ? `0${rawTargetPrice}`
+        : rawTargetPrice
+      : null;
     try {
-      const rfq = await api.createBuyerRfq({
+      const payload = {
         product_id: product.id,
         requested_quantity: parsedQty,
-        target_unit_price_pkr: rfqTargetPrice.trim() || null,
+        target_unit_price_pkr: normalizedTargetPrice,
         delivery_city: rfqDeliveryCity.trim() || null,
         required_delivery_date: rfqDeliveryDate || null,
         requirements: rfqRequirements.trim(),
-      });
+        ...(selectedInvitedSupplierIds.length > 0
+          ? { invited_supplier_ids: selectedInvitedSupplierIds }
+          : {}),
+      };
+      const rfq = await api.createBuyerRfq(payload);
       setCreatedRfq(rfq);
       setRfqRequirements("");
       setRfqTargetPrice("");
       setRfqDeliveryDate("");
+      setSelectedInvitedSupplierIds([]);
     } catch (err) {
       setRfqError(
         err instanceof ApiError
@@ -565,6 +620,54 @@ export function ProductDetailPage() {
                       className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                     />
                   </div>
+
+                  {additionalInviteSuppliers.length > 0 && (
+                    <fieldset className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                      <legend className="px-1 text-xs font-semibold text-slate-700">
+                        Invite Additional Suppliers for Competing Quotes (Optional)
+                      </legend>
+                      <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-500">
+                          {product.supplier.company_name} is automatically included. Select up to {MAX_INVITED_SUPPLIERS} other active suppliers.
+                        </span>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            selectedInvitedSupplierIds.length > MAX_INVITED_SUPPLIERS
+                              ? "text-rose-700"
+                              : "text-slate-600"
+                          }`}
+                        >
+                          {selectedInvitedSupplierIds.length} / {MAX_INVITED_SUPPLIERS}
+                        </span>
+                      </div>
+                      {selectedInvitedSupplierIds.length > MAX_INVITED_SUPPLIERS && (
+                        <p className="mb-2 text-[11px] font-medium text-rose-700">
+                          At most {MAX_INVITED_SUPPLIERS} additional suppliers can be invited per RFQ.
+                        </p>
+                      )}
+                      <div className="max-h-36 space-y-1.5 overflow-y-auto">
+                        {additionalInviteSuppliers.map((sup) => (
+                          <label
+                            key={sup.id}
+                            className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs text-slate-700 hover:bg-white"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedInvitedSupplierIds.includes(sup.id)}
+                              onChange={() => toggleInvitedSupplier(sup.id)}
+                              className="h-3.5 w-3.5 rounded border-slate-300 text-brand-700"
+                            />
+                            <span className="font-medium text-slate-900">
+                              {sup.company_name}
+                            </span>
+                            {sup.city && (
+                              <span className="text-slate-500">({sup.city})</span>
+                            )}
+                          </label>
+                        ))}
+                      </div>
+                    </fieldset>
+                  )}
 
                   <button
                     type="submit"
