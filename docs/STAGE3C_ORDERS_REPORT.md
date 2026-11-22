@@ -100,20 +100,28 @@
 
 ---
 
-## 5. Verification Summary
+## 5. Fix Round 4 — Unconditional Pre-DDL Isolation Guard on No-Archive Upgrade Path
 
-- **Fix Round 3 TDD Red Phase (Before Fixes):**
-  - `pytest tests/test_stage3c_fix_round2_independent.py` → `2 failed, 0 passed` (reproduced acceptance of orphaned `reserved_quantity=10` on unrelated inventory record and `LockNotAvailable` timeout under `REPEATABLE READ` before isolation guard).
-- **Stage 3C Backend Suites:** `34/34 PASSED` (`14/14` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py` + `8/8` unchanged in `test_stage3c_fix_round1_independent.py` + `2/2` unchanged in `test_stage3c_fix_round2_independent.py`).
-- **Full Backend Regression (`pytest`):** `184/184 PASSED` across 23 test files.
-- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + `READ COMMITTED` / `REPEATABLE READ` / `SERIALIZABLE`, online/offline, and non-public schema checks passing.
+- **P2 — No-Archive Migration Isolation Safety ([0009_stage3c_orders.py](file:///c:/Users/Huzai/OneDrive/Desktop/b2b-ai-marketplace/backend/alembic/versions/0009_stage3c_orders.py)):**
+  - **Root Cause:** The pre-DDL `READ COMMITTED` guard in `upgrade()` previously gated on `to_regclass(v_archive) IS NOT NULL`. On a fresh/no-archive `0008 → 0009` upgrade under `REPEATABLE READ` or `SERIALIZABLE`, a snapshot frozen before locking `inventory_records` could miss a concurrent inventory writer committing an orphaned `reserved_quantity > 0`.
+  - **Fix:** Made the pre-DDL `READ COMMITTED` check (`current_setting('transaction_isolation') <> 'read committed'`) unconditional at the very beginning of `upgrade()` (before any DDL, lock, or snapshot-producing query) so BOTH archive and no-archive upgrade paths reject `REPEATABLE READ` and `SERIALIZABLE` immediately and atomically in online and offline `--sql` execution.
+
+---
+
+## 6. Verification Summary
+
+- **Fix Round 4 TDD Red Phase (Before Fix):**
+  - `pytest tests/test_stage3c_fix_round3_independent.py` → `2 passed` (`READ COMMITTED` online/offline), `4 failed` (`REPEATABLE READ` & `SERIALIZABLE` online/offline committed `0009` with concurrent orphaned `reserved_quantity=10`).
+- **Stage 3C Backend Suites:** `41/41 PASSED` (`15/15` in `test_stage3c_orders.py` + `10/10` unchanged in `test_stage3c_independent_review.py` + `8/8` unchanged in `test_stage3c_fix_round1_independent.py` + `2/2` unchanged in `test_stage3c_fix_round2_independent.py` + `6/6` unchanged in `test_stage3c_fix_round3_independent.py`).
+- **Full Backend Regression (`pytest`):** `191/191 PASSED` across 24 test files.
+- **Alembic Isolated Test DB Round-Trip:** `upgrade head → downgrade base → upgrade head → current` → `0009_stage3c_orders (head)` + `READ COMMITTED` / `REPEATABLE READ` / `SERIALIZABLE`, archive & no-archive, online & offline, and non-public schema checks passing.
 - **Frontend Vitest (`npm test -- --run`):** `13 test files, 72/72 PASSED`.
 - **Frontend Build (`npm run build`):** `tsc -b && vite build` succeeded with 0 errors.
 - **Full Playwright Chrome E2E (`7/7 PASSED`):** All Stages 1, 2, 3A, 3B, and `stage3c_orders.spec.ts` passed against live FastAPI + PostgreSQL + Vite with verified zero-query / zero-secret Uvicorn logs.
 
 ---
 
-## 6. Known Pre-Existing Risk (Tracked & Open)
+## 7. Known Pre-Existing Risk (Tracked & Open)
 
 - **Stage 3B Migration 0008 Concurrency P2 Defect — GitHub Issue `#3`:**
   - Link: `https://github.com/huzaifa123678/b2b-ai-marketplace/issues/3`
@@ -122,7 +130,7 @@
 
 ---
 
-## 7. Scope Boundaries Respected
+## 8. Scope Boundaries Respected
 
 - No PR created or merged into `main`.
 - No Stage 3D (shipment tracking), payment gateway, or AI features added.

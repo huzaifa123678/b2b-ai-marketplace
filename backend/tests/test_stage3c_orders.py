@@ -1143,3 +1143,50 @@ def test_migration_0009_non_public_schema_round_trip_and_public_isolation(
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
             conn.execute(text("DROP TABLE IF EXISTS public.orders_0009_archive"))
         admin_engine.dispose()
+
+
+def test_migration_0009_no_archive_upgrade_rejects_unsafe_isolation_before_ddl(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No-archive 0008 -> 0009 upgrade rejects REPEATABLE READ and SERIALIZABLE before CREATE TABLE DDL."""
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import connect
+    from sqlalchemy import make_url, text
+    from sqlalchemy.exc import DBAPIError
+    from tests.conftest import TEST_DB_URL
+
+    sup_headers, _ = _register_supplier(client, "s3c.noarc.sup@example.com")
+    _create_product(client, sup_headers, available_quantity=100)
+    db_session.commit()
+    db_session.close()
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    url = make_url(TEST_DB_URL)
+    dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+    monkeypatch.setenv("DATABASE_URL", TEST_DB_URL)
+    command.downgrade(cfg, "0008_stage3b_multi_supplier")
+    try:
+        assert db_session.scalar(text("SELECT to_regclass('orders_0009_archive')")) is None
+        existing_opts = url.query.get("options", "")
+        for iso in (r"repeatable\ read", "serializable"):
+            unsafe_url = url.update_query_dict({
+                "options": f"{existing_opts} -cdefault_transaction_isolation={iso} -clock_timeout=1000"
+            }).render_as_string(hide_password=False)
+            with connect(dsn) as holder, monkeypatch.context() as mp:
+                holder.execute("LOCK TABLE quotations IN ACCESS EXCLUSIVE MODE")
+                mp.setenv("DATABASE_URL", unsafe_url)
+                with pytest.raises(DBAPIError) as exc_info:
+                    command.upgrade(cfg, "head")
+            assert "requires READ COMMITTED" in str(exc_info.value.orig)
+            assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0008_stage3b_multi_supplier"
+            assert db_session.scalar(text("SELECT to_regclass('orders')")) is None
+    finally:
+        db_session.rollback()
+        monkeypatch.setenv("DATABASE_URL", TEST_DB_URL)
+        command.upgrade(cfg, "head")

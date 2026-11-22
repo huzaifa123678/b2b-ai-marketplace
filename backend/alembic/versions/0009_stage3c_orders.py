@@ -5,12 +5,13 @@ Revises: 0008_stage3b_multi_supplier
 Create Date: 2026-11-22 16:40:00
 
 Rollback & Restoration Policy (0009 <-> 0008):
-- Transaction Isolation Policy: Populated downgrade and archive restoration require
-  PostgreSQL `READ COMMITTED` transaction isolation (`current_setting('transaction_isolation') = 'read committed'`).
-  Under `REPEATABLE READ` or `SERIALIZABLE`, a transaction snapshot frozen before
-  acquiring `ACCESS EXCLUSIVE` table locks could omit concurrently committed orders
-  prior to `DROP TABLE orders`. Unsupported isolation levels are refused atomically
-  before modifying any data or schema (without changing isolation mid-transaction).
+- Transaction Isolation Policy: BOTH `upgrade()` (archive and no-archive paths) and
+  `downgrade()` require PostgreSQL `READ COMMITTED` transaction isolation
+  (`current_setting('transaction_isolation') = 'read committed'`), enforced BEFORE any
+  DDL, lock, or snapshot-producing query (without changing isolation mid-transaction).
+  Under `REPEATABLE READ` or `SERIALIZABLE`, a snapshot frozen before acquiring table
+  locks could miss concurrently committed inventory or order writes. Unsupported
+  isolation levels are refused immediately and atomically.
 - Downgrade acquires `LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE`
   so no concurrent order placement or cancellation can race during rollback.
 - Strict aggregate reservation accounting validation runs BEFORE any inventory mutation:
@@ -44,18 +45,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # Enforce READ COMMITTED BEFORE any DDL (such as CREATE TABLE orders acquiring FK locks)
-    # whenever an orders_0009_archive exists in the active schema.
+    # Enforce READ COMMITTED BEFORE any DDL, lock, or snapshot-producing query on BOTH
+    # archive and no-archive upgrade paths so concurrent inventory writes cannot be missed.
     op.execute(
         """
         DO $stage3c_up_iso$
-        DECLARE
-            v_schema TEXT := current_schema();
-            v_archive TEXT := format('%I.orders_0009_archive', v_schema);
         BEGIN
-            IF to_regclass(v_archive) IS NOT NULL
-               AND current_setting('transaction_isolation') <> 'read committed' THEN
-                RAISE EXCEPTION 'Migration 0009_stage3c_orders archive restoration requires READ COMMITTED transaction isolation (current: %).',
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'Migration 0009_stage3c_orders requires READ COMMITTED transaction isolation (current: %) so inventory baseline checks and archive restoration observe all committed writes after acquiring locks.',
                     current_setting('transaction_isolation');
             END IF;
         END
@@ -169,11 +166,6 @@ def upgrade() -> None:
             v_bad_count BIGINT;
         BEGIN
             IF to_regclass(v_archive) IS NOT NULL THEN
-                IF current_setting('transaction_isolation') <> 'read committed' THEN
-                    RAISE EXCEPTION 'Migration 0009_stage3c_orders archive restoration requires READ COMMITTED transaction isolation (current: %).',
-                        current_setting('transaction_isolation');
-                END IF;
-
                 EXECUTE format(
                     'LOCK TABLE %I.orders, %I.inventory_records, %s IN ACCESS EXCLUSIVE MODE',
                     v_schema, v_schema, v_archive
