@@ -123,6 +123,8 @@ class QuotationDetailResponse(BaseModel):
     decision_reason: str | None
     accepted_at: datetime | None
     rejected_at: datetime | None
+    order_id: UUID | None = None
+    order_number: str | None = None
     created_at: datetime
     updated_at: datetime
 

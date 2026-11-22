@@ -91,6 +91,12 @@ export function Navbar() {
                     >
                       Quotations
                     </Link>
+                    <Link
+                      to="/buyer/orders"
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Orders
+                    </Link>
                   </>
                 )}
                 {user.role === "SUPPLIER" && (
@@ -118,6 +124,12 @@ export function Navbar() {
                       className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
                     >
                       Quotations
+                    </Link>
+                    <Link
+                      to="/supplier/orders"
+                      className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Orders
                     </Link>
                   </>
                 )}
@@ -238,6 +250,13 @@ export function Navbar() {
                       >
                         Quotations
                       </Link>
+                      <Link
+                        to="/buyer/orders"
+                        onClick={() => setMobileOpen(false)}
+                        className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        My Orders
+                      </Link>
                     </>
                   )}
                   {user.role === "SUPPLIER" && (
@@ -269,6 +288,13 @@ export function Navbar() {
                         className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
                       >
                         Submitted Quotations
+                      </Link>
+                      <Link
+                        to="/supplier/orders"
+                        onClick={() => setMobileOpen(false)}
+                        className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        Received Orders
                       </Link>
                     </>
                   )}

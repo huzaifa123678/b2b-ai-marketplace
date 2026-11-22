@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
+  ArrowRight,
   Calendar,
   CheckCircle2,
   ChevronLeft,
@@ -8,6 +9,7 @@ import {
   Clock,
   FileText,
   Package,
+  ShoppingBag,
   Store,
   XCircle,
 } from "lucide-react";
@@ -30,6 +32,20 @@ const STATUS_FILTERS: Array<{ label: string; value: QuotationStatus | "ALL" }> =
 interface DecisionDraft {
   type: "accept" | "reject";
   reason: string;
+}
+
+interface OrderPlacementDraft {
+  delivery_city: string;
+  delivery_address: string;
+  buyer_notes: string;
+  idempotencyKey: string;
+}
+
+function createOrderIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `ord-${crypto.randomUUID()}`;
+  }
+  return `ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function quotationBadgeClass(status: QuotationStatus, isExpired: boolean): string {
@@ -73,7 +89,9 @@ export function BuyerQuotationsPage() {
 
   // Per-quotation isolated drafts, submission states, and conflict invalidation guards
   const [draftActions, setDraftActions] = useState<Record<string, DecisionDraft>>({});
+  const [orderDrafts, setOrderDrafts] = useState<Record<string, OrderPlacementDraft>>({});
   const [submittingIds, setSubmittingIds] = useState<Record<string, boolean>>({});
+  const [placingOrderIds, setPlacingOrderIds] = useState<Record<string, boolean>>({});
   const [staleConflictIds, setStaleConflictIds] = useState<Record<string, boolean>>({});
 
   const requestSeqRef = useRef(0);
@@ -287,6 +305,73 @@ export function BuyerQuotationsPage() {
     }
   };
 
+  const handleConfirmPlaceOrder = async (quotationId: string) => {
+    const draft = orderDrafts[quotationId];
+    if (!draft) return;
+
+    setPlacingOrderIds((prev) => ({ ...prev, [quotationId]: true }));
+    setError(null);
+    setFeedback(null);
+    try {
+      const created = await api.placeBuyerOrder(
+        quotationId,
+        {
+          delivery_city: draft.delivery_city.trim() || null,
+          delivery_address: draft.delivery_address.trim() || null,
+          buyer_notes: draft.buyer_notes.trim() || null,
+        },
+        draft.idempotencyKey
+      );
+      if (!mountedRef.current) {
+        return;
+      }
+      const reservationSummary =
+        created.reservation_status === "RESERVED"
+          ? `${created.reserved_quantity} ${created.unit_of_measure_snapshot}(s) atomically reserved.`
+          : "External supplier fulfillment recorded.";
+      setFeedback(
+        `Order ${created.order_number} confirmed for ${formatPkr(created.total_price_pkr)}. ${reservationSummary}`
+      );
+      setOrderDrafts((prev) => {
+        const next = { ...prev };
+        delete next[quotationId];
+        return next;
+      });
+      await loadQuotations(
+        statusFilterRef.current,
+        pageRef.current,
+        rfqFilterRef.current,
+        { silent: true }
+      );
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to place bulk order."
+      );
+      if (err instanceof ApiError && err.status === 409) {
+        setStaleConflictIds((prev) => ({ ...prev, [quotationId]: true }));
+        await loadQuotations(
+          statusFilterRef.current,
+          pageRef.current,
+          rfqFilterRef.current,
+          { preserveError: true, silent: true }
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPlacingOrderIds((prev) => {
+          const next = { ...prev };
+          delete next[quotationId];
+          return next;
+        });
+      }
+    }
+  };
+
   return (
     <DashboardLayout
       title="Received Quotations & Offer Comparison"
@@ -352,6 +437,13 @@ export function BuyerQuotationsPage() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
           >
             View My RFQs
+          </Link>
+          <Link
+            to="/buyer/orders"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800"
+          >
+            <ShoppingBag className="h-4 w-4" />
+            My Orders
           </Link>
         </div>
       </div>
@@ -486,7 +578,9 @@ export function BuyerQuotationsPage() {
           <div className="space-y-4">
             {quotations.map((q) => {
               const draft = draftActions[q.id];
+              const orderDraft = orderDrafts[q.id];
               const isSubmitting = Boolean(submittingIds[q.id]);
+              const isPlacingOrder = Boolean(placingOrderIds[q.id]);
               const isConflictStale = Boolean(staleConflictIds[q.id]);
               const actionsDisabled = isSubmitting || isConflictStale;
 
@@ -563,10 +657,181 @@ export function BuyerQuotationsPage() {
                       </p>
                     )}
                     {q.status === "ACCEPTED" && (
-                      <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
-                        Accepted Agreement Snapshot locked at{" "}
-                        {formatPkr(q.total_price_pkr)} ({q.delivery_lead_time_days}{" "}
-                        day lead time) — ready for Stage 3C order placement.
+                      <div className="space-y-3">
+                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
+                          Accepted Agreement Snapshot locked at{" "}
+                          {formatPkr(q.total_price_pkr)} ({q.delivery_lead_time_days}{" "}
+                          day lead time) — ready for Stage 3C order placement.
+                        </div>
+
+                        {q.order_id && q.order_number ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-200 bg-brand-50/70 px-3.5 py-2.5 text-xs">
+                            <span className="font-semibold text-brand-900">
+                              Order Placed:{" "}
+                              <span className="font-mono font-bold">
+                                {q.order_number}
+                              </span>
+                            </span>
+                            <Link
+                              to="/buyer/orders"
+                              className="inline-flex items-center gap-1 font-semibold text-brand-700 hover:underline"
+                            >
+                              View Order
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </Link>
+                          </div>
+                        ) : orderDraft ? (
+                          <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+                            <div>
+                              <h4 className="text-xs font-bold uppercase tracking-wide text-slate-800">
+                                Confirm Bulk Order Placement
+                              </h4>
+                              <p className="mt-1 text-xs text-slate-600">
+                                Frozen terms: <strong>{q.quoted_quantity} {q.unit_of_measure_snapshot}(s)</strong> at{" "}
+                                <strong>{formatPkr(q.unit_price_pkr)}</strong> each (Total:{" "}
+                                <strong>{formatPkr(q.total_price_pkr)}</strong>). Available catalog stock will be atomically reserved upon confirmation.
+                              </p>
+                            </div>
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <div>
+                                <label
+                                  htmlFor={`order-city-${q.id}`}
+                                  className="block text-xs font-semibold text-slate-700"
+                                >
+                                  Delivery City (Optional)
+                                </label>
+                                <input
+                                  id={`order-city-${q.id}`}
+                                  type="text"
+                                  value={orderDraft.delivery_city}
+                                  onChange={(e) =>
+                                    setOrderDrafts((prev) => {
+                                      const cur = prev[q.id];
+                                      if (!cur) return prev;
+                                      return {
+                                        ...prev,
+                                        [q.id]: {
+                                          ...cur,
+                                          delivery_city: e.target.value,
+                                          idempotencyKey: createOrderIdempotencyKey(),
+                                        },
+                                      };
+                                    })
+                                  }
+                                  placeholder="Defaults to RFQ delivery city"
+                                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                                />
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`order-address-${q.id}`}
+                                  className="block text-xs font-semibold text-slate-700"
+                                >
+                                  Delivery Address (Optional)
+                                </label>
+                                <input
+                                  id={`order-address-${q.id}`}
+                                  type="text"
+                                  value={orderDraft.delivery_address}
+                                  onChange={(e) =>
+                                    setOrderDrafts((prev) => {
+                                      const cur = prev[q.id];
+                                      if (!cur) return prev;
+                                      return {
+                                        ...prev,
+                                        [q.id]: {
+                                          ...cur,
+                                          delivery_address: e.target.value,
+                                          idempotencyKey: createOrderIdempotencyKey(),
+                                        },
+                                      };
+                                    })
+                                  }
+                                  placeholder="Defaults to RFQ delivery address"
+                                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <label
+                                htmlFor={`order-notes-${q.id}`}
+                                className="block text-xs font-semibold text-slate-700"
+                              >
+                                Buyer Order Notes (Optional)
+                              </label>
+                              <input
+                                id={`order-notes-${q.id}`}
+                                type="text"
+                                value={orderDraft.buyer_notes}
+                                onChange={(e) =>
+                                  setOrderDrafts((prev) => {
+                                    const cur = prev[q.id];
+                                    if (!cur) return prev;
+                                    return {
+                                      ...prev,
+                                      [q.id]: {
+                                        ...cur,
+                                        buyer_notes: e.target.value,
+                                        idempotencyKey: createOrderIdempotencyKey(),
+                                      },
+                                    };
+                                  })
+                                }
+                                placeholder="e.g., Receiving dock open 9 AM - 5 PM"
+                                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                              />
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={isPlacingOrder || isConflictStale}
+                                onClick={() => void handleConfirmPlaceOrder(q.id)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <ShoppingBag className="h-3.5 w-3.5" />
+                                {isPlacingOrder
+                                  ? "Placing Order..."
+                                  : "Confirm & Place Order"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isPlacingOrder}
+                                onClick={() =>
+                                  setOrderDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[q.id];
+                                    return next;
+                                  })
+                                }
+                                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                              >
+                                Back
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <button
+                              type="button"
+                              disabled={isPlacingOrder || isConflictStale}
+                              onClick={() =>
+                                setOrderDrafts((prev) => ({
+                                  ...prev,
+                                  [q.id]: {
+                                    delivery_city: "",
+                                    delivery_address: "",
+                                    buyer_notes: "",
+                                    idempotencyKey: createOrderIdempotencyKey(),
+                                  },
+                                }))
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <ShoppingBag className="h-3.5 w-3.5" />
+                              Place Bulk Order
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                     {q.decision_reason && (

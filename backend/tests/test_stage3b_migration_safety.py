@@ -174,7 +174,7 @@ def test_0008_round_trip_in_non_public_schema_preserves_invitations_and_isolates
     try:
         # 1) Bring isolated non-public schema up to head (using review_schema,public so btree_gist in public resolves on 0004)
         bootstrap_cfg = _make_alembic_config(monkeypatch, bootstrap_url)
-        command.upgrade(bootstrap_cfg, "head")
+        command.upgrade(bootstrap_cfg, "0008_stage3b_multi_supplier")
 
         # 2) Populate review_schema via live API endpoints scoped strictly to review_schema
         app.dependency_overrides[get_db] = _override_schema_db
@@ -394,7 +394,7 @@ def test_0008_offline_sql_executes_and_aborts_atomically_on_duplicate_accepted(
     original_overrides = dict(app.dependency_overrides)
     try:
         bootstrap_cfg = _make_alembic_config(monkeypatch, bootstrap_url)
-        command.upgrade(bootstrap_cfg, "head")
+        command.upgrade(bootstrap_cfg, "0008_stage3b_multi_supplier")
 
         # Populate schema with primary + quoted invitee + unquoted invitee
         app.dependency_overrides[get_db] = _override_schema_db

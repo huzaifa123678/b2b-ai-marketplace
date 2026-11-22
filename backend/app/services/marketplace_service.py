@@ -663,7 +663,9 @@ def update_supplier_product(
 
     if inventory_fields:
         inv = db.scalar(
-            select(InventoryRecord).where(InventoryRecord.product_id == product.id)
+            select(InventoryRecord)
+            .where(InventoryRecord.product_id == product.id)
+            .with_for_update()
         )
         if inv is None:
             db.add(
@@ -680,7 +682,14 @@ def update_supplier_product(
             )
         else:
             if inventory_fields.get("available_quantity") is not None:
-                inv.available_quantity = inventory_fields["available_quantity"]
+                new_available = inventory_fields["available_quantity"]
+                if new_available + inv.reserved_quantity > 100_000_000:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Available quantity plus reserved stock would exceed supported inventory capacity.",
+                    )
+                inv.available_quantity = new_available
             if inventory_fields.get("low_stock_threshold") is not None:
                 inv.low_stock_threshold = inventory_fields["low_stock_threshold"]
 
@@ -793,7 +802,11 @@ def update_product_inventory(
     supplier = _get_supplier_profile_or_404(db, current_user)
     product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
 
-    inv = db.scalar(select(InventoryRecord).where(InventoryRecord.product_id == product.id))
+    inv = db.scalar(
+        select(InventoryRecord)
+        .where(InventoryRecord.product_id == product.id)
+        .with_for_update()
+    )
     if inv is None:
         db.add(
             InventoryRecord(
@@ -804,6 +817,12 @@ def update_product_inventory(
             )
         )
     else:
+        if payload.available_quantity + inv.reserved_quantity > 100_000_000:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Available quantity plus reserved stock would exceed supported inventory capacity.",
+            )
         inv.available_quantity = payload.available_quantity
         if payload.low_stock_threshold is not None:
             inv.low_stock_threshold = payload.low_stock_threshold

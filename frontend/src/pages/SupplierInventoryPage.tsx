@@ -179,6 +179,7 @@ export function SupplierInventoryPage() {
                     <th className="px-5 py-3">Base Price</th>
                     <th className="px-5 py-3">Status</th>
                     <th className="px-5 py-3">Available Qty</th>
+                    <th className="px-5 py-3">Reserved Qty</th>
                     <th className="px-5 py-3">Low-Stock Threshold</th>
                     <th className="px-5 py-3 text-right">Update</th>
                   </tr>
@@ -187,7 +188,7 @@ export function SupplierInventoryPage() {
                   {data.items.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={6}
+                        colSpan={7}
                         className="px-5 py-8 text-center text-slate-500"
                       >
                         No inventory items match this filter.
@@ -243,6 +244,18 @@ export function SupplierInventoryPage() {
                               }
                               className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
                             />
+                          </td>
+                          <td className="px-5 py-4">
+                            <span
+                              data-testid={`reserved-qty-${item.product_id}`}
+                              className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                                item.reserved_quantity > 0
+                                  ? "bg-sky-100 text-sky-800"
+                                  : "bg-slate-100 text-slate-600"
+                              }`}
+                            >
+                              {item.reserved_quantity} reserved
+                            </span>
                           </td>
                           <td className="px-5 py-4">
                             <input

@@ -1,0 +1,697 @@
+"""Stage 3C TDD test suite: bulk orders, atomic inventory reservation, idempotency, cancellation, concurrency & schema."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from decimal import Decimal
+from io import StringIO
+import logging
+from pathlib import Path
+import threading
+from uuid import UUID, uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.main import app
+from tests.conftest import TestingSessionLocal
+from tests.test_stage3a_rfq import (
+    _create_admin,
+    _create_product,
+    _register_buyer,
+    _register_supplier,
+)
+from tests.test_stage3b_quotations import _create_open_rfq
+
+
+def _create_accepted_quotation(
+    client: TestClient,
+    supplier_headers: dict[str, str],
+    buyer_headers: dict[str, str],
+    product_id: str,
+    *,
+    quantity: int = 25,
+    unit_price: str = "1234.56",
+    lead_days: int = 7,
+) -> tuple[dict, dict]:
+    rfq = _create_open_rfq(client, buyer_headers, product_id, requested_quantity=quantity)
+    q_res = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=supplier_headers,
+        json={
+            "quoted_quantity": quantity,
+            "unit_price_pkr": unit_price,
+            "delivery_lead_time_days": lead_days,
+        },
+    )
+    assert q_res.status_code == 201, q_res.text
+    quote = q_res.json()
+    acc_res = client.post(
+        f"/api/v1/buyer/quotations/{quote['id']}/accept",
+        headers=buyer_headers,
+        json={"reason": "Accepted for Stage 3C bulk order."},
+    )
+    assert acc_res.status_code == 200, acc_res.text
+    return rfq, acc_res.json()
+
+
+def test_buyer_places_order_from_accepted_quotation_reserves_stock_and_preserves_immutable_snapshot(
+    client: TestClient,
+) -> None:
+    sup_headers, supplier_id = _register_supplier(client, "s3c.flow.sup@example.com", "Indus Industrial")
+    buy_headers, buyer_id = _register_buyer(client, "s3c.flow.buy@example.com", "Ravi Retail")
+    product = _create_product(
+        client,
+        sup_headers,
+        name="Industrial Switch 24P",
+        sku="S3C-SW-24P",
+        available_quantity=100,
+    )
+    rfq, accepted = _create_accepted_quotation(
+        client, sup_headers, buy_headers, product["id"], quantity=33, unit_price="1234.56", lead_days=6
+    )
+
+    order_res = client.post(
+        f"/api/v1/buyer/quotations/{accepted['id']}/orders",
+        headers=buy_headers,
+        json={
+            "delivery_city": "Lahore",
+            "delivery_address": "Plot 42, Sundar Industrial Estate",
+            "buyer_notes": "Deliver during weekday business hours.",
+        },
+    )
+    assert order_res.status_code == 201, order_res.text
+    order = order_res.json()
+
+    assert order["order_number"].startswith("ORD-")
+    assert order["status"] == "CONFIRMED"
+    assert order["reservation_status"] == "RESERVED"
+    assert order["quotation_id"] == accepted["id"]
+    assert order["quotation_number"] == accepted["quotation_number"]
+    assert order["rfq_id"] == rfq["id"]
+    assert order["rfq_number"] == rfq["rfq_number"]
+    assert order["buyer_id"] == buyer_id
+    assert order["supplier_id"] == supplier_id
+    assert order["product_id"] == product["id"]
+    assert order["product_name_snapshot"] == "Industrial Switch 24P"
+    assert order["product_sku_snapshot"] == "S3C-SW-24P"
+    assert order["ordered_quantity"] == 33
+    assert order["reserved_quantity"] == 33
+    assert order["unit_price_pkr"] == "1234.56"
+    assert order["total_price_pkr"] == "40740.48"
+    assert order["currency"] == "PKR"
+    assert order["delivery_lead_time_days"] == 6
+    assert order["delivery_city"] == "Lahore"
+    assert order["delivery_address"] == "Plot 42, Sundar Industrial Estate"
+    assert order["buyer_notes"] == "Deliver during weekday business hours."
+    assert order["confirmed_at"] is not None
+    assert order["reserved_at"] is not None
+    assert order["cancelled_at"] is None
+
+    # Inventory updated atomically: 100 -> 67 available, 33 reserved
+    prod_after = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()
+    assert prod_after["inventory"]["available_quantity"] == 67
+    assert prod_after["inventory"]["reserved_quantity"] == 33
+
+    inv_dash = client.get("/api/v1/supplier/inventory", headers=sup_headers).json()
+    inv_row = next(item for item in inv_dash["items"] if item["product_id"] == product["id"])
+    assert inv_row["available_quantity"] == 67
+    assert inv_row["reserved_quantity"] == 33
+
+    # Accepted quotation exposes linked order_id and order_number
+    q_after = client.get(f"/api/v1/buyer/quotations/{accepted['id']}", headers=buy_headers).json()
+    assert q_after["order_id"] == order["id"]
+    assert q_after["order_number"] == order["order_number"]
+
+    # Mutating product price & name later never alters frozen order snapshot
+    edit_res = client.put(
+        f"/api/v1/supplier/products/{product['id']}",
+        headers=sup_headers,
+        json={"name": "Renamed Switch", "base_price_pkr": "99999.00"},
+    )
+    assert edit_res.status_code == 200
+    reloaded = client.get(f"/api/v1/buyer/orders/{order['id']}", headers=buy_headers).json()
+    assert reloaded["product_name_snapshot"] == "Industrial Switch 24P"
+    assert reloaded["unit_price_pkr"] == "1234.56"
+    assert reloaded["total_price_pkr"] == "40740.48"
+
+    # Supplier and buyer lists both include the order
+    sup_list = client.get("/api/v1/supplier/orders", headers=sup_headers).json()
+    assert sup_list["total"] == 1
+    assert sup_list["items"][0]["id"] == order["id"]
+    sup_detail = client.get(f"/api/v1/supplier/orders/{order['id']}", headers=sup_headers)
+    assert sup_detail.status_code == 200
+    assert sup_detail.json()["order_number"] == order["order_number"]
+
+    buy_list = client.get("/api/v1/buyer/orders", headers=buy_headers).json()
+    assert buy_list["total"] == 1
+    assert buy_list["items"][0]["id"] == order["id"]
+
+
+def test_order_validation_rejects_client_price_manipulation_nul_chars_and_non_accepted_quotations(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    sup_headers, _ = _register_supplier(client, "s3c.val.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.val.buy@example.com")
+    admin_headers = _create_admin(client, db_session)
+    product = _create_product(client, sup_headers, available_quantity=100)
+
+    # 1) Non-accepted PENDING quotation cannot become an order -> 409
+    rfq_pend = _create_open_rfq(client, buy_headers, product["id"], requested_quantity=20)
+    q_pend = client.post(
+        f"/api/v1/supplier/rfqs/{rfq_pend['id']}/quotations",
+        headers=sup_headers,
+        json={"quoted_quantity": 20, "unit_price_pkr": "1000.00", "delivery_lead_time_days": 5},
+    ).json()
+    assert client.post(f"/api/v1/buyer/quotations/{q_pend['id']}/orders", headers=buy_headers).status_code == 409
+
+    # Reject it -> REJECTED quotation cannot become an order -> 409
+    assert client.post(f"/api/v1/buyer/quotations/{q_pend['id']}/reject", headers=buy_headers).status_code == 200
+    assert client.post(f"/api/v1/buyer/quotations/{q_pend['id']}/orders", headers=buy_headers).status_code == 409
+
+    # 2) Accepted quotation rejects client-supplied price/quantity/total manipulation (422, extra="forbid")
+    _, accepted = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=20)
+    for tampered_payload in [
+        {"unit_price_pkr": "1.00"},
+        {"total_price_pkr": "1.00"},
+        {"ordered_quantity": 1},
+        {"reserved_quantity": 0},
+        {"supplier_id": str(uuid4())},
+        {"delivery_city": "Lahore\x00Bad"},
+        {"delivery_address": "Street\x00Bad"},
+        {"buyer_notes": "Notes\x00Bad"},
+    ]:
+        res = client.post(
+            f"/api/v1/buyer/quotations/{accepted['id']}/orders",
+            headers=buy_headers,
+            json=tampered_payload,
+        )
+        assert res.status_code == 422, f"Expected 422 for {tampered_payload}, got {res.status_code}: {res.text}"
+
+    # Invalid Idempotency-Key header (control char / too long) -> 422
+    assert (
+        client.post(
+            f"/api/v1/buyer/quotations/{accepted['id']}/orders",
+            headers={**buy_headers, "Idempotency-Key": "x" * 129},
+        ).status_code
+        == 422
+    )
+
+    # Admin-suspended product cannot be ordered -> 409 and stock untouched
+    susp = client.patch(
+        f"/api/v1/admin/products/{product['id']}/status",
+        headers=admin_headers,
+        json={"is_suspended": True, "reason": "Compliance review"},
+    )
+    assert susp.status_code == 200
+    assert client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_headers).status_code == 409
+
+    inv_after = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert inv_after["available_quantity"] == 100
+    assert inv_after["reserved_quantity"] == 0
+
+
+def test_order_insufficient_stock_rolls_back_atomically_and_supplier_cannot_bypass_reserved_stock(
+    client: TestClient,
+) -> None:
+    sup_headers, _ = _register_supplier(client, "s3c.inv.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.inv.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=20)
+    _, accepted = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=25)
+
+    # Insufficient stock -> 409, zero orders created, stock unchanged
+    fail_res = client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_headers)
+    assert fail_res.status_code == 409
+    assert "insufficient" in fail_res.json()["detail"].lower()
+    assert client.get("/api/v1/buyer/orders", headers=buy_headers).json()["total"] == 0
+    inv = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv["available_quantity"], inv["reserved_quantity"]) == (20, 0)
+
+    # Restock to 50 -> order succeeds reserving 25 units
+    assert (
+        client.put(
+            f"/api/v1/supplier/products/{product['id']}/inventory",
+            headers=sup_headers,
+            json={"available_quantity": 50},
+        ).status_code
+        == 200
+    )
+    ok_res = client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_headers)
+    assert ok_res.status_code == 201
+    inv2 = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv2["available_quantity"], inv2["reserved_quantity"]) == (25, 25)
+
+    # Supplier cannot directly edit reserved_quantity (422)
+    assert (
+        client.put(
+            f"/api/v1/supplier/products/{product['id']}/inventory",
+            headers=sup_headers,
+            json={"available_quantity": 25, "reserved_quantity": 0},
+        ).status_code
+        == 422
+    )
+
+    # Supplier reducing available_quantity to 0 leaves reserved_quantity completely intact
+    assert (
+        client.put(
+            f"/api/v1/supplier/products/{product['id']}/inventory",
+            headers=sup_headers,
+            json={"available_quantity": 0},
+        ).status_code
+        == 200
+    )
+    inv3 = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv3["available_quantity"], inv3["reserved_quantity"]) == (0, 25)
+
+
+def test_order_duplicate_prevention_and_safe_idempotent_retries(
+    client: TestClient,
+) -> None:
+    sup_headers, _ = _register_supplier(client, "s3c.idem.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.idem.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=100)
+    _, accepted1 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=25)
+    _, accepted2 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=10)
+
+    # First request with Idempotency-Key -> 201 Created, reserves 25 units
+    # Also verify CORS preflight explicitly allows Idempotency-Key for browser clients
+    preflight = client.options(
+        f"/api/v1/buyer/quotations/{accepted1['id']}/orders",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type,idempotency-key",
+        },
+    )
+    assert preflight.status_code == 200, preflight.text
+    assert "idempotency-key" in preflight.headers.get("access-control-allow-headers", "").lower()
+
+    first = client.post(
+        f"/api/v1/buyer/quotations/{accepted1['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "order-retry-key-001"},
+    )
+    assert first.status_code == 201, first.text
+    first_order = first.json()
+
+    # Identical retry with same Idempotency-Key -> 200 OK returning the SAME order, stock reserved ONCE
+    retry = client.post(
+        f"/api/v1/buyer/quotations/{accepted1['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "order-retry-key-001"},
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["id"] == first_order["id"]
+    assert retry.json()["order_number"] == first_order["order_number"]
+
+    # Reusing same Idempotency-Key on the SAME quotation with DIFFERENT delivery parameters -> 409 Conflict
+    payload_mismatch = client.post(
+        f"/api/v1/buyer/quotations/{accepted1['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "order-retry-key-001"},
+        json={"delivery_city": "Islamabad"},
+    )
+    assert payload_mismatch.status_code == 409
+
+    inv = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv["available_quantity"], inv["reserved_quantity"]) == (75, 25)
+
+    # Reusing same Idempotency-Key on a DIFFERENT quotation -> 409 Conflict
+    mismatch = client.post(
+        f"/api/v1/buyer/quotations/{accepted2['id']}/orders",
+        headers={**buy_headers, "Idempotency-Key": "order-retry-key-001"},
+    )
+    assert mismatch.status_code == 409
+
+    # Duplicate order on accepted1 without Idempotency-Key or with a new key -> 409 Conflict
+    assert client.post(f"/api/v1/buyer/quotations/{accepted1['id']}/orders", headers=buy_headers).status_code == 409
+    assert (
+        client.post(
+            f"/api/v1/buyer/quotations/{accepted1['id']}/orders",
+            headers={**buy_headers, "Idempotency-Key": "order-retry-key-999"},
+        ).status_code
+        == 409
+    )
+
+    assert client.get("/api/v1/buyer/orders", headers=buy_headers).json()["total"] == 1
+    inv_final = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv_final["available_quantity"], inv_final["reserved_quantity"]) == (75, 25)
+
+
+def test_order_rbac_cross_tenant_isolation_and_invited_supplier_non_catalog_order(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    sup_a, _ = _register_supplier(client, "s3c.rbac.sa@example.com", "Supplier A")
+    sup_b, sup_b_id = _register_supplier(client, "s3c.rbac.sb@example.com", "Supplier B")
+    buy_a, _ = _register_buyer(client, "s3c.rbac.ba@example.com", "Buyer A")
+    buy_b, _ = _register_buyer(client, "s3c.rbac.bb@example.com", "Buyer B")
+    admin_headers = _create_admin(client, db_session)
+
+    product = _create_product(client, sup_a, available_quantity=100)
+    _, accepted = _create_accepted_quotation(client, sup_a, buy_a, product["id"], quantity=20)
+
+    # Buyer B cannot place order from Buyer A's accepted quotation -> 403
+    assert client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_b).status_code == 403
+    # Supplier cannot call buyer place-order endpoint -> 403
+    assert client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=sup_a).status_code == 403
+
+    order = client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_a).json()
+    oid = order["id"]
+
+    # Buyer B cannot read, list, or cancel Buyer A's order
+    assert client.get("/api/v1/buyer/orders", headers=buy_b).json()["total"] == 0
+    assert client.get(f"/api/v1/buyer/orders/{oid}", headers=buy_b).status_code == 403
+    assert client.post(f"/api/v1/buyer/orders/{oid}/cancel", headers=buy_b).status_code == 403
+
+    # Supplier B cannot read, list, or cancel Supplier A's order
+    assert client.get("/api/v1/supplier/orders", headers=sup_b).json()["total"] == 0
+    assert client.get(f"/api/v1/supplier/orders/{oid}", headers=sup_b).status_code == 403
+    assert client.post(f"/api/v1/supplier/orders/{oid}/cancel", headers=sup_b).status_code == 403
+
+    # Non-admins cannot read /admin/orders; Admin can
+    assert client.get("/api/v1/admin/orders", headers=buy_a).status_code == 403
+    assert client.get("/api/v1/admin/orders", headers=sup_a).status_code == 403
+    admin_res = client.get("/api/v1/admin/orders", headers=admin_headers)
+    assert admin_res.status_code == 200
+    assert admin_res.json()["total"] == 1
+
+    # Invited competing supplier B wins a multi-supplier RFQ -> order does NOT touch Supplier A's inventory
+    rfq_multi = _create_open_rfq(client, buy_a, product["id"], requested_quantity=15)
+    assert (
+        client.post(
+            f"/api/v1/buyer/rfqs/{rfq_multi['id']}/invite-suppliers",
+            headers=buy_a,
+            json={"supplier_ids": [sup_b_id]},
+        ).status_code
+        == 200
+    )
+    q_b = client.post(
+        f"/api/v1/supplier/rfqs/{rfq_multi['id']}/quotations",
+        headers=sup_b,
+        json={"quoted_quantity": 15, "unit_price_pkr": "950.00", "delivery_lead_time_days": 4},
+    ).json()
+    assert client.post(f"/api/v1/buyer/quotations/{q_b['id']}/accept", headers=buy_a).status_code == 200
+
+    inv_before_b = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_a).json()["inventory"]
+    ord_b_res = client.post(f"/api/v1/buyer/quotations/{q_b['id']}/orders", headers=buy_a)
+    assert ord_b_res.status_code == 201, ord_b_res.text
+    ord_b = ord_b_res.json()
+    assert ord_b["supplier_id"] == sup_b_id
+    assert ord_b["reservation_status"] == "NOT_APPLICABLE"
+    assert ord_b["reserved_quantity"] == 0
+    inv_after_b = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_a).json()["inventory"]
+    assert inv_after_b == inv_before_b
+
+
+def test_order_cancellation_releases_reservation_once_and_prevents_double_release(
+    client: TestClient,
+) -> None:
+    sup_headers, _ = _register_supplier(client, "s3c.can.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.can.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=100)
+
+    # 1) Buyer cancels CONFIRMED order -> stock released once; re-cancel fails with 409
+    _, acc1 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=25)
+    ord1 = client.post(f"/api/v1/buyer/quotations/{acc1['id']}/orders", headers=buy_headers).json()
+    assert client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]["available_quantity"] == 75
+
+    cancel1 = client.post(
+        f"/api/v1/buyer/orders/{ord1['id']}/cancel",
+        headers=buy_headers,
+        json={"reason": "Buyer revised schedule"},
+    )
+    assert cancel1.status_code == 200, cancel1.text
+    c1 = cancel1.json()
+    assert c1["status"] == "CANCELLED"
+    assert c1["reservation_status"] == "RELEASED"
+    assert c1["cancelled_by_role"] == "BUYER"
+    assert c1["cancellation_reason"] == "Buyer revised schedule"
+    assert c1["cancelled_at"] is not None
+    assert c1["reservation_released_at"] is not None
+
+    inv1 = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv1["available_quantity"], inv1["reserved_quantity"]) == (100, 0)
+
+    # Second cancel by Buyer or Supplier -> 409 and stock NEVER double-released
+    assert client.post(f"/api/v1/buyer/orders/{ord1['id']}/cancel", headers=buy_headers).status_code == 409
+    assert client.post(f"/api/v1/supplier/orders/{ord1['id']}/cancel", headers=sup_headers).status_code == 409
+    inv_check = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv_check["available_quantity"], inv_check["reserved_quantity"]) == (100, 0)
+
+    # Cancelled order's quotation cannot spawn a duplicate order
+    assert client.post(f"/api/v1/buyer/quotations/{acc1['id']}/orders", headers=buy_headers).status_code == 409
+
+    # 2) Supplier cancels CONFIRMED order -> stock released once
+    _, acc2 = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=30)
+    ord2 = client.post(f"/api/v1/buyer/quotations/{acc2['id']}/orders", headers=buy_headers).json()
+    cancel2 = client.post(
+        f"/api/v1/supplier/orders/{ord2['id']}/cancel",
+        headers=sup_headers,
+        json={"reason": "Warehouse disruption"},
+    )
+    assert cancel2.status_code == 200
+    assert cancel2.json()["cancelled_by_role"] == "SUPPLIER"
+    assert cancel2.json()["reservation_status"] == "RELEASED"
+    inv2 = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv2["available_quantity"], inv2["reserved_quantity"]) == (100, 0)
+
+
+def test_concurrent_buyers_cannot_oversell_and_concurrent_duplicate_and_cancel_serialize() -> None:
+    """Real PostgreSQL concurrency tests: no overselling, no duplicate orders, no double reservation release."""
+
+    def _per_request_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _per_request_db
+    try:
+        with TestClient(app) as setup_client:
+            sup_headers, _ = _register_supplier(setup_client, "s3c.race.sup@example.com")
+            buy1, _ = _register_buyer(setup_client, "s3c.race.b1@example.com", "Buyer Race 1")
+            buy2, _ = _register_buyer(setup_client, "s3c.race.b2@example.com", "Buyer Race 2")
+
+            # Product with ONLY 30 units available; two buyers each accepted for 20 units (40 > 30)
+            product = _create_product(setup_client, sup_headers, available_quantity=30, sku="S3C-RACE-1")
+            _, acc1 = _create_accepted_quotation(setup_client, sup_headers, buy1, product["id"], quantity=20)
+            _, acc2 = _create_accepted_quotation(setup_client, sup_headers, buy2, product["id"], quantity=20)
+
+            # Second product for concurrent duplicate order & double-cancel races
+            product2 = _create_product(setup_client, sup_headers, available_quantity=50, sku="S3C-RACE-2")
+            _, acc_dup = _create_accepted_quotation(setup_client, sup_headers, buy1, product2["id"], quantity=15)
+
+        # A) Two buyers racing for limited stock (30 available, each wants 20) -> [201, 409]
+        b_oversell = threading.Barrier(2)
+
+        def _place(hdrs: dict[str, str], qid: str) -> int:
+            with TestClient(app) as c:
+                b_oversell.wait(timeout=5)
+                return c.post(f"/api/v1/buyer/quotations/{qid}/orders", headers=hdrs).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_place, buy1, acc1["id"])
+            f2 = pool.submit(_place, buy2, acc2["id"])
+            oversell_statuses = sorted([f1.result(timeout=15), f2.result(timeout=15)])
+
+        assert oversell_statuses == [201, 409], f"Expected [201, 409] for oversell race, got {oversell_statuses}"
+
+        with TestClient(app) as verify_client:
+            inv1 = verify_client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+            assert (inv1["available_quantity"], inv1["reserved_quantity"]) == (10, 20)
+
+        # B) Same buyer racing 2 duplicate requests for same accepted quotation -> [201, 409]
+        b_dup = threading.Barrier(2)
+
+        def _place_dup() -> tuple[int, str | None]:
+            with TestClient(app) as c:
+                b_dup.wait(timeout=5)
+                res = c.post(f"/api/v1/buyer/quotations/{acc_dup['id']}/orders", headers=buy1)
+                return res.status_code, (res.json().get("id") if res.status_code == 201 else None)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1 = pool.submit(_place_dup)
+            r2 = pool.submit(_place_dup)
+            dup_results = [r1.result(timeout=15), r2.result(timeout=15)]
+
+        assert sorted(r[0] for r in dup_results) == [201, 409]
+        order_id = next(r[1] for r in dup_results if r[1] is not None)
+
+        with TestClient(app) as verify_client:
+            inv2 = verify_client.get(f"/api/v1/supplier/products/{product2['id']}", headers=sup_headers).json()["inventory"]
+            assert (inv2["available_quantity"], inv2["reserved_quantity"]) == (35, 15)
+
+        # C) Buyer and Supplier simultaneously cancelling the same CONFIRMED order -> [200, 409], stock released ONCE
+        b_cancel = threading.Barrier(2)
+
+        def _cancel(path: str, hdrs: dict[str, str]) -> int:
+            with TestClient(app) as c:
+                b_cancel.wait(timeout=5)
+                return c.post(path, headers=hdrs).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fc1 = pool.submit(_cancel, f"/api/v1/buyer/orders/{order_id}/cancel", buy1)
+            fc2 = pool.submit(_cancel, f"/api/v1/supplier/orders/{order_id}/cancel", sup_headers)
+            cancel_statuses = sorted([fc1.result(timeout=15), fc2.result(timeout=15)])
+
+        assert cancel_statuses == [200, 409], f"Expected [200, 409] for concurrent cancel, got {cancel_statuses}"
+
+        with TestClient(app) as verify_client:
+            inv2_after = verify_client.get(f"/api/v1/supplier/products/{product2['id']}", headers=sup_headers).json()["inventory"]
+            assert (inv2_after["available_quantity"], inv2_after["reserved_quantity"]) == (50, 0)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_order_pagination_logging_and_schema_consistency(
+    client: TestClient,
+    db_session: Session,
+    caplog,
+) -> None:
+    from alembic import command
+    from alembic.autogenerate import compare_metadata
+    from alembic.config import Config
+    from alembic.migration import MigrationContext
+    from sqlalchemy import inspect as sa_inspect
+    from app.db.base import Base
+    from app.models import Order
+
+    sup_headers, _ = _register_supplier(client, "s3c.log.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.log.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=500)
+
+    secret_note = "PRIVATE_ORDER_NOTE_8899"
+    secret_reason = "PRIVATE_CANCEL_REASON_7766"
+    secret_addr = "PRIVATE_WAREHOUSE_ADDR_5544"
+
+    created_ids: list[str] = []
+    with caplog.at_level(logging.INFO, logger="app.order"):
+        for idx in range(3):
+            _, acc = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=10)
+            res = client.post(
+                f"/api/v1/buyer/quotations/{acc['id']}/orders",
+                headers=buy_headers,
+                json={
+                    "delivery_city": "Lahore",
+                    "delivery_address": secret_addr,
+                    "buyer_notes": secret_note,
+                },
+            )
+            assert res.status_code == 201
+            created_ids.append(res.json()["id"])
+
+        can = client.post(
+            f"/api/v1/buyer/orders/{created_ids[0]}/cancel",
+            headers=buy_headers,
+            json={"reason": secret_reason},
+        )
+        assert can.status_code == 200
+
+    combined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "order_placed" in combined
+    assert "order_cancelled" in combined
+    assert created_ids[0] in combined
+    assert secret_note not in combined
+    assert secret_reason not in combined
+    assert secret_addr not in combined
+    assert "s3c.log.buy@example.com" not in combined
+
+    # Tied-timestamp pagination determinism
+    tied_ts = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
+    for oid in created_ids:
+        row = db_session.scalar(select(Order).where(Order.id == UUID(oid)))
+        assert row is not None
+        row.created_at = tied_ts
+    db_session.commit()
+
+    seen: list[str] = []
+    for p in range(1, 4):
+        page_res = client.get(f"/api/v1/buyer/orders?page={p}&page_size=1", headers=buy_headers).json()
+        assert page_res["total"] == 3
+        seen.append(page_res["items"][0]["id"])
+    assert len(set(seen)) == 3
+    assert seen == sorted(seen, reverse=True)
+
+    # Zero Alembic compare_metadata schema drift on orders table + single unique indexes
+    conn = db_session.connection()
+    inspector = sa_inspect(conn)
+    assert inspector.get_unique_constraints("orders") == []
+    idx_names = {i["name"] for i in inspector.get_indexes("orders")}
+    assert "ix_orders_order_number" in idx_names
+    assert "ix_orders_quotation_id" in idx_names
+    assert "ix_orders_buyer_idempotency_key" in idx_names
+
+    ctx = MigrationContext.configure(conn, opts={"compare_type": True})
+    diffs = [
+        d
+        for d in compare_metadata(ctx, Base.metadata)
+        if any(
+            getattr(getattr(part, "table", None), "name", None) == "orders"
+            or getattr(part, "name", None) == "orders"
+            for part in (d if isinstance(d, tuple) else (d,))
+        )
+    ]
+    assert diffs == [], f"Unexpected Alembic schema diff on orders: {diffs}"
+
+    # Offline --sql generation for 0009 upgrade and downgrade
+    backend_dir = Path(__file__).resolve().parents[1]
+    for mode in ("upgrade", "downgrade"):
+        buf = StringIO()
+        cfg = Config(str(backend_dir / "alembic.ini"))
+        cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        cfg.output_buffer = buf
+        if mode == "upgrade":
+            command.upgrade(cfg, "0008_stage3b_multi_supplier:0009_stage3c_orders", sql=True)
+            assert "CREATE TABLE orders" in buf.getvalue()
+        else:
+            command.downgrade(cfg, "0009_stage3c_orders:0008_stage3b_multi_supplier", sql=True)
+            sql_out = buf.getvalue()
+            assert "LOCK TABLE orders, inventory_records IN ACCESS EXCLUSIVE MODE;" in sql_out
+            assert "DROP TABLE orders" in sql_out
+        assert "COMMIT;" in buf.getvalue()
+
+
+def test_migration_0009_downgrade_restores_reserved_stock_and_reupgrades_cleanly(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Populated 0009 -> 0008 -> 0009 round-trip releases active reservations back to available stock."""
+    import os
+    from alembic import command
+    from alembic.config import Config
+    from tests.conftest import TEST_DB_URL
+
+    sup_headers, _ = _register_supplier(client, "s3c.mig.sup@example.com")
+    buy_headers, _ = _register_buyer(client, "s3c.mig.buy@example.com")
+    product = _create_product(client, sup_headers, available_quantity=100)
+    _, accepted = _create_accepted_quotation(client, sup_headers, buy_headers, product["id"], quantity=35)
+
+    res = client.post(f"/api/v1/buyer/quotations/{accepted['id']}/orders", headers=buy_headers)
+    assert res.status_code == 201
+    inv_before = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert (inv_before["available_quantity"], inv_before["reserved_quantity"]) == (65, 35)
+
+    # Release any active transaction on db_session before running Alembic DDL locks
+    db_session.commit()
+    db_session.close()
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+
+    original_db_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = TEST_DB_URL
+    try:
+        command.downgrade(cfg, "0008_stage3b_multi_supplier")
+        command.upgrade(cfg, "0009_stage3c_orders")
+    finally:
+        if original_db_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = original_db_url
+
+    # Reserved stock from the active order must have been returned to available_quantity
+    inv_after = client.get(f"/api/v1/supplier/products/{product['id']}", headers=sup_headers).json()["inventory"]
+    assert inv_after["available_quantity"] == 100
+    assert inv_after["reserved_quantity"] == 0

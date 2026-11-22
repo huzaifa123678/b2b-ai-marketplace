@@ -4,6 +4,7 @@ import { AuthProvider } from "./context/AuthContext";
 import { AdminCatalogPage } from "./pages/AdminCatalogPage";
 import { AdminDashboardPage } from "./pages/AdminDashboardPage";
 import { BuyerDashboardPage } from "./pages/BuyerDashboardPage";
+import { BuyerOrdersPage } from "./pages/BuyerOrdersPage";
 import { BuyerQuotationsPage } from "./pages/BuyerQuotationsPage";
 import { BuyerRfqsPage } from "./pages/BuyerRfqsPage";
 import { LandingPage } from "./pages/LandingPage";
@@ -15,6 +16,7 @@ import { RegisterBuyerPage } from "./pages/RegisterBuyerPage";
 import { RegisterSupplierPage } from "./pages/RegisterSupplierPage";
 import { SupplierDashboardPage } from "./pages/SupplierDashboardPage";
 import { SupplierInventoryPage } from "./pages/SupplierInventoryPage";
+import { SupplierOrdersPage } from "./pages/SupplierOrdersPage";
 import { SupplierProductFormPage } from "./pages/SupplierProductFormPage";
 import { SupplierProductsPage } from "./pages/SupplierProductsPage";
 import { SupplierQuotationsPage } from "./pages/SupplierQuotationsPage";
@@ -53,6 +55,14 @@ export function AppRoutes() {
         element={
           <ProtectedRoute allowedRoles={["BUYER"]}>
             <BuyerQuotationsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/buyer/orders"
+        element={
+          <ProtectedRoute allowedRoles={["BUYER"]}>
+            <BuyerOrdersPage />
           </ProtectedRoute>
         }
       />
@@ -135,6 +145,14 @@ export function AppRoutes() {
         element={
           <ProtectedRoute allowedRoles={["SUPPLIER"]}>
             <SupplierQuotationsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/supplier/orders"
+        element={
+          <ProtectedRoute allowedRoles={["SUPPLIER"]}>
+            <SupplierOrdersPage />
           </ProtectedRoute>
         }
       />

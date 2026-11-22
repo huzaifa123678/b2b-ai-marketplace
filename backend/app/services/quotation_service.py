@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.logging_config import log_structured_event
 from app.models import (
     BuyerProfile,
+    Order,
     Quotation,
     QuotationStatus,
     RFQ,
@@ -91,7 +92,25 @@ def reconcile_expired_quotations_for_rfq(
     return int(result.rowcount or 0)
 
 
-def _serialize_quotation(quotation: Quotation) -> QuotationDetailResponse:
+def _fetch_orders_by_quotation_ids(
+    db: Session,
+    quotation_ids: list[UUID],
+) -> dict[UUID, tuple[UUID, str]]:
+    if not quotation_ids:
+        return {}
+    rows = db.execute(
+        select(Order.quotation_id, Order.id, Order.order_number).where(
+            Order.quotation_id.in_(quotation_ids)
+        )
+    ).all()
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
+def _serialize_quotation(
+    quotation: Quotation,
+    *,
+    order_info: tuple[UUID, str] | None = None,
+) -> QuotationDetailResponse:
     return QuotationDetailResponse(
         id=quotation.id,
         quotation_number=quotation.quotation_number,
@@ -119,6 +138,8 @@ def _serialize_quotation(quotation: Quotation) -> QuotationDetailResponse:
         decision_reason=quotation.decision_reason,
         accepted_at=quotation.accepted_at,
         rejected_at=quotation.rejected_at,
+        order_id=order_info[0] if order_info is not None else None,
+        order_number=order_info[1] if order_info is not None else None,
         created_at=quotation.created_at,
         updated_at=quotation.updated_at,
     )
@@ -223,8 +244,9 @@ def _paginate_quotations(
         .unique()
         .all()
     )
+    order_map = _fetch_orders_by_quotation_ids(db, [row.id for row in rows])
     return PaginatedQuotationResponse(
-        items=[_serialize_quotation(row) for row in rows],
+        items=[_serialize_quotation(row, order_info=order_map.get(row.id)) for row in rows],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -420,7 +442,8 @@ def get_supplier_quotation(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not authorized to access another supplier's quotation.",
         )
-    return _serialize_quotation(quotation)
+    order_map = _fetch_orders_by_quotation_ids(db, [quotation.id])
+    return _serialize_quotation(quotation, order_info=order_map.get(quotation.id))
 
 
 def list_buyer_quotations(
@@ -462,7 +485,8 @@ def get_buyer_quotation(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not authorized to access another buyer's quotation.",
         )
-    return _serialize_quotation(quotation)
+    order_map = _fetch_orders_by_quotation_ids(db, [quotation.id])
+    return _serialize_quotation(quotation, order_info=order_map.get(quotation.id))
 
 
 def _lock_buyer_quotation_and_rfq(

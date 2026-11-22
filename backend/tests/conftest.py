@@ -19,6 +19,7 @@ from app.models import (
     BuyerProfile,
     Category,
     InventoryRecord,
+    Order,
     Product,
     ProductImage,
     ProductPricingTier,
@@ -103,6 +104,7 @@ def apply_test_migrations() -> Generator[None, None, None]:
 
 
 def _cleanup_test_tables(db: Session) -> None:
+    db.execute(delete(Order))
     db.execute(delete(Quotation))
     db.execute(delete(RFQInvitedSupplier))
     db.execute(delete(RFQ))

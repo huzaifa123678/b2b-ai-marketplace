@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import require_roles
 from app.core.uploads import resolve_stored_image_path
 from app.db.session import get_db
-from app.models import QuotationStatus, RFQStatus, RoleName, User
+from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.admin import (
     AdminBuyerRecord,
     AdminDashboardResponse,
@@ -23,9 +23,16 @@ from app.schemas.marketplace import (
     CategoryUpdateRequest,
     ProductDetailResponse,
 )
+from app.schemas.order import PaginatedOrderResponse
 from app.schemas.quotation import PaginatedQuotationResponse
 from app.schemas.rfq import PaginatedRFQResponse
-from app.services import admin_service, marketplace_service, quotation_service, rfq_service
+from app.services import (
+    admin_service,
+    marketplace_service,
+    order_service,
+    quotation_service,
+    rfq_service,
+)
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -189,6 +196,27 @@ def admin_list_quotations(
     return quotation_service.list_admin_quotations(
         db,
         status_filter=quotation_status.value if quotation_status is not None else None,
+        page=page,
+        page_size=page_size,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 3C: Admin Platform Order Read-Only Overview
+# ---------------------------------------------------------------------------
+
+
+@router.get("/orders", response_model=PaginatedOrderResponse)
+def admin_list_orders(
+    order_status: OrderStatus | None = Query(default=None, alias="status"),
+    page: int = Query(default=1, ge=1, le=100_000),
+    page_size: int = Query(default=20, ge=1, le=50),
+    _admin: User = Depends(require_roles(RoleName.ADMIN)),
+    db: Session = Depends(get_db),
+) -> PaginatedOrderResponse:
+    return order_service.list_admin_orders(
+        db,
+        status_filter=order_status.value if order_status is not None else None,
         page=page,
         page_size=page_size,
     )

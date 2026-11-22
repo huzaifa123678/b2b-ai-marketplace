@@ -29,6 +29,12 @@ import type {
   SupplierInventoryDashboard,
 } from "../types/marketplace";
 import type {
+  OrderCancelPayload,
+  OrderCreatePayload,
+  OrderDetail,
+  PaginatedOrderResponse,
+} from "../types/order";
+import type {
   PaginatedQuotationResponse,
   QuotationCreatePayload,
   QuotationDecisionPayload,
@@ -590,6 +596,77 @@ export const api = {
   }) =>
     apiRequest<PaginatedQuotationResponse>(
       `/admin/quotations${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  // Stage 3C: Bulk Orders & Atomic Inventory Reservation
+  placeBuyerOrder: (
+    quotationId: string,
+    payload?: OrderCreatePayload,
+    idempotencyKey?: string
+  ) =>
+    apiRequest<OrderDetail>(`/buyer/quotations/${quotationId}/orders`, {
+      method: "POST",
+      auth: true,
+      headers: idempotencyKey
+        ? { "Idempotency-Key": idempotencyKey }
+        : undefined,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getBuyerOrders: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedOrderResponse>(
+      `/buyer/orders${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getBuyerOrder: (orderId: string) =>
+    apiRequest<OrderDetail>(`/buyer/orders/${orderId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  cancelBuyerOrder: (orderId: string, payload?: OrderCancelPayload) =>
+    apiRequest<OrderDetail>(`/buyer/orders/${orderId}/cancel`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getSupplierOrders: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedOrderResponse>(
+      `/supplier/orders${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    ),
+
+  getSupplierOrder: (orderId: string) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}`, {
+      method: "GET",
+      auth: true,
+    }),
+
+  cancelSupplierOrder: (orderId: string, payload?: OrderCancelPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/cancel`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  getAdminOrders: (params?: {
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    apiRequest<PaginatedOrderResponse>(
+      `/admin/orders${toQueryString(params || {})}`,
       { method: "GET", auth: true }
     ),
 };
