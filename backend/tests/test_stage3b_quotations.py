@@ -1128,3 +1128,75 @@ def test_stage3b_quotation_number_collision_retries_and_exhaustion(
     assert client.get(f"/api/v1/buyer/rfqs/{rfq3['id']}", headers=buy_headers).json()["status"] == "OPEN"
 
 
+def test_stage3b_expired_reconciliation_replacement_permissions_and_terminal_guards(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    """Lapsed offers reconcile under lock, allow replacement, respect supplier permission flags, and cannot be decided after RFQ cancellation."""
+    from app.models import Quotation
+
+    sup_a, sup_a_id = _register_supplier(client, "s3b.exp2.a@example.com", "Supplier Exp A")
+    sup_b, sup_b_id = _register_supplier(client, "s3b.exp2.b@example.com", "Supplier Exp B")
+    buy_headers, _ = _register_buyer(client, "s3b.exp2.buy@example.com")
+    product = _create_product(client, sup_a)
+
+    # Single-supplier RFQ: primary supplier has can_decline=True, has_active_quotation=False
+    rfq = _create_open_rfq(client, buy_headers, product["id"])
+    sup_view_before = client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_a).json()
+    assert sup_view_before["can_decline"] is True
+    assert sup_view_before["has_active_quotation"] is False
+
+    # Invite Supplier B -> multi-supplier RFQ disables global decline for both suppliers
+    assert (
+        client.post(
+            f"/api/v1/buyer/rfqs/{rfq['id']}/invite-suppliers",
+            headers=buy_headers,
+            json={"supplier_ids": [sup_b_id]},
+        ).status_code
+        == 200
+    )
+    assert client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_a).json()["can_decline"] is False
+    assert client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_b).json()["can_decline"] is False
+
+    # Supplier A submits offer -> has_active_quotation=True
+    q1 = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_a,
+        json={
+            "quoted_quantity": 25,
+            "unit_price_pkr": "15000.00",
+            "delivery_lead_time_days": 5,
+            "valid_until": (date.today() + timedelta(days=3)).isoformat(),
+        },
+    ).json()
+    assert client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_a).json()["has_active_quotation"] is True
+    assert client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_b).json()["has_active_quotation"] is False
+
+    # Backdate q1 so it lapses -> has_active_quotation becomes False and Supplier A can submit replacement directly
+    db_session.execute(
+        update(Quotation)
+        .where(Quotation.id == q1["id"])
+        .values(valid_until=date.today() - timedelta(days=1))
+    )
+    db_session.commit()
+    assert client.get(f"/api/v1/supplier/rfqs/{rfq['id']}", headers=sup_a).json()["has_active_quotation"] is False
+
+    q2 = client.post(
+        f"/api/v1/supplier/rfqs/{rfq['id']}/quotations",
+        headers=sup_a,
+        json={"quoted_quantity": 25, "unit_price_pkr": "14200.00", "delivery_lead_time_days": 4},
+    )
+    assert q2.status_code == 201, q2.text
+    q1_after = client.get(f"/api/v1/supplier/quotations/{q1['id']}", headers=sup_a).json()
+    assert q1_after["status"] == "EXPIRED"
+    assert q1_after["unit_price_pkr"] == "15000.00"
+
+    # Cancel RFQ -> terminates remaining pending offer and blocks late accept/reject
+    assert client.post(f"/api/v1/buyer/rfqs/{rfq['id']}/cancel", headers=buy_headers).status_code == 200
+    assert client.get(f"/api/v1/buyer/quotations/{q2.json()['id']}", headers=buy_headers).json()["status"] == "WITHDRAWN"
+    assert client.post(f"/api/v1/buyer/quotations/{q2.json()['id']}/accept", headers=buy_headers).status_code == 409
+    assert client.post(f"/api/v1/buyer/quotations/{q2.json()['id']}/reject", headers=buy_headers).status_code == 409
+    assert client.post(f"/api/v1/buyer/quotations/{q1['id']}/reject", headers=buy_headers).status_code == 409
+
+
+

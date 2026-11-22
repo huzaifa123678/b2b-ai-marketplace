@@ -108,6 +108,8 @@ class RFQDetailResponse(BaseModel):
     supplier_company_name: str
     supplier_city: str | None
     eligible_supplier_ids: list[UUID] = Field(default_factory=list)
+    can_decline: bool | None = None
+    has_active_quotation: bool | None = None
     product_id: UUID
     product_name_snapshot: str
     product_sku_snapshot: str | None

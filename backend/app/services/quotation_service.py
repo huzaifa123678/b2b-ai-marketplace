@@ -72,6 +72,25 @@ def _is_quotation_expired(quotation: Quotation) -> bool:
     return False
 
 
+def reconcile_expired_quotations_for_rfq(
+    db: Session,
+    rfq_id: UUID,
+    *,
+    exclude_quotation_id: UUID | None = None,
+) -> int:
+    """Persistently transition lapsed PENDING quotations for a locked RFQ to EXPIRED."""
+    stmt = update(Quotation).where(
+        Quotation.rfq_id == rfq_id,
+        Quotation.status == QuotationStatus.PENDING.value,
+        Quotation.valid_until.is_not(None),
+        Quotation.valid_until < date.today(),
+    )
+    if exclude_quotation_id is not None:
+        stmt = stmt.where(Quotation.id != exclude_quotation_id)
+    result = db.execute(stmt.values(status=QuotationStatus.EXPIRED.value))
+    return int(result.rowcount or 0)
+
+
 def _serialize_quotation(quotation: Quotation) -> QuotationDetailResponse:
     return QuotationDetailResponse(
         id=quotation.id,
@@ -257,7 +276,11 @@ def submit_supplier_quotation(
             detail=f"Cannot submit quotation because RFQ status is {rfq.status}.",
         )
 
-    # Enforce at most one active PENDING quotation per supplier per RFQ
+    # Reconcile any lapsed PENDING quotations under the RFQ row lock so suppliers can replace expired offers
+    if reconcile_expired_quotations_for_rfq(db, rfq.id) > 0:
+        db.flush()
+
+    # Enforce at most one non-expired active PENDING quotation per supplier per RFQ
     existing_pending_id = db.scalar(
         select(Quotation.id).where(
             Quotation.rfq_id == rfq.id,
@@ -520,7 +543,8 @@ def accept_buyer_quotation(
     rfq.status = RFQStatus.ACCEPTED.value
     rfq.closed_at = now_utc
 
-    # Atomically close all other competing PENDING quotations on this RFQ
+    # Reconcile any lapsed competing offers to EXPIRED, then reject remaining active competing PENDING offers
+    reconcile_expired_quotations_for_rfq(db, rfq.id, exclude_quotation_id=quotation.id)
     db.execute(
         update(Quotation)
         .where(
@@ -573,11 +597,20 @@ def reject_buyer_quotation(
     buyer = _get_buyer_profile_or_404(db, current_user)
     rfq, quotation = _lock_buyer_quotation_and_rfq(db, buyer, quotation_id, action_verb="reject")
 
+    if rfq.status not in {RFQStatus.OPEN.value, RFQStatus.QUOTED.value}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot reject quotation because parent RFQ status is {rfq.status}.",
+        )
+
     if quotation.status != QuotationStatus.PENDING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot reject quotation because its current status is {quotation.status}.",
         )
+
+    # Reconcile any other lapsed PENDING offers under the RFQ transaction lock
+    reconcile_expired_quotations_for_rfq(db, rfq.id, exclude_quotation_id=quotation.id)
 
     now_utc = datetime.now(timezone.utc)
     quotation.status = QuotationStatus.REJECTED.value
@@ -585,17 +618,12 @@ def reject_buyer_quotation(
     quotation.decision_reason = payload.reason if payload is not None else None
 
     if rfq.status == RFQStatus.QUOTED.value:
-        today = date.today()
         remaining_active = (
             db.scalar(
                 select(func.count(Quotation.id)).where(
                     Quotation.rfq_id == rfq.id,
                     Quotation.id != quotation.id,
                     Quotation.status == QuotationStatus.PENDING.value,
-                    or_(
-                        Quotation.valid_until.is_(None),
-                        Quotation.valid_until >= today,
-                    ),
                 )
             )
             or 0

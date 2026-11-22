@@ -647,4 +647,279 @@ describe("Stage 3B Quotation UI Workflows", () => {
 
     expect(card2.getByLabelText(/Quotation Terms & Notes/i)).toHaveValue("Keep this draft safe");
   });
+
+  it("allows Buyer to invite additional suppliers on an OPEN RFQ and validates non-empty selection", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const invitedPayloads: Array<{ supplier_ids: string[] }> = [];
+    let currentRfq = {
+      ...sampleOpenRfq,
+      eligible_supplier_ids: [sampleOpenRfq.supplier_id],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.endsWith("/marketplace/suppliers")) {
+        return mockJsonResponse([
+          {
+            id: sampleOpenRfq.supplier_id,
+            company_name: "Indus Industrial Supply",
+            business_type: "Manufacturer",
+            city: "Karachi",
+            country: "Pakistan",
+            verification_status: "VERIFIED",
+            active_products_count: 3,
+          },
+          {
+            id: "supplier-2",
+            company_name: "Ravi Wholesale Traders",
+            business_type: "Distributor",
+            city: "Lahore",
+            country: "Pakistan",
+            verification_status: "VERIFIED",
+            active_products_count: 5,
+          },
+        ]);
+      }
+      if (
+        url.endsWith(`/buyer/rfqs/${sampleOpenRfq.id}/invite-suppliers`) &&
+        method === "POST"
+      ) {
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          supplier_ids: string[];
+        };
+        invitedPayloads.push(body);
+        currentRfq = {
+          ...currentRfq,
+          eligible_supplier_ids: [sampleOpenRfq.supplier_id, ...body.supplier_ids],
+        };
+        return mockJsonResponse(currentRfq);
+      }
+      if (url.includes("/buyer/rfqs")) {
+        return mockJsonResponse({
+          items: [currentRfq],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          total_pages: 1,
+        });
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/buyer/rfqs"]);
+
+    const card = within(
+      await screen.findByTestId(`buyer-rfq-card-${sampleOpenRfq.rfq_number}`)
+    );
+    await user.click(card.getByRole("button", { name: /Invite Suppliers/i }));
+
+    // Empty submission shows validation error without calling API
+    const checkbox = await card.findByRole("checkbox", {
+      name: /Ravi Wholesale Traders/i,
+    });
+    await user.click(card.getByRole("button", { name: /Send Invitations/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Select at least one supplier/i
+    );
+    expect(invitedPayloads).toHaveLength(0);
+
+    // Select supplier and send invitation
+    await user.click(checkbox);
+    await user.click(card.getByRole("button", { name: /Send Invitations/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Invited 1 supplier\(s\) to RFQ-20261122-3B000001/i)
+      ).toBeInTheDocument();
+    });
+    expect(invitedPayloads).toEqual([{ supplier_ids: ["supplier-2"] }]);
+    expect(await card.findByText(/2 eligible suppliers/i)).toBeInTheDocument();
+  });
+
+  it("suppresses partial-page comparison rankings when quotations span multiple pages", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const offerA = {
+      ...samplePendingQuotation,
+      id: "quo-pg-a",
+      quotation_number: "QUO-PG-A",
+      unit_price_pkr: "1000.00",
+      total_price_pkr: "33000.00",
+      delivery_lead_time_days: 9,
+    };
+    const offerB = {
+      ...samplePendingQuotation,
+      id: "quo-pg-b",
+      quotation_number: "QUO-PG-B",
+      unit_price_pkr: "1200.00",
+      total_price_pkr: "39600.00",
+      delivery_lead_time_days: 3,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.includes("/buyer/quotations")) {
+        return mockJsonResponse({
+          items: [offerA, offerB],
+          total: 55,
+          page: 1,
+          page_size: 50,
+          total_pages: 2,
+        });
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    renderApp([`/buyer/quotations?rfq_id=${sampleOpenRfq.id}`]);
+    const table = within(await screen.findByRole("table"));
+    expect(table.getByText("QUO-PG-A")).toBeInTheDocument();
+    expect(table.getByText("QUO-PG-B")).toBeInTheDocument();
+    expect(table.queryByText("Lowest", { exact: true })).not.toBeInTheDocument();
+    expect(table.queryByText("Fastest", { exact: true })).not.toBeInTheDocument();
+  });
+
+  it("allows Buyer to select additional suppliers when creating an RFQ from ProductDetailPage", async () => {
+    window.localStorage.setItem("nexusb2b_access_token", "buyer-token");
+    const rfqPayloads: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      if (url.endsWith("/auth/me")) {
+        return mockJsonResponse({
+          id: "u-buy",
+          email: "buy@crescent.com",
+          full_name: "Ayesha Tariq",
+          role: "BUYER",
+          is_active: true,
+          created_at: "2026-11-22T00:00:00Z",
+          last_login_at: null,
+        });
+      }
+      if (url.endsWith("/marketplace/products/prod-1")) {
+        return mockJsonResponse({
+          id: "prod-1",
+          supplier_id: "supplier-1",
+          supplier: {
+            id: "supplier-1",
+            company_name: "Indus Industrial Supply",
+            business_type: "Manufacturer",
+            city: "Karachi",
+            country: "Pakistan",
+            verification_status: "VERIFIED",
+          },
+          category: { id: "cat-1", name: "Electronics", slug: "electronics" },
+          subcategory: null,
+          name: "Managed 24-Port PoE Switch",
+          sku: "SW-24P",
+          description: "Enterprise PoE switch",
+          unit_of_measure: "unit",
+          base_price_pkr: "1200.00",
+          min_order_quantity: 10,
+          is_active: true,
+          is_admin_suspended: false,
+          inventory: {
+            available_quantity: 100,
+            reserved_quantity: 0,
+            low_stock_threshold: 10,
+            stock_status: "IN_STOCK",
+          },
+          pricing_tiers: [],
+          images: [],
+          created_at: "2026-11-22T00:00:00Z",
+          updated_at: "2026-11-22T00:00:00Z",
+        });
+      }
+      if (url.includes("/calculate-price") && method === "POST") {
+        return mockJsonResponse({
+          product_id: "prod-1",
+          currency: "PKR",
+          quantity: 10,
+          unit_price_pkr: "1200.00",
+          total_amount_pkr: "12000.00",
+          base_unit_price_pkr: "1200.00",
+          savings_pkr: "0.00",
+          applied_tier_id: null,
+          applied_tier_label: null,
+          available_stock: 100,
+        });
+      }
+      if (url.endsWith("/marketplace/suppliers")) {
+        return mockJsonResponse([
+          {
+            id: "supplier-1",
+            company_name: "Indus Industrial Supply",
+            business_type: "Manufacturer",
+            city: "Karachi",
+            country: "Pakistan",
+            verification_status: "VERIFIED",
+            active_products_count: 3,
+          },
+          {
+            id: "supplier-2",
+            company_name: "Ravi Wholesale Traders",
+            business_type: "Distributor",
+            city: "Lahore",
+            country: "Pakistan",
+            verification_status: "VERIFIED",
+            active_products_count: 5,
+          },
+        ]);
+      }
+      if (url.endsWith("/buyer/rfqs") && method === "POST") {
+        rfqPayloads.push(JSON.parse(String(init?.body || "{}")));
+        return mockJsonResponse(
+          {
+            ...sampleOpenRfq,
+            eligible_supplier_ids: ["supplier-1", "supplier-2"],
+          },
+          201
+        );
+      }
+      return mockJsonResponse({ detail: "Not Found" }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderApp(["/marketplace/products/prod-1"]);
+
+    const inviteCheckbox = await screen.findByRole("checkbox", {
+      name: /Ravi Wholesale Traders/i,
+    });
+    await user.click(inviteCheckbox);
+    fireEvent.change(screen.getByLabelText(/Specifications & Delivery Requirements/i), {
+      target: { value: "Need competitive bids from multiple suppliers." },
+    });
+    await user.click(screen.getByRole("button", { name: "Submit RFQ" }));
+
+    await waitFor(() => {
+      expect(rfqPayloads).toHaveLength(1);
+    });
+    expect(rfqPayloads[0]).toMatchObject({
+      product_id: "prod-1",
+      invited_supplier_ids: ["supplier-2"],
+    });
+  });
 });

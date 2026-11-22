@@ -59,10 +59,10 @@ function parseExactPaisas(amount: string): bigint {
 
 export function BuyerQuotationsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialRfqId = searchParams.get("rfq_id") || "";
+  // Single source of truth synchronized with URL search params (including navbar links & browser history)
+  const rfqFilter = searchParams.get("rfq_id") || "";
 
   const [statusFilter, setStatusFilter] = useState<QuotationStatus | "ALL">("ALL");
-  const [rfqFilter, setRfqFilter] = useState<string>(initialRfqId);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [quotations, setQuotations] = useState<QuotationDetail[]>([]);
@@ -71,14 +71,16 @@ export function BuyerQuotationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Per-quotation isolated drafts & submission states so completing one decision never wipes another draft
+  // Per-quotation isolated drafts, submission states, and conflict invalidation guards
   const [draftActions, setDraftActions] = useState<Record<string, DecisionDraft>>({});
   const [submittingIds, setSubmittingIds] = useState<Record<string, boolean>>({});
+  const [staleConflictIds, setStaleConflictIds] = useState<Record<string, boolean>>({});
 
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const statusFilterRef = useRef<QuotationStatus | "ALL">(statusFilter);
   const rfqFilterRef = useRef<string>(rfqFilter);
+  const prevRfqFilterRef = useRef<string>(rfqFilter);
   const pageRef = useRef<number>(page);
   statusFilterRef.current = statusFilter;
   rfqFilterRef.current = rfqFilter;
@@ -120,6 +122,8 @@ export function BuyerQuotationsPage() {
         setQuotations(res.items);
         setTotal(res.total);
         setTotalPages(computedTotalPages);
+        // Clear conflict locks only once verified fresh server state arrives
+        setStaleConflictIds({});
         if (res.items.length === 0 && targetPage > computedTotalPages) {
           pageRef.current = computedTotalPages;
           setPage(computedTotalPages);
@@ -146,6 +150,14 @@ export function BuyerQuotationsPage() {
   );
 
   useEffect(() => {
+    if (prevRfqFilterRef.current !== rfqFilter) {
+      prevRfqFilterRef.current = rfqFilter;
+      if (page !== 1) {
+        pageRef.current = 1;
+        setPage(1);
+        return;
+      }
+    }
     void loadQuotations(statusFilter, page, rfqFilter);
   }, [loadQuotations, statusFilter, page, rfqFilter]);
 
@@ -159,27 +171,45 @@ export function BuyerQuotationsPage() {
     return Array.from(map.entries());
   }, [quotations]);
 
-  const comparisonHighlights = useMemo(() => {
-    const activeOffers = quotations.filter(
-      (q) => q.status === "PENDING" && !q.is_expired
-    );
-    if (activeOffers.length < 2) {
-      return { lowestTotalPaisas: null as bigint | null, fastestDays: null as number | null };
+  // Strict per-RFQ comparison highlights: only rank eligible active PENDING non-expired offers
+  // belonging to the SAME RFQ, and suppress partial-page rankings when results span multiple pages.
+  const comparisonHighlightsByRfq = useMemo(() => {
+    const highlights = new Map<
+      string,
+      { lowestTotalPaisas: bigint; fastestDays: number }
+    >();
+    if (totalPages > 1) {
+      return highlights;
     }
-    let lowestTotalPaisas = parseExactPaisas(activeOffers[0].total_price_pkr);
-    let fastestDays = activeOffers[0].delivery_lead_time_days;
-    for (const q of activeOffers.slice(1)) {
-      const paisas = parseExactPaisas(q.total_price_pkr);
-      if (paisas < lowestTotalPaisas) lowestTotalPaisas = paisas;
-      if (q.delivery_lead_time_days < fastestDays) fastestDays = q.delivery_lead_time_days;
+    const grouped = new Map<string, QuotationDetail[]>();
+    for (const q of quotations) {
+      if (q.status !== "PENDING" || q.is_expired) continue;
+      const bucket = grouped.get(q.rfq_id);
+      if (bucket) {
+        bucket.push(q);
+      } else {
+        grouped.set(q.rfq_id, [q]);
+      }
     }
-    return { lowestTotalPaisas, fastestDays };
-  }, [quotations]);
+    for (const [rfqId, activeOffers] of grouped.entries()) {
+      if (activeOffers.length < 2) continue;
+      let lowestTotalPaisas = parseExactPaisas(activeOffers[0].total_price_pkr);
+      let fastestDays = activeOffers[0].delivery_lead_time_days;
+      for (const q of activeOffers.slice(1)) {
+        const paisas = parseExactPaisas(q.total_price_pkr);
+        if (paisas < lowestTotalPaisas) lowestTotalPaisas = paisas;
+        if (q.delivery_lead_time_days < fastestDays) {
+          fastestDays = q.delivery_lead_time_days;
+        }
+      }
+      highlights.set(rfqId, { lowestTotalPaisas, fastestDays });
+    }
+    return highlights;
+  }, [quotations, totalPages]);
 
   const handleRfqFilterChange = (nextRfqId: string) => {
     rfqFilterRef.current = nextRfqId;
     pageRef.current = 1;
-    setRfqFilter(nextRfqId);
     setPage(1);
     if (nextRfqId) {
       setSearchParams({ rfq_id: nextRfqId }, { replace: true });
@@ -232,6 +262,8 @@ export function BuyerQuotationsPage() {
           : `Failed to ${action} quotation.`
       );
       if (err instanceof ApiError && err.status === 409) {
+        // Immediately lock stale decision controls until server refresh verifies actionable state
+        setStaleConflictIds((prev) => ({ ...prev, [quotationId]: true }));
         setDraftActions((prev) => {
           const next = { ...prev };
           delete next[quotationId];
@@ -383,18 +415,18 @@ export function BuyerQuotationsPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
                   {quotations.map((q) => {
+                    const rfqHighlight = comparisonHighlightsByRfq.get(q.rfq_id);
                     const isBestPrice =
                       q.status === "PENDING" &&
                       !q.is_expired &&
-                      comparisonHighlights.lowestTotalPaisas !== null &&
+                      rfqHighlight !== undefined &&
                       parseExactPaisas(q.total_price_pkr) ===
-                        comparisonHighlights.lowestTotalPaisas;
+                        rfqHighlight.lowestTotalPaisas;
                     const isFastest =
                       q.status === "PENDING" &&
                       !q.is_expired &&
-                      comparisonHighlights.fastestDays !== null &&
-                      q.delivery_lead_time_days ===
-                        comparisonHighlights.fastestDays;
+                      rfqHighlight !== undefined &&
+                      q.delivery_lead_time_days === rfqHighlight.fastestDays;
 
                     return (
                       <tr key={`cmp-${q.id}`} className="hover:bg-slate-50/70">
@@ -455,6 +487,8 @@ export function BuyerQuotationsPage() {
             {quotations.map((q) => {
               const draft = draftActions[q.id];
               const isSubmitting = Boolean(submittingIds[q.id]);
+              const isConflictStale = Boolean(staleConflictIds[q.id]);
+              const actionsDisabled = isSubmitting || isConflictStale;
 
               return (
                 <article
@@ -614,7 +648,7 @@ export function BuyerQuotationsPage() {
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            disabled={q.is_expired}
+                            disabled={q.is_expired || actionsDisabled}
                             onClick={() =>
                               setDraftActions((prev) => ({
                                 ...prev,
@@ -628,13 +662,14 @@ export function BuyerQuotationsPage() {
                           </button>
                           <button
                             type="button"
+                            disabled={actionsDisabled}
                             onClick={() =>
                               setDraftActions((prev) => ({
                                 ...prev,
                                 [q.id]: { type: "reject", reason: "" },
                               }))
                             }
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <XCircle className="h-3.5 w-3.5" />
                             Reject Quotation

@@ -31,6 +31,8 @@ export interface RFQDetail {
   supplier_company_name: string;
   supplier_city: string | null;
   eligible_supplier_ids?: string[];
+  can_decline?: boolean | null;
+  has_active_quotation?: boolean | null;
   product_id: string;
   product_name_snapshot: string;
   product_sku_snapshot: string | null;

@@ -3,6 +3,18 @@
 Revision ID: 0008_stage3b_multi_supplier
 Revises: 0007_stage3b_quotations
 Create Date: 2026-11-22 14:15:00
+
+Rollback Policy (0008 -> 0007):
+- Never delete quotation rows or modify ACCEPTED commercial agreements.
+- Fail safely if more than one ACCEPTED quotation exists for any RFQ.
+- Before restoring 0007's single-active-offer index (`ix_quotations_one_active_per_rfq`),
+  deterministically reconcile competing PENDING rows without data loss:
+  1. Any PENDING quotation on an RFQ that already has an ACCEPTED quotation is transitioned
+     to `WITHDRAWN`.
+  2. When multiple PENDING quotations exist for the same RFQ (with no ACCEPTED quotation),
+     retain one canonical PENDING offer (preferring the RFQ's primary supplier first, then
+     earliest `created_at ASC, id ASC`) and transition extra competing PENDING rows to
+     `WITHDRAWN` with a clear audit `decision_reason`, preserving full quotation history.
 """
 
 from typing import Sequence, Union
@@ -86,6 +98,79 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+
+    # Safety guard: never drop or alter ACCEPTED agreements; abort loudly if multiple ACCEPTED exist per RFQ.
+    duplicate_accepted_count = bind.execute(
+        sa.text(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT rfq_id
+                FROM quotations
+                WHERE status = 'ACCEPTED'
+                GROUP BY rfq_id
+                HAVING COUNT(*) > 1
+            ) dup
+            """
+        )
+    ).scalar_one()
+    if duplicate_accepted_count:
+        raise RuntimeError(
+            "Cannot safely downgrade migration 0008: multiple ACCEPTED quotations exist for an RFQ. "
+            "Resolve conflicting accepted agreements manually before downgrading."
+        )
+
+    # 1) Transition any stray PENDING quotations on RFQs that already have an ACCEPTED agreement to WITHDRAWN.
+    op.execute(
+        """
+        UPDATE quotations q
+        SET status = 'WITHDRAWN',
+            decision_reason = COALESCE(
+                q.decision_reason,
+                'Withdrawn during migration 0008 rollback to single-offer schema.'
+            ),
+            updated_at = now()
+        WHERE q.status = 'PENDING'
+          AND EXISTS (
+              SELECT 1
+              FROM quotations acc
+              WHERE acc.rfq_id = q.rfq_id
+                AND acc.status = 'ACCEPTED'
+          );
+        """
+    )
+
+    # 2) When an RFQ has multiple competing PENDING quotations, keep one canonical PENDING offer
+    #    (primary supplier first, then earliest created_at, id) and archive the others as WITHDRAWN.
+    op.execute(
+        """
+        WITH ranked_pending AS (
+            SELECT
+                q.id,
+                ROW_NUMBER() OVER (
+                    PARTITION BY q.rfq_id
+                    ORDER BY
+                        CASE WHEN q.supplier_id = r.supplier_id THEN 0 ELSE 1 END ASC,
+                        q.created_at ASC,
+                        q.id ASC
+                ) AS rn
+            FROM quotations q
+            JOIN rfqs r ON r.id = q.rfq_id
+            WHERE q.status = 'PENDING'
+        )
+        UPDATE quotations q
+        SET status = 'WITHDRAWN',
+            decision_reason = COALESCE(
+                q.decision_reason,
+                'Withdrawn during migration 0008 rollback to single-offer schema.'
+            ),
+            updated_at = now()
+        FROM ranked_pending rp
+        WHERE q.id = rp.id
+          AND rp.rn > 1;
+        """
+    )
+
     op.drop_index("ix_quotations_one_accepted_per_rfq", table_name="quotations")
     op.drop_index("ix_quotations_one_pending_per_rfq_supplier", table_name="quotations")
     op.create_index(

@@ -1,6 +1,6 @@
 """Stage 3A/3B RFQ business logic: creation, multi-supplier eligibility, RBAC isolation & lifecycle."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import logging
 import math
@@ -57,14 +57,26 @@ def _serialize_rfq(
     rfq: RFQ,
     *,
     viewer_supplier_id: UUID | None = None,
+    active_pending_rfq_ids: set[UUID] | None = None,
 ) -> RFQDetailResponse:
+    all_eligible_ids = list(
+        dict.fromkeys([rfq.supplier_id, *(inv.supplier_id for inv in rfq.invited_suppliers)])
+    )
+    can_decline: bool | None = None
+    has_active_quotation: bool | None = None
+
     if viewer_supplier_id is not None:
         # Strict supplier privacy: never reveal competing invited suppliers to another supplier.
         eligible_supplier_ids = [viewer_supplier_id]
-    else:
-        eligible_supplier_ids = list(
-            dict.fromkeys([rfq.supplier_id, *(inv.supplier_id for inv in rfq.invited_suppliers)])
+        can_decline = (
+            rfq.status == RFQStatus.OPEN.value
+            and rfq.supplier_id == viewer_supplier_id
+            and len(all_eligible_ids) <= 1
         )
+        if active_pending_rfq_ids is not None:
+            has_active_quotation = rfq.id in active_pending_rfq_ids
+    else:
+        eligible_supplier_ids = all_eligible_ids
 
     return RFQDetailResponse(
         id=rfq.id,
@@ -76,6 +88,8 @@ def _serialize_rfq(
         supplier_company_name=rfq.supplier.company_name,
         supplier_city=rfq.supplier.city,
         eligible_supplier_ids=eligible_supplier_ids,
+        can_decline=can_decline,
+        has_active_quotation=has_active_quotation,
         product_id=rfq.product_id,
         product_name_snapshot=rfq.product_name_snapshot,
         product_sku_snapshot=rfq.product_sku_snapshot,
@@ -179,8 +193,29 @@ def _paginate_rfqs(
         .unique()
         .all()
     )
+    active_pending_rfq_ids: set[UUID] | None = None
+    if viewer_supplier_id is not None and rows:
+        today = date.today()
+        row_ids = [row.id for row in rows]
+        active_pending_rfq_ids = set(
+            db.scalars(
+                select(Quotation.rfq_id).where(
+                    Quotation.rfq_id.in_(row_ids),
+                    Quotation.supplier_id == viewer_supplier_id,
+                    Quotation.status == QuotationStatus.PENDING.value,
+                    or_(Quotation.valid_until.is_(None), Quotation.valid_until >= today),
+                )
+            ).all()
+        )
     return PaginatedRFQResponse(
-        items=[_serialize_rfq(row, viewer_supplier_id=viewer_supplier_id) for row in rows],
+        items=[
+            _serialize_rfq(
+                row,
+                viewer_supplier_id=viewer_supplier_id,
+                active_pending_rfq_ids=active_pending_rfq_ids,
+            )
+            for row in rows
+        ],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -414,16 +449,15 @@ def cancel_buyer_rfq(
             detail=f"Cannot cancel RFQ because its current status is {rfq.status}.",
         )
 
-    # Atomically withdraw all active PENDING quotations belonging to this RFQ
-    if rfq.status == RFQStatus.QUOTED.value:
-        db.execute(
-            update(Quotation)
-            .where(
-                Quotation.rfq_id == rfq.id,
-                Quotation.status == QuotationStatus.PENDING.value,
-            )
-            .values(status=QuotationStatus.WITHDRAWN.value)
+    # Atomically terminate ALL PENDING quotations (including lapsed ones) regardless of whether RFQ is OPEN or QUOTED
+    db.execute(
+        update(Quotation)
+        .where(
+            Quotation.rfq_id == rfq.id,
+            Quotation.status == QuotationStatus.PENDING.value,
         )
+        .values(status=QuotationStatus.WITHDRAWN.value)
+    )
 
     rfq.status = RFQStatus.CANCELLED.value
     rfq.status_reason = payload.reason if payload is not None else None
@@ -488,7 +522,18 @@ def get_supplier_rfq(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not authorized to access another supplier's incoming RFQ.",
         )
-    return _serialize_rfq(rfq, viewer_supplier_id=supplier.id)
+    today = date.today()
+    active_ids = set(
+        db.scalars(
+            select(Quotation.rfq_id).where(
+                Quotation.rfq_id == rfq.id,
+                Quotation.supplier_id == supplier.id,
+                Quotation.status == QuotationStatus.PENDING.value,
+                or_(Quotation.valid_until.is_(None), Quotation.valid_until >= today),
+            )
+        ).all()
+    )
+    return _serialize_rfq(rfq, viewer_supplier_id=supplier.id, active_pending_rfq_ids=active_ids)
 
 
 def decline_supplier_rfq(

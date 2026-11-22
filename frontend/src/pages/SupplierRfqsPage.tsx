@@ -33,12 +33,20 @@ interface QuoteDraft {
   notes: string;
 }
 
-function parsePkrToPaisas(raw: string): bigint | null {
+function normalizeDecimalPriceInput(raw: string): string {
   const trimmed = raw.trim();
-  if (!DECIMAL_PRICE_RE.test(trimmed)) {
+  if (trimmed.startsWith(".")) {
+    return `0${trimmed}`;
+  }
+  return trimmed;
+}
+
+function parsePkrToPaisas(raw: string): bigint | null {
+  const normalized = normalizeDecimalPriceInput(raw);
+  if (!DECIMAL_PRICE_RE.test(normalized)) {
     return null;
   }
-  const [whole, frac = ""] = trimmed.split(".");
+  const [whole, frac = ""] = normalized.split(".");
   return BigInt(whole) * 100n + BigInt(frac.padEnd(2, "0"));
 }
 
@@ -127,12 +135,17 @@ export function SupplierRfqsPage() {
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Per-RFQ isolated drafts & submission states so completing one RFQ never wipes another draft
+  // Per-RFQ isolated drafts, submission states, active-offer tracking, and conflict guards
   const [quoteDrafts, setQuoteDrafts] = useState<Record<string, QuoteDraft>>({});
   const [declineDrafts, setDeclineDrafts] = useState<Record<string, string>>({});
   const [submittingIds, setSubmittingIds] = useState<Record<string, boolean>>({});
+  const [staleConflictIds, setStaleConflictIds] = useState<Record<string, boolean>>({});
+  const [activePendingRfqIds, setActivePendingRfqIds] = useState<Set<string>>(
+    () => new Set()
+  );
 
   const requestSeqRef = useRef(0);
+  const offersSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const statusFilterRef = useRef<RFQStatus | "ALL">(statusFilter);
   const pageRef = useRef<number>(page);
@@ -144,7 +157,31 @@ export function SupplierRfqsPage() {
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      offersSeqRef.current += 1;
     };
+  }, []);
+
+  const refreshActivePendingOffers = useCallback(async () => {
+    const seq = ++offersSeqRef.current;
+    try {
+      const pendingRes = await api.getSupplierQuotations({
+        status: "PENDING",
+        page: 1,
+        page_size: 50,
+      });
+      if (!mountedRef.current || seq !== offersSeqRef.current) {
+        return;
+      }
+      const nextSet = new Set<string>();
+      for (const item of pendingRes.items) {
+        if (item.status === "PENDING" && !item.is_expired) {
+          nextSet.add(item.rfq_id);
+        }
+      }
+      setActivePendingRfqIds(nextSet);
+    } catch {
+      // Non-blocking fallback: backend rfq.has_active_quotation and local submission tracking still apply
+    }
   }, []);
 
   const loadRfqs = useCallback(
@@ -173,6 +210,7 @@ export function SupplierRfqsPage() {
         setRfqs(res.items);
         setTotal(res.total);
         setTotalPages(computedTotalPages);
+        setStaleConflictIds({});
         if (res.items.length === 0 && targetPage > computedTotalPages) {
           pageRef.current = computedTotalPages;
           setPage(computedTotalPages);
@@ -200,7 +238,8 @@ export function SupplierRfqsPage() {
 
   useEffect(() => {
     void loadRfqs(statusFilter, page);
-  }, [loadRfqs, statusFilter, page]);
+    void refreshActivePendingOffers();
+  }, [loadRfqs, refreshActivePendingOffers, statusFilter, page]);
 
   const handleConfirmDecline = async (rfqId: string) => {
     const reasonText = (declineDrafts[rfqId] ?? "").trim();
@@ -231,6 +270,7 @@ export function SupplierRfqsPage() {
         err instanceof ApiError ? err.message : "Failed to decline RFQ."
       );
       if (err instanceof ApiError && err.status === 409) {
+        setStaleConflictIds((prev) => ({ ...prev, [rfqId]: true }));
         setDeclineDrafts((prev) => {
           const next = { ...prev };
           delete next[rfqId];
@@ -267,8 +307,8 @@ export function SupplierRfqsPage() {
       return;
     }
 
-    const trimmedPrice = draft.unitPrice.trim();
-    const unitPaisas = parsePkrToPaisas(trimmedPrice);
+    const normalizedPrice = normalizeDecimalPriceInput(draft.unitPrice);
+    const unitPaisas = parsePkrToPaisas(normalizedPrice);
     if (unitPaisas === null || unitPaisas <= 0n) {
       setError(
         "Unit price (PKR) must be a positive amount with up to 2 decimal places."
@@ -321,7 +361,7 @@ export function SupplierRfqsPage() {
     try {
       const created = await api.submitSupplierQuotation(rfqId, {
         quoted_quantity: parsedQty,
-        unit_price_pkr: trimmedPrice,
+        unit_price_pkr: normalizedPrice,
         delivery_lead_time_days: parsedDays,
         valid_until: trimmedValidUntil || null,
         supplier_notes: draft.notes.trim() || null,
@@ -334,6 +374,11 @@ export function SupplierRfqsPage() {
           created.total_price_pkr
         )}).`
       );
+      setActivePendingRfqIds((prev) => {
+        const next = new Set(prev);
+        next.add(rfqId);
+        return next;
+      });
       setQuoteDrafts((prev) => {
         const next = { ...prev };
         delete next[rfqId];
@@ -342,6 +387,7 @@ export function SupplierRfqsPage() {
       await loadRfqs(statusFilterRef.current, pageRef.current, {
         silent: true,
       });
+      void refreshActivePendingOffers();
     } catch (err) {
       if (!mountedRef.current) {
         return;
@@ -350,6 +396,7 @@ export function SupplierRfqsPage() {
         err instanceof ApiError ? err.message : "Failed to submit quotation."
       );
       if (err instanceof ApiError && err.status === 409) {
+        setStaleConflictIds((prev) => ({ ...prev, [rfqId]: true }));
         setQuoteDrafts((prev) => {
           const next = { ...prev };
           delete next[rfqId];
@@ -359,6 +406,7 @@ export function SupplierRfqsPage() {
           preserveError: true,
           silent: true,
         });
+        void refreshActivePendingOffers();
       }
     } finally {
       if (mountedRef.current) {
@@ -453,14 +501,28 @@ export function SupplierRfqsPage() {
             Showing {rfqs.length} of {total} incoming RFQ(s)
           </p>
           {rfqs.map((rfq) => {
-            const canQuote = rfq.status === "OPEN" || rfq.status === "QUOTED";
-            const canDecline = rfq.status === "OPEN";
+            const isInvitedOnly =
+              Array.isArray(rfq.eligible_supplier_ids) &&
+              rfq.eligible_supplier_ids.length > 0 &&
+              !rfq.eligible_supplier_ids.includes(rfq.supplier_id);
+            const hasActiveOffer =
+              rfq.has_active_quotation === true ||
+              activePendingRfqIds.has(rfq.id);
+            const canQuote =
+              (rfq.status === "OPEN" || rfq.status === "QUOTED") &&
+              !hasActiveOffer;
+            const canDecline =
+              rfq.status === "OPEN" &&
+              (rfq.can_decline !== undefined && rfq.can_decline !== null
+                ? rfq.can_decline
+                : !isInvitedOnly);
             const quoteDraft = quoteDrafts[rfq.id];
             const isDeclining = Object.prototype.hasOwnProperty.call(
               declineDrafts,
               rfq.id
             );
             const isSubmitting = Boolean(submittingIds[rfq.id]);
+            const isStaleBlocked = Boolean(staleConflictIds[rfq.id]);
             const previewTotal = quoteDraft
               ? computeExactPkrTotal(quoteDraft.quantity, quoteDraft.unitPrice)
               : null;
@@ -539,7 +601,7 @@ export function SupplierRfqsPage() {
                   )}
                 </div>
 
-                {(canQuote || canDecline) && (
+                {(canQuote || canDecline || hasActiveOffer) && (
                   <div className="mt-4 border-t border-slate-100 pt-3">
                     {canQuote && quoteDraft ? (
                       <div className="space-y-3 rounded-lg border border-brand-100 bg-brand-50/40 p-4">
@@ -734,10 +796,20 @@ export function SupplierRfqsPage() {
                         </div>
                       </div>
                     ) : (
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {hasActiveOffer && (
+                          <Link
+                            to="/supplier/quotations"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100"
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                            Active Quotation Submitted
+                          </Link>
+                        )}
                         {canQuote && (
                           <button
                             type="button"
+                            disabled={isSubmitting || isStaleBlocked}
                             onClick={() => {
                               setDeclineDrafts((prev) => {
                                 const next = { ...prev };
@@ -756,7 +828,7 @@ export function SupplierRfqsPage() {
                               }));
                               setError(null);
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-800"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <FileText className="h-3.5 w-3.5" />
                             Submit Quotation
@@ -765,6 +837,7 @@ export function SupplierRfqsPage() {
                         {canDecline && (
                           <button
                             type="button"
+                            disabled={isSubmitting || isStaleBlocked}
                             onClick={() => {
                               setQuoteDrafts((prev) => {
                                 const next = { ...prev };
@@ -776,7 +849,7 @@ export function SupplierRfqsPage() {
                                 [rfq.id]: "",
                               }));
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <XCircle className="h-3.5 w-3.5" />
                             Decline RFQ
