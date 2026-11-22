@@ -1,4 +1,4 @@
-# Stage 3B Completion & Independent Review Handoff Report — Supplier Quotations (Fix Round 3)
+# Stage 3B Completion & Independent Review Handoff Report — Supplier Quotations (Fix Round 4)
 
 **Repository:** `C:\Users\Huzai\OneDrive\Desktop\b2b-ai-marketplace`  
 **Branch:** `stage3b-quotations` (branched cleanly from verified `main` @ `539ff081e4bfdd8d25af0e037cf92ccd5208a94c`)  
@@ -6,41 +6,36 @@
 
 ---
 
-## 1. All Five Fix Round 3 Findings Resolved
+## 1. Fix Round 4 — Two Migration 0008 Defects Resolved
 
-1. **P2 — Supplier Invitations Lost During Migration (`backend/alembic/versions/0008_stage3b_multi_supplier.py`):**
-   - Before dropping `rfq_invited_suppliers` during `0008 → 0007` downgrade, non-primary supplier invitations are preserved inside a temporary FK-free PostgreSQL table `rfq_invited_suppliers_0008_archive` (created only when non-primary invitation rows exist, keeping empty and single-supplier rollbacks spotless).
-   - During subsequent `0007 → 0008` upgrade, primary suppliers (from `rfqs`), quoted suppliers (from `quotations`), and all preserved invitations from `rfq_invited_suppliers_0008_archive` (for still-existing RFQs and suppliers) are restored atomically, and the temporary archive table is dropped immediately so zero schema drift remains at `head`.
-2. **P2 — Expired Quotation History (`backend/app/services/quotation_service.py`, `frontend/src/pages/BuyerQuotationsPage.tsx`):**
-   - Applied the same expiry guard to `reject_buyer_quotation` as `accept_buyer_quotation`: attempting to reject a lapsed quotation (`valid_until < date.today()`) returns HTTP `409 Conflict` without mutating `status`, `is_expired`, or `rejected_at`.
-   - Disabled **Reject Quotation** alongside **Accept Quotation** when `q.is_expired` is true on `BuyerQuotationsPage.tsx`.
-3. **P2 — Outdated Supplier Permissions (`frontend/src/pages/SupplierRfqsPage.tsx`):**
-   - Gave authoritative `rfq.has_active_quotation` boolean precedence over asynchronous `getSupplierQuotations` responses (`typeof rfq.has_active_quotation === "boolean" ? rfq.has_active_quotation : activePendingRfqIds.has(rfq.id)`), preventing older out-of-order pending-offer list responses from hiding **Submit Quotation** when genuinely allowed.
-4. **P3 — Offline Alembic Downgrade (`backend/alembic/versions/0008_stage3b_multi_supplier.py`):**
-   - Replaced the connection-dependent `bind.execute(...).scalar_one()` check with an executable PostgreSQL `DO $$ ... RAISE EXCEPTION ... END $$;` block so both online execution and offline SQL generation (`alembic downgrade 0008_stage3b_multi_supplier:0007_stage3b_quotations --sql` and `alembic upgrade 0007_stage3b_quotations:0008_stage3b_multi_supplier --sql`) succeed with executable integrity checks.
-5. **P3 — Supplier Invitation Limit (`frontend/src/pages/BuyerRfqsPage.tsx`, `frontend/src/pages/ProductDetailPage.tsx`):**
-   - Enforced the API's `MAX_INVITED_SUPPLIERS = 20` limit client-side in both buyer invitation forms with live `Selected: N / 20` counters, inline warnings, and submit-time validation errors that block invalid >20-supplier requests while preserving backend validation as final authority.
+1. **P2 — Non-Public Schema Migration (`backend/alembic/versions/0008_stage3b_multi_supplier.py`):**
+   - **Root Cause:** `0008.downgrade()` created `rfq_invited_suppliers_0008_archive` in the active schema (`search_path`), while `0008.upgrade()` checked `to_regclass('public.rfq_invited_suppliers_0008_archive')` — missing non-public schema archives and risking cross-schema interference with `public`.
+   - **Fix:** Both `downgrade()` and `upgrade()` resolve the exact schema owning `rfq_invited_suppliers` via `pg_class`/`pg_namespace` (`WHERE c.oid = to_regclass('rfq_invited_suppliers')`) and perform all archive existence checks, table creation, inserts, restores, and drops using schema-qualified, identifier-quoted dynamic SQL (`format('%I.%I', target_schema, 'rfq_invited_suppliers_0008_archive')`). Works identically in `public`, non-public `search_path=review_schema`, and offline `--sql` mode without touching tables in other schemas.
+2. **P3 — Preserve Original Invitation Identity (`backend/alembic/versions/0008_stage3b_multi_supplier.py`):**
+   - **Root Cause:** `0008.downgrade()` excluded primary supplier invitation rows from the archive, and `0008.upgrade()` ran primary (`rfqs`) and quotation-derived (`quotations`) backfills before archive restoration, overwriting original `rfq_invited_suppliers` UUIDs and timestamps for primary and quoted invitees.
+   - **Fix:** `downgrade()` archives all existing `rfq_invited_suppliers` rows (primary, quoted invitee, and unquoted invitee) whenever the table is non-empty, and `upgrade()` restores archived rows FIRST (filtering safely against still-existing `rfqs` and `supplier_profiles` and dropping the archive table immediately), running `rfqs` and `quotations` fallback backfills only for genuinely missing rows (`ON CONFLICT (rfq_id, supplier_id) DO NOTHING`).
 
 ---
 
 ## 2. TDD & Verification Evidence
 
-### TDD Red Phase (Before Fix Round 3 Implementation)
-- `pytest tests/test_stage3b_fix_round2_independent.py`: **3 failed, 1 passed** (reproducing lost invitations across `0008 → 0007 → 0008`, offline `--sql` `AttributeError`, and lapsed-quote rejection rewriting expiry history).
-- `vitest run src/__tests__/Stage3BFixRound2Independent.test.tsx`: **2 failed, 0 passed** (reproducing stale `getSupplierQuotations` override and >20 supplier invitation submission).
+### TDD Red Phase (Before Fix Round 4)
+- `pytest tests/test_stage3b_migration_safety.py -v`: **3 failed, 0 passed** (reproducing UUID/timestamp overwrite on primary & quoted invitees and failure under `search_path=review_schema` with `public` sentinel table).
 
 ### Final Local Verification (Isolated `b2b_ai_marketplace_test` DB Only)
-| Check | Result |
+| Suite | Result |
 |---|---|
-| **Alembic Online Round-Trip & Offline SQL** (`head → base → head` + populated `0008 → 0007 → 0008` + `--sql` upgrade & downgrade) | **PASS** — `0008_stage3b_multi_supplier (head)`, zero archive table leak, zero ORM/DB drift |
-| **Backend Pytest Suite** (`pytest -v`) | **146 passed, 0 failed** (91 Stage 1/2 + 21 Stage 3A + 16 Stage 3B + 7 Round 1 + 7 Round 2 + 4 Round 3 independent tests) |
-| **Frontend Vitest Suite** (`npm test -- --run`) | **61 passed, 0 failed** across 10 files (11 Stage 1/2 + 18 Stage 3A + 14 Stage 3B + 9 Round 1 + 7 Round 2 + 2 Round 3 independent tests) |
-| **Frontend Production Build** (`tsc -b && vite build`) | **PASS** (0 TypeScript or Vite build errors) |
+| **Alembic Online Empty Round-Trip** (`head → base → head → current`) | **PASS** — `0008_stage3b_multi_supplier (head)`, zero archive leak, zero ORM/DB drift |
+| **Alembic Populated Public & Non-Public Round-Trips** (`public` + `search_path=review_schema` + `public` sentinel isolation + deleted-reference safety + atomic rollback on duplicate `ACCEPTED`) | **PASS** — exact row-for-row UUID and timestamp equality, retained supplier access (`200`), preserved accepted agreements, zero archive leftover, untouched `public` sentinel |
+| **Alembic Offline SQL Generation & Direct Execution** (`downgrade 0008:0007 --sql` & `upgrade 0007:0008 --sql`) | **PASS** — executes cleanly against isolated PostgreSQL schema and preserves exact invitation rows |
+| **Backend Pytest Suite** (`pytest -v`) | **150 passed, 0 failed** (including 4 new permanent tests in `backend/tests/test_stage3b_migration_safety.py` + all prior Stage 1/2/3A/3B & Codex independent suites) |
+| **Frontend Vitest Suite** (`npm test -- --run`) | **61 passed, 0 failed** across 10 files |
+| **Frontend Production Build** (`tsc -b && vite build`) | **PASS** (0 errors) |
 | **Playwright Real-Browser Chrome E2E** (`stage1`, `stage2`, `stage3a_rfq`, `stage3b_quotations`, `stage3b_invitations`) | **6 passed, 0 failed** + live Uvicorn zero-query structured log assertions passed |
 
 ---
 
-## 3. Remaining Limitations & Deferred Scope
-- **Stage 3C (Bulk Orders & Stock Reservation):** Accepting a quotation freezes the commercial agreement snapshot only; order creation and atomic inventory reservation (`available_quantity → reserved_quantity`) remain deferred to Stage 3C.
-- **Stage 3D (Order Tracking):** Supplier dispatch/tracking updates and buyer order timelines remain deferred to Stage 3D.
-- **Background Expiry Sweep:** Lapsed offers are enforced deterministically across query filters, serialization, and locked lifecycle mutations; a scheduled background sweep worker is deferred.
+## 3. Remaining Deferred Scope
+- **Stage 3C (Bulk Orders & Stock Reservation):** Accepting a quotation freezes its commercial agreement snapshot only; order creation and atomic inventory reservation remain deferred to Stage 3C.
+- **Stage 3D (Order Tracking):** Dispatch updates and buyer tracking timelines remain deferred to Stage 3D.
+- **Background Expiry Sweep:** Expiry is enforced deterministically on query filters, serialization, and locked lifecycle writes; a scheduled background sweep worker is deferred.

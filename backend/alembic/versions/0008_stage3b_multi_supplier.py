@@ -1,4 +1,4 @@
-"""Stage 3B Fix Round 1/2/3: Multi-supplier RFQ eligibility and per-supplier pending / per-RFQ accepted quotation indexes.
+"""Stage 3B Fix Round 1/2/3/4: Multi-supplier RFQ eligibility and per-supplier pending / per-RFQ accepted quotation indexes.
 
 Revision ID: 0008_stage3b_multi_supplier
 Revises: 0007_stage3b_quotations
@@ -16,11 +16,16 @@ Rollback & Restoration Policy (0008 <-> 0007):
      retain one canonical PENDING offer (preferring the RFQ's primary supplier first, then
      earliest `created_at ASC, id ASC`) and transition extra competing PENDING rows to
      `WITHDRAWN` with an audit `decision_reason`, preserving full quotation history.
-- Before dropping `rfq_invited_suppliers` during downgrade, preserve any non-primary supplier
-  invitations in `rfq_invited_suppliers_0008_archive` (only created when non-primary rows exist,
-  so empty/single-supplier rollbacks leave zero extra tables). On subsequent `0007 -> 0008`
-  upgrade, restore preserved invitations (for still-existing RFQs and suppliers) alongside
-  primary and quoted suppliers, then drop the temporary archive table cleanly.
+- Before dropping `rfq_invited_suppliers` during downgrade, preserve all existing invitation
+  rows (primary, quoted invitees, and unquoted invitees with their exact UUIDs and timestamps)
+  in `<active_schema>.rfq_invited_suppliers_0008_archive`, resolved strictly against the schema
+  owning `rfq_invited_suppliers` via `pg_class`/`pg_namespace` and `format('%I.%I', ...)`
+  (only created when invitation rows exist, so empty rollbacks leave zero extra tables and
+  tables in other schemas such as `public` are never touched).
+- On subsequent `0007 -> 0008` upgrade, restore archived invitations FIRST (preserving exact
+  original UUIDs and timestamps for still-existing RFQs and suppliers) and drop the archive
+  table immediately, then run fallback primary (`rfqs`) and quotation-derived (`quotations`)
+  backfills only for genuinely missing invitations (`ON CONFLICT DO NOTHING`).
 """
 
 from typing import Sequence, Union
@@ -72,7 +77,46 @@ def upgrade() -> None:
         unique=True,
     )
 
-    # 1) Backfill each RFQ's primary supplier as explicitly eligible.
+    # 1) Restore archived invitations FIRST from the exact schema owning `rfq_invited_suppliers`
+    #    so original UUIDs and timestamps are preserved verbatim across 0008 -> 0007 -> 0008
+    #    in both public and non-public schemas, then drop the temporary archive table.
+    op.execute(
+        """
+        DO $$
+        DECLARE
+            target_schema TEXT;
+            archive_table TEXT := 'rfq_invited_suppliers_0008_archive';
+            archive_reg REGCLASS;
+        BEGIN
+            SELECT n.nspname
+            INTO target_schema
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.oid = to_regclass('rfq_invited_suppliers');
+
+            archive_reg := to_regclass(format('%I.%I', target_schema, archive_table));
+            IF archive_reg IS NOT NULL THEN
+                EXECUTE format(
+                    'INSERT INTO %I.rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at) '
+                    'SELECT a.id, a.rfq_id, a.supplier_id, a.created_at, a.updated_at '
+                    'FROM %I.%I a '
+                    'WHERE EXISTS (SELECT 1 FROM %I.rfqs r WHERE r.id = a.rfq_id) '
+                    '  AND EXISTS (SELECT 1 FROM %I.supplier_profiles sp WHERE sp.id = a.supplier_id) '
+                    'ON CONFLICT (rfq_id, supplier_id) DO NOTHING',
+                    target_schema,
+                    target_schema,
+                    archive_table,
+                    target_schema,
+                    target_schema
+                );
+
+                EXECUTE format('DROP TABLE %I.%I', target_schema, archive_table);
+            END IF;
+        END $$;
+        """
+    )
+
+    # 2) Fallback backfill: register each RFQ's primary supplier only if not already restored.
     #    gen_random_uuid() is built into PostgreSQL 13+ (no extension required).
     op.execute(
         """
@@ -83,7 +127,7 @@ def upgrade() -> None:
         """
     )
 
-    # 2) Backfill any supplier that already has quotation history on an RFQ (defense-in-depth).
+    # 3) Fallback backfill: register any supplier with quotation history only if missing from archive.
     op.execute(
         """
         INSERT INTO rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at)
@@ -96,26 +140,6 @@ def upgrade() -> None:
         FROM quotations q
         GROUP BY q.rfq_id, q.supplier_id
         ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
-        """
-    )
-
-    # 3) Restore any non-primary invitations archived during a prior 0008 -> 0007 downgrade,
-    #    then remove the temporary archive table so the 0008 schema remains drift-free.
-    op.execute(
-        """
-        DO $$
-        BEGIN
-            IF to_regclass('public.rfq_invited_suppliers_0008_archive') IS NOT NULL THEN
-                INSERT INTO rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at)
-                SELECT a.id, a.rfq_id, a.supplier_id, a.created_at, a.updated_at
-                FROM rfq_invited_suppliers_0008_archive a
-                WHERE EXISTS (SELECT 1 FROM rfqs r WHERE r.id = a.rfq_id)
-                  AND EXISTS (SELECT 1 FROM supplier_profiles sp WHERE sp.id = a.supplier_id)
-                ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
-
-                DROP TABLE rfq_invited_suppliers_0008_archive;
-            END IF;
-        END $$;
         """
     )
 
@@ -160,36 +184,53 @@ def downgrade() -> None:
         """
     )
 
-    # 1) Preserve non-primary supplier invitations across 0008 -> 0007 -> 0008 round-trips
-    #    without attaching FKs that would block deeper downgrades (e.g., downgrade base).
-    #    The archive table is created only when non-primary invitation rows exist.
+    # 1) Preserve all existing invitation rows (primary, quoted, and unquoted) with their exact
+    #    original UUIDs and timestamps inside the exact schema owning `rfq_invited_suppliers`.
+    #    Archive table has no FKs so deeper downgrades (e.g., downgrade base) never block,
+    #    and is created only when invitation rows exist.
     op.execute(
         """
         DO $$
+        DECLARE
+            target_schema TEXT;
+            archive_table TEXT := 'rfq_invited_suppliers_0008_archive';
+            has_rows BOOLEAN;
         BEGIN
-            IF EXISTS (
-                SELECT 1
-                FROM rfq_invited_suppliers ris
-                JOIN rfqs r ON r.id = ris.rfq_id
-                WHERE ris.supplier_id <> r.supplier_id
-            ) THEN
-                CREATE TABLE IF NOT EXISTS rfq_invited_suppliers_0008_archive (
-                    id UUID NOT NULL,
-                    rfq_id UUID NOT NULL,
-                    supplier_id UUID NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    PRIMARY KEY (rfq_id, supplier_id)
+            SELECT n.nspname
+            INTO target_schema
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.oid = to_regclass('rfq_invited_suppliers');
+
+            EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.rfq_invited_suppliers)', target_schema)
+            INTO has_rows;
+
+            IF has_rows THEN
+                EXECUTE format(
+                    'CREATE TABLE IF NOT EXISTS %I.%I ('
+                    '  id UUID NOT NULL,'
+                    '  rfq_id UUID NOT NULL,'
+                    '  supplier_id UUID NOT NULL,'
+                    '  created_at TIMESTAMPTZ NOT NULL,'
+                    '  updated_at TIMESTAMPTZ NOT NULL,'
+                    '  PRIMARY KEY (rfq_id, supplier_id)'
+                    ')',
+                    target_schema,
+                    archive_table
                 );
 
-                INSERT INTO rfq_invited_suppliers_0008_archive (
-                    id, rfq_id, supplier_id, created_at, updated_at
-                )
-                SELECT ris.id, ris.rfq_id, ris.supplier_id, ris.created_at, ris.updated_at
-                FROM rfq_invited_suppliers ris
-                JOIN rfqs r ON r.id = ris.rfq_id
-                WHERE ris.supplier_id <> r.supplier_id
-                ON CONFLICT (rfq_id, supplier_id) DO NOTHING;
+                EXECUTE format(
+                    'INSERT INTO %I.%I (id, rfq_id, supplier_id, created_at, updated_at) '
+                    'SELECT ris.id, ris.rfq_id, ris.supplier_id, ris.created_at, ris.updated_at '
+                    'FROM %I.rfq_invited_suppliers ris '
+                    'ON CONFLICT (rfq_id, supplier_id) DO UPDATE SET '
+                    '  id = EXCLUDED.id, '
+                    '  created_at = EXCLUDED.created_at, '
+                    '  updated_at = EXCLUDED.updated_at',
+                    target_schema,
+                    archive_table,
+                    target_schema
+                );
             END IF;
         END $$;
         """

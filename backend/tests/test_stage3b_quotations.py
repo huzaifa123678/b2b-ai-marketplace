@@ -1226,7 +1226,9 @@ def test_stage3b_0008_offline_upgrade_and_downgrade_sql_and_zero_archive_leak(
     up_cfg.output_buffer = up_buf
     command.upgrade(up_cfg, "0007_stage3b_quotations:0008_stage3b_multi_supplier", sql=True)
     up_sql = up_buf.getvalue()
-    assert "DROP TABLE rfq_invited_suppliers_0008_archive" in up_sql
+    assert "DROP TABLE %I.%I" in up_sql
+    assert "rfq_invited_suppliers_0008_archive" in up_sql
+    assert "public.rfq_invited_suppliers_0008_archive" not in up_sql
     assert "ix_quotations_one_pending_per_rfq_supplier" in up_sql
     assert "ix_quotations_one_accepted_per_rfq" in up_sql
 
