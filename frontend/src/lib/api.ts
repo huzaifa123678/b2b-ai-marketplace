@@ -31,7 +31,10 @@ import type {
 import type {
   OrderCancelPayload,
   OrderCreatePayload,
+  OrderDeliverPayload,
   OrderDetail,
+  OrderProcessingPayload,
+  OrderShipPayload,
   PaginatedOrderResponse,
 } from "../types/order";
 import type {
@@ -616,6 +619,7 @@ export const api = {
 
   getBuyerOrders: (params?: {
     status?: string;
+    q?: string;
     page?: number;
     page_size?: number;
   }) =>
@@ -639,6 +643,7 @@ export const api = {
 
   getSupplierOrders: (params?: {
     status?: string;
+    q?: string;
     page?: number;
     page_size?: number;
   }) =>
@@ -651,6 +656,27 @@ export const api = {
     apiRequest<OrderDetail>(`/supplier/orders/${orderId}`, {
       method: "GET",
       auth: true,
+    }),
+
+  processSupplierOrder: (orderId: string, payload?: OrderProcessingPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/process`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  shipSupplierOrder: (orderId: string, payload: OrderShipPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/ship`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  deliverSupplierOrder: (orderId: string, payload?: OrderDeliverPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/deliver`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
     }),
 
   cancelSupplierOrder: (orderId: string, payload?: OrderCancelPayload) =>

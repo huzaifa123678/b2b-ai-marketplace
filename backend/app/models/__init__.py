@@ -3,7 +3,7 @@
 from app.models.buyer_profile import BuyerProfile
 from app.models.category import Category
 from app.models.inventory import InventoryRecord
-from app.models.order import Order, OrderStatus, ReservationStatus
+from app.models.order import Order, OrderStatus, OrderStatusEvent, ReservationStatus
 from app.models.pricing_tier import ProductPricingTier
 from app.models.product import Product
 from app.models.product_image import ProductImage
@@ -33,5 +33,6 @@ __all__ = [
     "QuotationStatus",
     "Order",
     "OrderStatus",
+    "OrderStatusEvent",
     "ReservationStatus",
 ]

@@ -82,4 +82,4 @@ def test_fresh_upgrade_cannot_commit_with_a_concurrent_orphaned_reservation(
     finally:
         with connect(dsn) as cleanup:
             cleanup.execute("UPDATE inventory_records SET reserved_quantity=0 WHERE product_id=%s", (product,))
-        command.upgrade(migration_config, head)
+        command.upgrade(migration_config, "head")

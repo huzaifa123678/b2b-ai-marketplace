@@ -1,11 +1,13 @@
-"""Supplier business profile and dashboard schemas."""
+"""Supplier business profile and Stage 4 dashboard schemas."""
 
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.schemas.auth import normalize_optional_str
+from app.schemas.buyer import MonthlyOrderTrendPoint, OrderStatusBucket
 
 
 class SupplierProfileResponse(BaseModel):
@@ -80,6 +82,61 @@ class SupplierProfileUpdateRequest(BaseModel):
         return normalize_optional_str(value)
 
 
+class SupplierDashboardProductItem(BaseModel):
+    id: UUID
+    name: str
+    sku: str | None = None
+    is_active: bool
+    is_admin_suspended: bool
+    base_price_pkr: Decimal
+    available_quantity: int
+    reserved_quantity: int
+    low_stock_threshold: int
+    is_low_stock: bool
+
+
+class SupplierDashboardRFQItem(BaseModel):
+    id: UUID
+    rfq_number: str
+    buyer_company_name: str
+    product_name_snapshot: str
+    requested_quantity: int
+    unit_of_measure_snapshot: str
+    delivery_city: str | None = None
+    status: str
+    has_submitted_quotation: bool
+    created_at: datetime
+
+
+class SupplierDashboardQuotationItem(BaseModel):
+    id: UUID
+    quotation_number: str
+    rfq_id: UUID
+    rfq_number: str
+    buyer_company_name: str
+    product_name_snapshot: str
+    quoted_quantity: int
+    total_price_pkr: Decimal
+    delivery_lead_time_days: int
+    status: str
+    created_at: datetime
+
+
+class SupplierDashboardOrderItem(BaseModel):
+    id: UUID
+    order_number: str
+    buyer_company_name: str
+    product_name_snapshot: str
+    ordered_quantity: int
+    unit_of_measure_snapshot: str
+    total_price_pkr: Decimal
+    status: str
+    carrier_name: str | None = None
+    tracking_number: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
 class SupplierDashboardMetrics(BaseModel):
     profile_completion_percent: int
     verification_status: str
@@ -87,6 +144,19 @@ class SupplierDashboardMetrics(BaseModel):
     total_listed_products: int
     pending_quotations: int
     total_received_orders: int
+    # Stage 4 expanded KPIs
+    active_listings_count: int = 0
+    available_inventory_units: int = 0
+    reserved_inventory_units: int = 0
+    low_stock_products_count: int = 0
+    rfqs_received_count: int = 0
+    pending_rfqs_count: int = 0
+    quotations_submitted_count: int = 0
+    quotations_accepted_count: int = 0
+    orders_requiring_action: int = 0
+    delivered_orders: int = 0
+    cancelled_orders: int = 0
+    confirmed_order_value_pkr: Decimal = Decimal("0.00")
 
 
 class SupplierDashboardResponse(BaseModel):
@@ -96,3 +166,10 @@ class SupplierDashboardResponse(BaseModel):
     role: str
     profile: SupplierProfileResponse
     metrics: SupplierDashboardMetrics
+    recent_products: list[SupplierDashboardProductItem] = Field(default_factory=list)
+    low_stock_alerts: list[SupplierDashboardProductItem] = Field(default_factory=list)
+    rfq_opportunities: list[SupplierDashboardRFQItem] = Field(default_factory=list)
+    recent_quotations: list[SupplierDashboardQuotationItem] = Field(default_factory=list)
+    recent_orders: list[SupplierDashboardOrderItem] = Field(default_factory=list)
+    order_status_distribution: list[OrderStatusBucket] = Field(default_factory=list)
+    monthly_order_trends: list[MonthlyOrderTrendPoint] = Field(default_factory=list)

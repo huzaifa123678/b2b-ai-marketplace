@@ -20,6 +20,7 @@ from app.models import (
     Category,
     InventoryRecord,
     Order,
+    OrderStatusEvent,
     Product,
     ProductImage,
     ProductPricingTier,
@@ -103,7 +104,33 @@ def apply_test_migrations() -> Generator[None, None, None]:
     test_engine.dispose()
 
 
+def _ensure_head_schema(db: Session) -> None:
+    from sqlalchemy import text
+
+    try:
+        current_rev = db.scalar(text("SELECT version_num FROM alembic_version"))
+    except Exception:
+        db.rollback()
+        current_rev = None
+    if current_rev != "0010_stage3d_order_tracking":
+        db.rollback()
+        backend_dir = Path(__file__).resolve().parents[1]
+        alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+        alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        original_db_url = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = TEST_DB_URL
+        try:
+            command.upgrade(alembic_cfg, "head")
+        finally:
+            if original_db_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = original_db_url
+
+
 def _cleanup_test_tables(db: Session) -> None:
+    _ensure_head_schema(db)
+    db.execute(delete(OrderStatusEvent))
     db.execute(delete(Order))
     db.execute(delete(Quotation))
     db.execute(delete(RFQInvitedSupplier))

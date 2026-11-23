@@ -1,9 +1,9 @@
-"""Stage 3C Bulk Order & Atomic Inventory Reservation service.
+"""Stage 3C & 3D Bulk Order, Atomic Inventory Reservation, and Fulfillment Tracking service.
 
-Deterministic Lock Order (deadlock-free across Stage 2/3A/3B/3C):
+Deterministic Lock Order (deadlock-free across Stage 2/3A/3B/3C/3D):
 1. Product (`SELECT ... FOR UPDATE` on supplier/admin edits; `SELECT ... FOR SHARE` on order placement)
 2. Quotation (`SELECT ... FOR UPDATE` on order placement)
-3. Order (`SELECT ... FOR UPDATE` on order cancellation)
+3. Order (`SELECT ... FOR UPDATE` on order cancellation and fulfillment transitions)
 4. InventoryRecord (`SELECT ... FOR UPDATE` on reservation, release, and supplier stock updates)
 """
 
@@ -14,9 +14,9 @@ import math
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.logging_config import log_structured_event
 from app.models import (
@@ -24,6 +24,7 @@ from app.models import (
     InventoryRecord,
     Order,
     OrderStatus,
+    OrderStatusEvent,
     Product,
     Quotation,
     QuotationStatus,
@@ -34,7 +35,11 @@ from app.models import (
 from app.schemas.order import (
     OrderCancelRequest,
     OrderCreateRequest,
+    OrderDeliverRequest,
     OrderDetailResponse,
+    OrderProcessingRequest,
+    OrderShipRequest,
+    OrderStatusEventResponse,
     PaginatedOrderResponse,
 )
 
@@ -43,9 +48,22 @@ TWO_PLACES = Decimal("0.01")
 MAX_ORDER_NUMBER_RETRIES = 5
 MAX_TOTAL_INVENTORY_CAPACITY = 100_000_000
 
+# Formal server-side order fulfillment transition matrix
+ALLOWED_ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
+    OrderStatus.CONFIRMED.value: frozenset({OrderStatus.PROCESSING.value, OrderStatus.CANCELLED.value}),
+    OrderStatus.PROCESSING.value: frozenset({OrderStatus.SHIPPED.value}),
+    OrderStatus.SHIPPED.value: frozenset({OrderStatus.DELIVERED.value}),
+    OrderStatus.DELIVERED.value: frozenset(),
+    OrderStatus.CANCELLED.value: frozenset(),
+}
+
 
 def _quantize_pkr(amount: Decimal) -> Decimal:
     return amount.quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
+
+
+def _escape_like_pattern(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _order_eager_options():
@@ -54,6 +72,7 @@ def _order_eager_options():
         joinedload(Order.rfq),
         joinedload(Order.buyer),
         joinedload(Order.supplier),
+        selectinload(Order.status_events),
     )
 
 
@@ -89,6 +108,19 @@ def _validate_idempotency_key(raw_key: str | None) -> str | None:
 
 
 def _serialize_order(order: Order) -> OrderDetailResponse:
+    events = [
+        OrderStatusEventResponse(
+            id=ev.id,
+            from_status=ev.from_status,
+            to_status=ev.to_status,
+            actor_role=ev.actor_role,
+            note=ev.note,
+            carrier_name=ev.carrier_name,
+            tracking_number=ev.tracking_number,
+            created_at=ev.created_at,
+        )
+        for ev in (order.status_events or [])
+    ]
     return OrderDetailResponse(
         id=order.id,
         order_number=order.order_number,
@@ -99,9 +131,12 @@ def _serialize_order(order: Order) -> OrderDetailResponse:
         buyer_id=order.buyer_id,
         buyer_company_name=order.buyer.company_name,
         buyer_city=order.buyer.city,
+        buyer_phone=order.buyer.phone,
         supplier_id=order.supplier_id,
         supplier_company_name=order.supplier.company_name,
         supplier_city=order.supplier.city,
+        supplier_phone=order.supplier.phone,
+        supplier_contact_email=order.supplier.contact_email,
         product_id=order.product_id,
         inventory_record_id=order.inventory_record_id,
         product_name_snapshot=order.product_name_snapshot,
@@ -121,9 +156,16 @@ def _serialize_order(order: Order) -> OrderDetailResponse:
         reservation_released_at=order.reservation_released_at,
         status=order.status,
         confirmed_at=order.confirmed_at,
+        processing_at=order.processing_at,
+        shipped_at=order.shipped_at,
+        delivered_at=order.delivered_at,
+        carrier_name=order.carrier_name,
+        tracking_number=order.tracking_number,
+        shipment_notes=order.shipment_notes,
         cancelled_at=order.cancelled_at,
         cancelled_by_role=order.cancelled_by_role,
         cancellation_reason=order.cancellation_reason,
+        status_history=events,
         created_at=order.created_at,
         updated_at=order.updated_at,
     )
@@ -154,12 +196,22 @@ def _paginate_orders(
     base_stmt,
     *,
     status_filter: str | None,
+    q: str | None = None,
     page: int,
     page_size: int,
 ) -> PaginatedOrderResponse:
     stmt = base_stmt
     if status_filter:
         stmt = stmt.where(Order.status == status_filter)
+    if q is not None and q.strip():
+        pattern = f"%{_escape_like_pattern(q.strip())}%"
+        stmt = stmt.where(
+            or_(
+                Order.order_number.ilike(pattern, escape="\\"),
+                Order.product_name_snapshot.ilike(pattern, escape="\\"),
+                Order.product_sku_snapshot.ilike(pattern, escape="\\"),
+            )
+        )
 
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -230,8 +282,6 @@ def place_buyer_order(
     owned_product_id: UUID = owned_row[1]
 
     # Consistent global lock order: Product (FOR SHARE) -> Quotation (FOR UPDATE) -> InventoryRecord (FOR UPDATE).
-    # FOR SHARE serializes with supplier/admin Product FOR UPDATE edits (eliminating 40P01 deadlocks and
-    # deactivation races) while remaining compatible with concurrent FOR KEY SHARE / FOR SHARE readers.
     product = db.scalar(
         select(Product)
         .where(Product.id == owned_product_id)
@@ -442,6 +492,19 @@ def place_buyer_order(
             )
 
     assert order is not None
+    # Record initial immutable audit event atomically with order creation
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            from_status=None,
+            to_status=OrderStatus.CONFIRMED.value,
+            actor_role="BUYER",
+            actor_user_id=current_user.id,
+            note="Bulk order placed and confirmed.",
+            created_at=now_utc,
+        )
+    )
+
     try:
         db.commit()
     except IntegrityError:
@@ -474,6 +537,7 @@ def list_buyer_orders(
     current_user: User,
     *,
     status_filter: str | None = None,
+    q: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedOrderResponse:
@@ -482,6 +546,7 @@ def list_buyer_orders(
         db,
         select(Order).where(Order.buyer_id == buyer.id),
         status_filter=status_filter,
+        q=q,
         page=page,
         page_size=page_size,
     )
@@ -509,6 +574,7 @@ def list_supplier_orders(
     current_user: User,
     *,
     status_filter: str | None = None,
+    q: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedOrderResponse:
@@ -517,6 +583,7 @@ def list_supplier_orders(
         db,
         select(Order).where(Order.supplier_id == supplier.id),
         status_filter=status_filter,
+        q=q,
         page=page,
         page_size=page_size,
     )
@@ -539,6 +606,176 @@ def get_supplier_order(
     return _serialize_order(order)
 
 
+def _lock_supplier_order_for_update(
+    db: Session,
+    current_user: User,
+    order_id: UUID,
+    *,
+    action_label: str,
+) -> Order:
+    supplier = _get_supplier_profile_or_404(db, current_user)
+    # Owner-scoped FOR UPDATE ensures unauthorized callers never block another tenant's row lock
+    order = db.scalar(
+        select(Order)
+        .where(Order.id == order_id, Order.supplier_id == supplier.id)
+        .with_for_update()
+    )
+    if order is None:
+        exists_row = db.scalar(select(Order.id).where(Order.id == order_id))
+        if exists_row is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"You are not authorized to {action_label} another supplier's order.",
+            )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+    return order
+
+
+def _assert_transition_allowed(order: Order, target_status: OrderStatus) -> None:
+    allowed = ALLOWED_ORDER_TRANSITIONS.get(order.status, frozenset())
+    if target_status.value not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot transition order from {order.status} to {target_status.value}. "
+                f"Permitted next status(es): {', '.join(sorted(allowed)) or 'none (terminal state)'}."
+            ),
+        )
+
+
+def start_supplier_order_processing(
+    db: Session,
+    current_user: User,
+    order_id: UUID,
+    payload: OrderProcessingRequest | None = None,
+) -> OrderDetailResponse:
+    order = _lock_supplier_order_for_update(db, current_user, order_id, action_label="process")
+    _assert_transition_allowed(order, OrderStatus.PROCESSING)
+
+    now_utc = datetime.now(timezone.utc)
+    note = payload.note if payload is not None else None
+    from_status = order.status
+    order.status = OrderStatus.PROCESSING.value
+    order.processing_at = now_utc
+
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            from_status=from_status,
+            to_status=OrderStatus.PROCESSING.value,
+            actor_role="SUPPLIER",
+            actor_user_id=current_user.id,
+            note=note or "Supplier started order preparation and fulfillment.",
+            created_at=now_utc,
+        )
+    )
+    db.commit()
+    db.expire_all()
+
+    refreshed = db.scalar(select(Order).options(*_order_eager_options()).where(Order.id == order.id))
+    assert refreshed is not None
+    log_structured_event(
+        order_logger,
+        logging.INFO,
+        "order_processing_started",
+        user_id=str(current_user.id),
+        role=current_user.role_name,
+        order_id=str(refreshed.id),
+        outcome="processing",
+    )
+    return _serialize_order(refreshed)
+
+
+def ship_supplier_order(
+    db: Session,
+    current_user: User,
+    order_id: UUID,
+    payload: OrderShipRequest,
+) -> OrderDetailResponse:
+    order = _lock_supplier_order_for_update(db, current_user, order_id, action_label="ship")
+    _assert_transition_allowed(order, OrderStatus.SHIPPED)
+
+    now_utc = datetime.now(timezone.utc)
+    from_status = order.status
+    order.status = OrderStatus.SHIPPED.value
+    order.shipped_at = now_utc
+    order.carrier_name = payload.carrier_name
+    order.tracking_number = payload.tracking_number
+    order.shipment_notes = payload.shipment_notes
+
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            from_status=from_status,
+            to_status=OrderStatus.SHIPPED.value,
+            actor_role="SUPPLIER",
+            actor_user_id=current_user.id,
+            note=payload.shipment_notes or f"Dispatched via {payload.carrier_name}.",
+            carrier_name=payload.carrier_name,
+            tracking_number=payload.tracking_number,
+            created_at=now_utc,
+        )
+    )
+    db.commit()
+    db.expire_all()
+
+    refreshed = db.scalar(select(Order).options(*_order_eager_options()).where(Order.id == order.id))
+    assert refreshed is not None
+    log_structured_event(
+        order_logger,
+        logging.INFO,
+        "order_shipped",
+        user_id=str(current_user.id),
+        role=current_user.role_name,
+        order_id=str(refreshed.id),
+        outcome="shipped",
+    )
+    return _serialize_order(refreshed)
+
+
+def deliver_supplier_order(
+    db: Session,
+    current_user: User,
+    order_id: UUID,
+    payload: OrderDeliverRequest | None = None,
+) -> OrderDetailResponse:
+    order = _lock_supplier_order_for_update(db, current_user, order_id, action_label="deliver")
+    _assert_transition_allowed(order, OrderStatus.DELIVERED)
+
+    now_utc = datetime.now(timezone.utc)
+    note = payload.note if payload is not None else None
+    from_status = order.status
+    order.status = OrderStatus.DELIVERED.value
+    order.delivered_at = now_utc
+
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            from_status=from_status,
+            to_status=OrderStatus.DELIVERED.value,
+            actor_role="SUPPLIER",
+            actor_user_id=current_user.id,
+            note=note or "Order marked delivered to buyer.",
+            created_at=now_utc,
+        )
+    )
+    db.commit()
+    db.expire_all()
+
+    refreshed = db.scalar(select(Order).options(*_order_eager_options()).where(Order.id == order.id))
+    assert refreshed is not None
+    log_structured_event(
+        order_logger,
+        logging.INFO,
+        "order_delivered",
+        user_id=str(current_user.id),
+        role=current_user.role_name,
+        order_id=str(refreshed.id),
+        outcome="delivered",
+    )
+    return _serialize_order(refreshed)
+
+
 def _cancel_order_locked(
     db: Session,
     current_user: User,
@@ -555,7 +792,7 @@ def _cancel_order_locked(
 
     now_utc = datetime.now(timezone.utc)
 
-    # Atomic reservation release with strict accounting validation (never silently clamp corrupted stock)
+    # Atomic reservation release with strict accounting validation across all non-cancelled reserved orders
     if order.reservation_status == ReservationStatus.RESERVED.value:
         if order.inventory_record_id is None or order.reserved_quantity <= 0:
             db.rollback()
@@ -578,7 +815,7 @@ def _cancel_order_locked(
             db.scalar(
                 select(func.coalesce(func.sum(Order.reserved_quantity), 0)).where(
                     Order.inventory_record_id == inv.id,
-                    Order.status == OrderStatus.CONFIRMED.value,
+                    Order.status != OrderStatus.CANCELLED.value,
                     Order.reservation_status == ReservationStatus.RESERVED.value,
                 )
             )
@@ -622,6 +859,18 @@ def _cancel_order_locked(
     order.cancelled_by_role = cancelled_by_role
     order.cancellation_reason = payload.reason if payload is not None else None
 
+    db.add(
+        OrderStatusEvent(
+            order_id=order.id,
+            from_status=OrderStatus.CONFIRMED.value,
+            to_status=OrderStatus.CANCELLED.value,
+            actor_role=cancelled_by_role,
+            actor_user_id=current_user.id,
+            note=order.cancellation_reason or f"Order cancelled by {cancelled_by_role.lower()}.",
+            created_at=now_utc,
+        )
+    )
+
     db.commit()
     db.expire_all()
 
@@ -649,7 +898,6 @@ def cancel_buyer_order(
     payload: OrderCancelRequest | None = None,
 ) -> OrderDetailResponse:
     buyer = _get_buyer_profile_or_404(db, current_user)
-    # Owner-scoped FOR UPDATE ensures unauthorized callers never block another tenant's lock
     order = db.scalar(
         select(Order)
         .where(Order.id == order_id, Order.buyer_id == buyer.id)
@@ -679,21 +927,7 @@ def cancel_supplier_order(
     order_id: UUID,
     payload: OrderCancelRequest | None = None,
 ) -> OrderDetailResponse:
-    supplier = _get_supplier_profile_or_404(db, current_user)
-    order = db.scalar(
-        select(Order)
-        .where(Order.id == order_id, Order.supplier_id == supplier.id)
-        .with_for_update()
-    )
-    if order is None:
-        exists_row = db.scalar(select(Order.id).where(Order.id == order_id))
-        if exists_row is not None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You are not authorized to cancel another supplier's order.",
-            )
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-
+    order = _lock_supplier_order_for_update(db, current_user, order_id, action_label="cancel")
     return _cancel_order_locked(
         db,
         current_user,
@@ -707,6 +941,7 @@ def list_admin_orders(
     db: Session,
     *,
     status_filter: str | None = None,
+    q: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> PaginatedOrderResponse:
@@ -714,6 +949,7 @@ def list_admin_orders(
         db,
         select(Order),
         status_filter=status_filter,
+        q=q,
         page=page,
         page_size=page_size,
     )

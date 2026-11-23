@@ -77,6 +77,58 @@ export interface BuyerProfileUpdatePayload {
   procurement_notes?: string | null;
 }
 
+export interface OrderStatusBucket {
+  status: string;
+  count: number;
+}
+
+export interface MonthlyOrderTrendPoint {
+  month: string;
+  label: string;
+  order_count: number;
+  order_value_pkr: string;
+}
+
+export interface BuyerDashboardRFQItem {
+  id: string;
+  rfq_number: string;
+  product_name_snapshot: string;
+  requested_quantity: number;
+  unit_of_measure_snapshot: string;
+  status: string;
+  quotation_count: number;
+  created_at: string;
+}
+
+export interface BuyerDashboardQuotationItem {
+  id: string;
+  quotation_number: string;
+  rfq_id: string;
+  rfq_number: string;
+  supplier_company_name: string;
+  product_name_snapshot: string;
+  quoted_quantity: number;
+  total_price_pkr: string;
+  delivery_lead_time_days: number;
+  status: string;
+  created_at: string;
+}
+
+export interface BuyerDashboardOrderItem {
+  id: string;
+  order_number: string;
+  product_name_snapshot: string;
+  supplier_company_name: string;
+  ordered_quantity: number;
+  unit_of_measure_snapshot: string;
+  total_price_pkr: string;
+  status: string;
+  carrier_name?: string | null;
+  tracking_number?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface BuyerDashboardResponse {
   user_id: string;
   full_name: string;
@@ -90,7 +142,18 @@ export interface BuyerDashboardResponse {
     pending_orders: number;
     completed_orders: number;
     received_quotations: number;
+    total_rfqs?: number;
+    active_rfqs?: number;
+    orders_in_progress?: number;
+    delivered_orders?: number;
+    cancelled_orders?: number;
+    total_order_value_pkr?: string;
   };
+  recent_rfqs?: BuyerDashboardRFQItem[];
+  recent_quotations?: BuyerDashboardQuotationItem[];
+  recent_orders?: BuyerDashboardOrderItem[];
+  order_status_distribution?: OrderStatusBucket[];
+  monthly_order_trends?: MonthlyOrderTrendPoint[];
 }
 
 export interface SupplierProfile {
@@ -129,6 +192,61 @@ export interface SupplierProfileUpdatePayload {
   country?: string | null;
 }
 
+export interface SupplierDashboardProductItem {
+  id: string;
+  name: string;
+  sku: string | null;
+  is_active: boolean;
+  is_admin_suspended: boolean;
+  base_price_pkr: string;
+  available_quantity: number;
+  reserved_quantity: number;
+  low_stock_threshold: number;
+  is_low_stock: boolean;
+}
+
+export interface SupplierDashboardRFQItem {
+  id: string;
+  rfq_number: string;
+  buyer_company_name: string;
+  product_name_snapshot: string;
+  requested_quantity: number;
+  unit_of_measure_snapshot: string;
+  delivery_city: string | null;
+  status: string;
+  has_submitted_quotation: boolean;
+  created_at: string;
+}
+
+export interface SupplierDashboardQuotationItem {
+  id: string;
+  quotation_number: string;
+  rfq_id: string;
+  rfq_number: string;
+  buyer_company_name: string;
+  product_name_snapshot: string;
+  quoted_quantity: number;
+  total_price_pkr: string;
+  delivery_lead_time_days: number;
+  status: string;
+  created_at: string;
+}
+
+export interface SupplierDashboardOrderItem {
+  id: string;
+  order_number: string;
+  buyer_company_name: string;
+  product_name_snapshot: string;
+  ordered_quantity: number;
+  unit_of_measure_snapshot: string;
+  total_price_pkr: string;
+  status: string;
+  carrier_name?: string | null;
+  tracking_number?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SupplierDashboardResponse {
   user_id: string;
   full_name: string;
@@ -142,7 +260,26 @@ export interface SupplierDashboardResponse {
     total_listed_products: number;
     pending_quotations: number;
     total_received_orders: number;
+    active_listings_count?: number;
+    available_inventory_units?: number;
+    reserved_inventory_units?: number;
+    low_stock_products_count?: number;
+    rfqs_received_count?: number;
+    pending_rfqs_count?: number;
+    quotations_submitted_count?: number;
+    quotations_accepted_count?: number;
+    orders_requiring_action?: number;
+    delivered_orders?: number;
+    cancelled_orders?: number;
+    confirmed_order_value_pkr?: string;
   };
+  recent_products?: SupplierDashboardProductItem[];
+  low_stock_alerts?: SupplierDashboardProductItem[];
+  rfq_opportunities?: SupplierDashboardRFQItem[];
+  recent_quotations?: SupplierDashboardQuotationItem[];
+  recent_orders?: SupplierDashboardOrderItem[];
+  order_status_distribution?: OrderStatusBucket[];
+  monthly_order_trends?: MonthlyOrderTrendPoint[];
 }
 
 export interface AdminBuyerRecord {

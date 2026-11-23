@@ -733,7 +733,7 @@ def test_migration_0009_downgrade_restores_reserved_stock_and_reupgrades_cleanly
         db_session.commit()
         db_session.close()
 
-        command.upgrade(cfg, "0009_stage3c_orders")
+        command.upgrade(cfg, "head")
     finally:
         if original_db_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -943,7 +943,7 @@ def test_migration_0009_isolation_and_orphaned_reserved_accounting_guards(
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     buf = StringIO()
     cfg.output_buffer = buf
-    command.downgrade(cfg, "0009_stage3c_orders:0008_stage3b_multi_supplier", sql=True)
+    command.downgrade(cfg, "0010_stage3d_order_tracking:0008_stage3b_multi_supplier", sql=True)
     sql_script = buf.getvalue()
     assert "current_setting('transaction_isolation') <> 'read committed'" in sql_script
 
@@ -959,7 +959,7 @@ def test_migration_0009_isolation_and_orphaned_reserved_accounting_guards(
             raise AssertionError("Expected 0009 downgrade to reject orphaned reserved_quantity=10")
 
         rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert rev == "0009_stage3c_orders"
+        assert rev == "0010_stage3d_order_tracking"
 
 
 def test_migration_0009_upgrade_refuses_serializable_and_offline_orphaned_reserved_atomically(

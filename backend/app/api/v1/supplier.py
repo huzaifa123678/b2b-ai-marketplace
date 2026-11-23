@@ -23,7 +23,10 @@ from app.schemas.marketplace import (
 )
 from app.schemas.order import (
     OrderCancelRequest,
+    OrderDeliverRequest,
     OrderDetailResponse,
+    OrderProcessingRequest,
+    OrderShipRequest,
     PaginatedOrderResponse,
 )
 from app.schemas.quotation import (
@@ -331,13 +334,14 @@ def get_own_quotation(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3C: Supplier Bulk Order Endpoints
+# Stage 3C & 3D: Supplier Bulk Order & Fulfillment Tracking Endpoints
 # ---------------------------------------------------------------------------
 
 
 @router.get("/orders", response_model=PaginatedOrderResponse)
 def list_received_orders(
     order_status: OrderStatus | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
@@ -347,6 +351,7 @@ def list_received_orders(
         db,
         current_user,
         status_filter=order_status.value if order_status is not None else None,
+        q=q,
         page=page,
         page_size=page_size,
     )
@@ -359,6 +364,36 @@ def get_received_order(
     db: Session = Depends(get_db),
 ) -> OrderDetailResponse:
     return order_service.get_supplier_order(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/process", response_model=OrderDetailResponse)
+def start_received_order_processing(
+    order_id: UUID,
+    payload: OrderProcessingRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.start_supplier_order_processing(db, current_user, order_id, payload)
+
+
+@router.post("/orders/{order_id}/ship", response_model=OrderDetailResponse)
+def ship_received_order(
+    order_id: UUID,
+    payload: OrderShipRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.ship_supplier_order(db, current_user, order_id, payload)
+
+
+@router.post("/orders/{order_id}/deliver", response_model=OrderDetailResponse)
+def deliver_received_order(
+    order_id: UUID,
+    payload: OrderDeliverRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.deliver_supplier_order(db, current_user, order_id, payload)
 
 
 @router.post("/orders/{order_id}/cancel", response_model=OrderDetailResponse)

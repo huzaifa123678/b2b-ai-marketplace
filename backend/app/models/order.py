@@ -1,4 +1,4 @@
-"""Stage 3C Bulk Order ORM model with immutable commercial snapshots & atomic inventory reservation tracking."""
+"""Stage 3C & 3D Bulk Order ORM models with immutable commercial snapshots, inventory reservation, and audit tracking."""
 
 from datetime import datetime
 from decimal import Decimal
@@ -14,6 +14,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -24,6 +25,9 @@ from app.db.base import Base, TimestampMixin
 
 class OrderStatus(str, enum.Enum):
     CONFIRMED = "CONFIRMED"
+    PROCESSING = "PROCESSING"
+    SHIPPED = "SHIPPED"
+    DELIVERED = "DELIVERED"
     CANCELLED = "CANCELLED"
 
 
@@ -49,7 +53,7 @@ class Order(Base, TimestampMixin):
             name="ck_orders_delivery_days_range",
         ),
         CheckConstraint(
-            "status IN ('CONFIRMED', 'CANCELLED')",
+            "status IN ('CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED')",
             name="ck_orders_valid_status",
         ),
         CheckConstraint(
@@ -148,7 +152,7 @@ class Order(Base, TimestampMixin):
     reserved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reservation_released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    # Lifecycle & idempotency
+    # Lifecycle, fulfillment tracking & idempotency
     status: Mapped[str] = mapped_column(
         String(20),
         default=OrderStatus.CONFIRMED.value,
@@ -157,6 +161,12 @@ class Order(Base, TimestampMixin):
         index=True,
     )
     confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    processing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    shipped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    carrier_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    tracking_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    shipment_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_by_role: Mapped[str | None] = mapped_column(String(20), nullable=True)
     cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -168,3 +178,52 @@ class Order(Base, TimestampMixin):
     supplier = relationship("SupplierProfile")
     product = relationship("Product")
     inventory_record = relationship("InventoryRecord")
+    status_events = relationship(
+        "OrderStatusEvent",
+        order_by="OrderStatusEvent.created_at.asc(), OrderStatusEvent.id.asc()",
+    )
+
+
+class OrderStatusEvent(Base):
+    """Immutable audit log of every order status transition."""
+
+    __tablename__ = "order_status_events"
+    __table_args__ = (
+        CheckConstraint(
+            "from_status IS NULL OR from_status IN ('CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED')",
+            name="ck_order_status_events_valid_from_status",
+        ),
+        CheckConstraint(
+            "to_status IN ('CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED')",
+            name="ck_order_status_events_valid_to_status",
+        ),
+        CheckConstraint(
+            "actor_role IN ('BUYER', 'SUPPLIER', 'SYSTEM')",
+            name="ck_order_status_events_valid_actor_role",
+        ),
+        Index("ix_order_status_events_order_created", "order_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    from_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    to_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    actor_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    actor_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    carrier_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    tracking_number: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )

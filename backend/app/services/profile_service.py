@@ -3,23 +3,22 @@
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import BuyerProfile, Product, RoleName, SupplierProfile, User
+from app.models import BuyerProfile, RoleName, SupplierProfile, User
 from app.schemas.buyer import (
-    BuyerDashboardMetrics,
     BuyerDashboardResponse,
     BuyerProfileResponse,
     BuyerProfileUpdateRequest,
 )
 from app.schemas.supplier import (
-    SupplierDashboardMetrics,
     SupplierDashboardResponse,
     SupplierProfileResponse,
     SupplierProfileUpdateRequest,
 )
+from app.services import dashboard_service
 
 
 def _buyer_profile_to_response(user: User, profile: BuyerProfile) -> BuyerProfileResponse:
@@ -140,7 +139,6 @@ def get_buyer_dashboard(db: Session, current_user: User) -> BuyerDashboardRespon
             detail="Buyer profile not found.",
         )
 
-    suppliers_count = db.scalar(select(func.count(SupplierProfile.id))) or 0
     completion = _compute_completion_percent(
         [
             profile.company_name,
@@ -155,20 +153,12 @@ def get_buyer_dashboard(db: Session, current_user: User) -> BuyerDashboardRespon
         ]
     )
 
-    return BuyerDashboardResponse(
-        user_id=current_user.id,
-        full_name=current_user.full_name,
-        email=current_user.email,
-        role=current_user.role_name,
-        profile=_buyer_profile_to_response(current_user, profile),
-        metrics=BuyerDashboardMetrics(
-            profile_completion_percent=completion,
-            available_suppliers_count=int(suppliers_count),
-            total_placed_orders=0,
-            pending_orders=0,
-            completed_orders=0,
-            received_quotations=0,
-        ),
+    return dashboard_service.build_buyer_dashboard(
+        db,
+        current_user,
+        profile,
+        profile_response=_buyer_profile_to_response(current_user, profile),
+        completion_percent=completion,
     )
 
 
@@ -262,10 +252,6 @@ def get_supplier_dashboard(db: Session, current_user: User) -> SupplierDashboard
             detail="Supplier profile not found.",
         )
 
-    buyers_count = db.scalar(select(func.count(BuyerProfile.id))) or 0
-    listed_products_count = (
-        db.scalar(select(func.count(Product.id)).where(Product.supplier_id == profile.id)) or 0
-    )
     completion = _compute_completion_percent(
         [
             profile.company_name,
@@ -282,18 +268,10 @@ def get_supplier_dashboard(db: Session, current_user: User) -> SupplierDashboard
         ]
     )
 
-    return SupplierDashboardResponse(
-        user_id=current_user.id,
-        full_name=current_user.full_name,
-        email=current_user.email,
-        role=current_user.role_name,
-        profile=_supplier_profile_to_response(current_user, profile),
-        metrics=SupplierDashboardMetrics(
-            profile_completion_percent=completion,
-            verification_status=profile.verification_status,
-            registered_buyers_count=int(buyers_count),
-            total_listed_products=int(listed_products_count),
-            pending_quotations=0,
-            total_received_orders=0,
-        ),
+    return dashboard_service.build_supplier_dashboard(
+        db,
+        current_user,
+        profile,
+        profile_response=_supplier_profile_to_response(current_user, profile),
+        completion_percent=completion,
     )

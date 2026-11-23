@@ -221,6 +221,7 @@ def place_order_from_quotation(
 @router.get("/orders", response_model=PaginatedOrderResponse)
 def list_own_orders(
     order_status: OrderStatus | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.BUYER)),
@@ -230,6 +231,7 @@ def list_own_orders(
         db,
         current_user,
         status_filter=order_status.value if order_status is not None else None,
+        q=q,
         page=page,
         page_size=page_size,
     )
