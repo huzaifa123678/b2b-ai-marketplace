@@ -19,6 +19,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from app.core.config import get_settings
+from app.core.rate_limit import upload_concurrency_limiter
 
 ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
     "JPEG": ("image/jpeg", ".jpg"),
@@ -68,7 +69,7 @@ def _get_upload_semaphore() -> asyncio.Semaphore:
 
 @asynccontextmanager
 async def upload_concurrency_slot() -> AsyncGenerator[None, None]:
-    """Bound aggregate concurrent upload streaming + decoding per worker process."""
+    """Bound concurrent upload streaming + decoding both per-worker AND deployment-wide (PostgreSQL)."""
     sem = _get_upload_semaphore()
     try:
         await asyncio.wait_for(sem.acquire(), timeout=0.05)
@@ -78,9 +79,20 @@ async def upload_concurrency_slot() -> AsyncGenerator[None, None]:
             detail="Image upload service is currently busy. Please retry shortly.",
             headers={"Retry-After": "5"},
         ) from exc
+
+    global_slot_id: str | None = None
     try:
+        acquired, global_slot_id = await run_in_threadpool(upload_concurrency_limiter.acquire)
+        if not acquired:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Image upload service is currently busy. Please retry shortly.",
+                headers={"Retry-After": "5"},
+            )
         yield
     finally:
+        if global_slot_id is not None:
+            await run_in_threadpool(upload_concurrency_limiter.release, global_slot_id)
         sem.release()
 
 
@@ -111,12 +123,25 @@ def _extract_multipart_boundary(content_type: str) -> bytes | None:
         return None
 
 
+class _StrictCompletionMultiPartParser(MultiPartParser):
+    """Starlette MultiPartParser subclass that records whether python-multipart parsed the RFC 7578 closing boundary."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.reached_end = False
+
+    def on_end(self) -> None:
+        self.reached_end = True
+        super().on_end()
+
+
 async def parse_bounded_image_upload(request: Request) -> UploadFile:
     """Single-pass bounded multipart parser with Content-Length check, streamed byte cap,
-    read deadline (`UPLOAD_READ_TIMEOUT_SECONDS`), and closing-boundary verification.
+    coroutine-scoped read deadline (`UPLOAD_READ_TIMEOUT_SECONDS`), and parser `on_end` verification.
 
-    Avoids buffering a duplicate full-body copy in memory and guarantees temp-file cleanup
-    on every failure path. Must be invoked ONLY after auth and rate-limiting succeed.
+    Avoids buffering a duplicate full-body copy in memory, converts application read timeouts
+    into HTTP 408 without leaking CancelledError, preserves genuine external cancellation,
+    and guarantees temp-file cleanup on every failure path.
     """
     settings = get_settings()
     max_image_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
@@ -136,7 +161,6 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Malformed multipart Content-Type boundary.",
         )
-    closing_marker = b"--" + boundary_bytes + b"--"
 
     raw_content_length = request.headers.get("content-length")
     if raw_content_length is not None:
@@ -159,42 +183,27 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
             )
 
     total_received = 0
-    tail_window_size = len(closing_marker) + 128
-    tail = bytearray()
 
     async def _bounded_stream() -> AsyncGenerator[bytes, None]:
         nonlocal total_received
         try:
-            async with asyncio.timeout(read_timeout_seconds):
-                async for chunk in request.stream():
-                    if not chunk:
-                        continue
-                    total_received += len(chunk)
-                    if total_received > max_multipart_bytes:
-                        raise HTTPException(
-                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                            detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
-                        )
-                    # Maintain only a tiny rolling tail (~256 bytes) to verify RFC 7578 closing boundary
-                    if len(chunk) >= tail_window_size:
-                        tail[:] = chunk[-tail_window_size:]
-                    else:
-                        tail.extend(chunk)
-                        if len(tail) > tail_window_size:
-                            del tail[:-tail_window_size]
-                    yield chunk
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_408_REQUEST_TIMEOUT,
-                detail="Image upload timed out before completing.",
-            ) from exc
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_received += len(chunk)
+                if total_received > max_multipart_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
+                    )
+                yield chunk
         except ClientDisconnect as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Image upload was interrupted before completion.",
             ) from exc
 
-    parser = MultiPartParser(
+    parser = _StrictCompletionMultiPartParser(
         headers=request.headers,
         stream=_bounded_stream(),
         max_files=MAX_MULTIPART_FILES,
@@ -204,7 +213,16 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
 
     form = None
     try:
-        form = await parser.parse()
+        # Apply timeout at the coroutine level around the complete multipart parsing & spooling
+        # operation (never inside an async generator) so expiry always converts to TimeoutError -> 408
+        # while genuine external task cancellation propagates cleanly as CancelledError.
+        async with asyncio.timeout(read_timeout_seconds):
+            form = await parser.parse()
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail="Image upload timed out before completing.",
+        ) from exc
     except HTTPException:
         raise
     except MultiPartException as exc:
@@ -227,7 +245,7 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
             detail="Uploaded image file is empty.",
         )
 
-    if closing_marker not in tail:
+    if not parser.reached_end:
         await _close_all_form_uploads()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -359,17 +377,25 @@ async def validate_and_reencode_product_image(
             detail="Unsupported image type. Allowed formats: JPEG, PNG, WEBP.",
         )
 
+    read_timeout_seconds = settings.UPLOAD_READ_TIMEOUT_SECONDS
     buffer = bytearray()
-    while True:
-        chunk = await upload.read(CHUNK_SIZE)
-        if not chunk:
-            break
-        buffer.extend(chunk)
-        if len(buffer) > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=f"Image exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
-            )
+    try:
+        async with asyncio.timeout(read_timeout_seconds):
+            while True:
+                chunk = await upload.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                if len(buffer) > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Image exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
+                    )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail="Image upload timed out before completing.",
+        ) from exc
 
     if len(buffer) == 0:
         raise HTTPException(

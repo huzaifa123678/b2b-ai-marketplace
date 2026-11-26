@@ -194,7 +194,10 @@ def cleanup_expired_rate_limit_events(*, batch_size: int = 1000) -> int:
                         or_(
                             (RateLimitEvent.is_in_flight.is_(False))
                             & (RateLimitEvent.expires_at <= now_utc),
-                            (RateLimitEvent.is_in_flight.is_(True))
+                            (RateLimitEvent.scope == "upload_slot")
+                            & (RateLimitEvent.expires_at <= now_utc),
+                            (RateLimitEvent.scope != "upload_slot")
+                            & (RateLimitEvent.is_in_flight.is_(True))
                             & (RateLimitEvent.created_at <= stale_in_flight_cutoff),
                         )
                     )
@@ -504,9 +507,101 @@ class SlidingWindowRateLimiter:
             pass
 
 
+class DistributedUploadConcurrencyLimiter:
+    """PostgreSQL-backed deployment-wide upload concurrency slot manager.
+
+    Reuses the shared `rate_limit_events` table (`scope='upload_slot'`, `is_in_flight=True`)
+    with lease-based expiration (`expires_at`) so abandoned slots from crashed workers recover
+    automatically without prematurely releasing active uploads.
+    """
+
+    SCOPE = "upload_slot"
+    BUCKET_KEY = "upload_slot:global"
+
+    def acquire(
+        self,
+        *,
+        max_concurrent: int | None = None,
+        lease_seconds: float | None = None,
+    ) -> tuple[bool, str | None]:
+        settings = get_settings()
+        limit = (
+            max_concurrent
+            if max_concurrent is not None
+            else int(getattr(settings, "UPLOAD_MAX_GLOBAL_CONCURRENT_REQUESTS", 16))
+        )
+        if lease_seconds is None:
+            read_timeout = float(getattr(settings, "UPLOAD_READ_TIMEOUT_SECONDS", 30.0))
+            lease_seconds = max(read_timeout + 60.0, 120.0)
+
+        try:
+            with _rate_limit_session() as db:
+                _acquire_advisory_locks(db, self.SCOPE, [self.BUCKET_KEY])
+                now_utc = datetime.now(timezone.utc)
+                # Purge ONLY expired/abandoned upload slots (never active slots before expires_at)
+                db.execute(
+                    delete(RateLimitEvent).where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.bucket_key == self.BUCKET_KEY,
+                        RateLimitEvent.expires_at <= now_utc,
+                    )
+                )
+                active_count = int(
+                    db.scalar(
+                        select(func.count(RateLimitEvent.id)).where(
+                            RateLimitEvent.scope == self.SCOPE,
+                            RateLimitEvent.bucket_key == self.BUCKET_KEY,
+                        )
+                    )
+                    or 0
+                )
+                if active_count >= limit:
+                    db.commit()
+                    return False, None
+
+                reservation_id = uuid4().hex
+                db.add(
+                    RateLimitEvent(
+                        scope=self.SCOPE,
+                        bucket_key=self.BUCKET_KEY,
+                        reservation_id=reservation_id,
+                        is_in_flight=True,
+                        created_at=now_utc,
+                        expires_at=now_utc + timedelta(seconds=lease_seconds),
+                    )
+                )
+                db.commit()
+                return True, reservation_id
+        except SQLAlchemyError as exc:
+            _handle_store_failure("acquire_upload_slot", self.SCOPE, exc)
+            return True, f"failopen-{uuid4().hex}"
+
+    def release(self, reservation_id: str | None) -> None:
+        if not reservation_id or reservation_id.startswith("failopen-"):
+            return
+        try:
+            with _rate_limit_session() as db:
+                db.execute(
+                    delete(RateLimitEvent).where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.reservation_id == reservation_id,
+                    )
+                )
+                db.commit()
+        except SQLAlchemyError as exc:
+            log_structured_event(
+                rate_limit_logger,
+                logging.ERROR,
+                "upload_slot_release_failed",
+                scope=self.SCOPE,
+                error_type=type(exc).__name__,
+            )
+
+
 login_rate_limiter = LoginRateLimiter()
 registration_rate_limiter = SlidingWindowRateLimiter(prefix="register")
 upload_rate_limiter = SlidingWindowRateLimiter(prefix="upload")
+upload_concurrency_limiter = DistributedUploadConcurrencyLimiter()
 
 
 def reset_all_rate_limiters() -> None:

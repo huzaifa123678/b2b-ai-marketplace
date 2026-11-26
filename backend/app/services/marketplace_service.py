@@ -936,24 +936,61 @@ def get_supplier_inventory_dashboard(
     )
 
 
+def _image_row_exists_in_fresh_session(image_id: UUID) -> bool | None:
+    """Probe whether an ambiguously committed ProductImage row exists in PostgreSQL.
+
+    Returns True if confirmed committed, False if confirmed absent, or None if the probe fails.
+    """
+    probe_session = get_worker_session_factory()()
+    try:
+        return probe_session.scalar(select(ProductImage.id).where(ProductImage.id == image_id)) is not None
+    except Exception:
+        return None
+    finally:
+        probe_session.close()
+
+
 def _persist_supplier_product_image_sync(
     user_id: UUID,
     product_id: UUID,
     *,
     token_jti: str | None = None,
+    token_exp: float | None = None,
     reencoded_bytes: bytes,
     original_name: str,
     content_type: str,
     safe_ext: str,
 ) -> ProductImageResponse:
-    """Open an independent worker DB session, revalidate user/role/token/ownership under lock, and commit atomically.
+    """Open an independent worker DB session, revalidate token/user/role/ownership under lock, and commit atomically.
 
-    Lock order: User (FOR SHARE) -> Product (FOR UPDATE) so concurrent account deactivation or role
-    demotion serializes safely without blocking concurrent reads or deadlocking.
+    Deterministic lock order (zero deadlock cycles):
+      1. `auth_token:{jti}` shared advisory lock (`logout_user` takes exclusive lock on same key only)
+      2. `User` (`FOR SHARE OF users`)
+      3. `Product` (`FOR UPDATE`, owner-scoped)
+
+    Pre-commit failures clean up uncommitted disk writes; once COMMIT succeeds (or if commit outcome
+    is ambiguous and cannot be proven uncommitted), the stored file is NEVER deleted.
     """
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from sqlalchemy import text
+
     worker_session = get_worker_session_factory()()
     storage_filename: str | None = None
+    image_id = uuid4()
+    committed = False
+    commit_attempted = False
+    image_row: ProductImage | None = None
+
     try:
+        # Level 1: Shared advisory lock on token jti serializes against concurrent logout_user()
+        if token_jti:
+            worker_session.execute(
+                text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:lock_key, 0))"),
+                {"lock_key": f"auth_token:{token_jti}"},
+            )
+
+        # Level 2: Shared row lock on User serializes against concurrent deactivation / role changes
         user = worker_session.scalar(
             select(User)
             .options(joinedload(User.role))
@@ -976,6 +1013,14 @@ def _persist_supplier_product_image_sync(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Insufficient permissions to access this resource.",
             )
+
+        # Linearization-point revalidation of token expiration and revocation under lock
+        if token_exp is not None and datetime.now(timezone.utc).timestamp() >= float(token_exp):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has expired. Please log in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         if token_jti:
             revoked = worker_session.scalar(
                 select(RevokedToken.id).where(RevokedToken.jti == token_jti)
@@ -987,6 +1032,7 @@ def _persist_supplier_product_image_sync(
                     headers={"WWW-Authenticate": "Bearer"},
                 )
 
+        # Level 3: Owner-scoped Product FOR UPDATE lock
         supplier = _get_supplier_profile_or_404(worker_session, user)
         product = _get_owned_product_or_error(worker_session, product_id, supplier, for_update=True)
         existing_images = list(
@@ -1007,6 +1053,7 @@ def _persist_supplier_product_image_sync(
         storage_filename = write_validated_image_bytes(reencoded_bytes, safe_ext)
 
         image_row = ProductImage(
+            id=image_id,
             product_id=product.id,
             storage_filename=storage_filename,
             original_filename=original_name,
@@ -1016,7 +1063,30 @@ def _persist_supplier_product_image_sync(
             sort_order=next_order,
         )
         worker_session.add(image_row)
+        commit_attempted = True
         worker_session.commit()
+        committed = True
+    except Exception as exc:
+        if not committed:
+            try:
+                worker_session.rollback()
+            except Exception:
+                pass
+            if storage_filename is not None:
+                if not commit_attempted or isinstance(exc, IntegrityError):
+                    # Definitively uncommitted: safe to clean up staged file
+                    delete_stored_image(storage_filename)
+                else:
+                    # Ambiguous commit failure (e.g., disconnect during COMMIT): only delete if
+                    # a fresh DB probe confirms the row was NOT committed.
+                    if _image_row_exists_in_fresh_session(image_id) is False:
+                        delete_stored_image(storage_filename)
+        worker_session.close()
+        raise
+
+    # Post-commit response construction: COMMIT is already durable; NEVER delete storage_filename here.
+    try:
+        assert image_row is not None
         worker_session.refresh(image_row)
         return ProductImageResponse(
             id=image_row.id,
@@ -1027,11 +1097,6 @@ def _persist_supplier_product_image_sync(
             sort_order=image_row.sort_order,
             url=_image_url(image_row.id),
         )
-    except Exception:
-        worker_session.rollback()
-        if storage_filename is not None:
-            delete_stored_image(storage_filename)
-        raise
     finally:
         worker_session.close()
 
@@ -1067,6 +1132,7 @@ async def upload_supplier_product_image(
     upload: UploadFile,
     *,
     token_jti: str | None = None,
+    token_exp: float | None = None,
     skip_precheck: bool = False,
 ) -> ProductImageResponse:
     """Validate, decode, re-encode, and commit image using independent worker-thread DB sessions."""
@@ -1082,6 +1148,7 @@ async def upload_supplier_product_image(
         user_id,
         product_id,
         token_jti=token_jti,
+        token_exp=token_exp,
         reencoded_bytes=reencoded_bytes,
         original_name=original_name,
         content_type=content_type,

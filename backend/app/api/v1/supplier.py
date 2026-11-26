@@ -247,6 +247,7 @@ async def upload_product_image(
     user_id = current_user.id
     user_role = current_user.role_name
     token_jti = str(token_payload["jti"])
+    token_exp = float(token_payload["exp"])
     db.rollback()
 
     allowed, retry_after = await run_in_threadpool(
@@ -285,6 +286,7 @@ async def upload_product_image(
                 product_id,
                 upload,
                 token_jti=token_jti,
+                token_exp=token_exp,
                 skip_precheck=True,
             )
         finally:

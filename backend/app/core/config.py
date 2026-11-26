@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     MAX_IMAGE_UPLOAD_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
     UPLOAD_READ_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.05, le=300.0)
     UPLOAD_MAX_CONCURRENT_REQUESTS: int = Field(default=8, ge=1, le=200)
+    UPLOAD_MAX_GLOBAL_CONCURRENT_REQUESTS: int = Field(default=16, ge=1, le=500)
 
     # Login rate limiting (failed/in-flight attempts within a sliding window)
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
@@ -156,10 +157,18 @@ class Settings(BaseSettings):
                 "Unsafe placeholder or example JWT_SECRET_KEY is forbidden in production. "
                 "Generate a cryptographically secure random key (e.g., `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`)."
             )
-        if len(set(secret_clean)) < MIN_PRODUCTION_SECRET_UNIQUE_CHARS:
+        char_classes = sum(
+            (
+                any(c.islower() for c in secret_clean),
+                any(c.isupper() for c in secret_clean),
+                any(c.isdigit() for c in secret_clean),
+                any(not c.isalnum() for c in secret_clean),
+            )
+        )
+        if len(set(secret_clean)) < MIN_PRODUCTION_SECRET_UNIQUE_CHARS or char_classes < 2:
             raise ValueError(
                 "JWT_SECRET_KEY has insufficient entropy for production use. "
-                "Provide a cryptographically random key with at least 32 characters and high character diversity."
+                "Generate a cryptographically random key (e.g., `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`)."
             )
 
         if not self.ENABLE_HSTS:

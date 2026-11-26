@@ -26,6 +26,7 @@ interface DirectoryState<T> {
   items: T[];
   total: number;
   page: number;
+  loadedSearch: string;
   loading: boolean;
   error: string | null;
 }
@@ -41,6 +42,7 @@ export function AdminDashboardPage() {
     items: [],
     total: 0,
     page: 1,
+    loadedSearch: "",
     loading: false,
     error: null,
   });
@@ -50,6 +52,7 @@ export function AdminDashboardPage() {
     items: [],
     total: 0,
     page: 1,
+    loadedSearch: "",
     loading: false,
     error: null,
   });
@@ -59,7 +62,7 @@ export function AdminDashboardPage() {
 
   const fetchBuyersPage = useCallback(async (page: number, search: string) => {
     const requestId = ++buyersRequestIdRef.current;
-    const trimmed = search.trim() || undefined;
+    const normalized = search.trim();
     const offset = (page - 1) * DIRECTORY_PAGE_SIZE;
     setBuyersState((prev) => ({
       ...prev,
@@ -69,7 +72,7 @@ export function AdminDashboardPage() {
     }));
     try {
       const res = await api.getAdminBuyersPage({
-        search: trimmed,
+        search: normalized || undefined,
         limit: DIRECTORY_PAGE_SIZE,
         offset,
       });
@@ -80,6 +83,7 @@ export function AdminDashboardPage() {
         items: res.items,
         total: res.total,
         page,
+        loadedSearch: normalized,
         loading: false,
         error: null,
       });
@@ -101,7 +105,7 @@ export function AdminDashboardPage() {
 
   const fetchSuppliersPage = useCallback(async (page: number, search: string) => {
     const requestId = ++suppliersRequestIdRef.current;
-    const trimmed = search.trim() || undefined;
+    const normalized = search.trim();
     const offset = (page - 1) * DIRECTORY_PAGE_SIZE;
     setSuppliersState((prev) => ({
       ...prev,
@@ -111,7 +115,7 @@ export function AdminDashboardPage() {
     }));
     try {
       const res = await api.getAdminSuppliersPage({
-        search: trimmed,
+        search: normalized || undefined,
         limit: DIRECTORY_PAGE_SIZE,
         offset,
       });
@@ -122,6 +126,7 @@ export function AdminDashboardPage() {
         items: res.items,
         total: res.total,
         page,
+        loadedSearch: normalized,
         loading: false,
         error: null,
       });
@@ -152,6 +157,7 @@ export function AdminDashboardPage() {
           items: res.buyers.slice(0, DIRECTORY_PAGE_SIZE),
           total: res.metrics.total_buyers,
           page: 1,
+          loadedSearch: "",
           loading: false,
           error: null,
         });
@@ -159,6 +165,7 @@ export function AdminDashboardPage() {
           items: res.suppliers.slice(0, DIRECTORY_PAGE_SIZE),
           total: res.metrics.total_suppliers,
           page: 1,
+          loadedSearch: "",
           loading: false,
           error: null,
         });
@@ -194,10 +201,12 @@ export function AdminDashboardPage() {
     setActiveTab(nextTab);
     if (!data) return;
     const trimmed = searchQuery.trim();
-    if (trimmed) {
-      if (nextTab === "buyers") {
+    if (nextTab === "buyers") {
+      if (buyersState.loadedSearch !== trimmed) {
         void fetchBuyersPage(1, trimmed);
-      } else {
+      }
+    } else {
+      if (suppliersState.loadedSearch !== trimmed) {
         void fetchSuppliersPage(1, trimmed);
       }
     }

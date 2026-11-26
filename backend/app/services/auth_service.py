@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -199,6 +199,13 @@ def logout_user(db: Session, token_payload: dict[str, Any], user: User) -> None:
     exp_ts = int(token_payload["exp"])
     expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
     now_utc = datetime.now(timezone.utc)
+
+    # Acquire exclusive transaction-scoped advisory lock on this token's jti so logout
+    # strictly serializes against upload pre-commit authorization checks (shared lock on same key).
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"auth_token:{jti}"},
+    )
 
     # Atomic idempotent upsert prevents HTTP 500 IntegrityError on concurrent logouts
     db.execute(
