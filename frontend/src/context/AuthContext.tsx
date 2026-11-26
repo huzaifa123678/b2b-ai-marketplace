@@ -117,14 +117,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (event.key !== null && event.key !== TOKEN_STORAGE_KEY) {
         return;
       }
-      const nextToken = event.key === null ? null : event.newValue;
-      if (!nextToken) {
-        activeTokenRef.current = null;
-        setUser(null);
+      // Always reconcile against the current live localStorage value rather than
+      // stale event.newValue so queued removal events cannot overwrite a newer login.
+      const liveToken = getStoredToken();
+      if (!liveToken) {
+        if (activeTokenRef.current !== null) {
+          activeTokenRef.current = null;
+          setUser(null);
+        }
         return;
       }
-      if (nextToken !== activeTokenRef.current) {
-        activeTokenRef.current = nextToken;
+      if (liveToken !== activeTokenRef.current) {
+        activeTokenRef.current = liveToken;
         void refreshUser();
       }
     };
@@ -165,16 +169,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    try {
-      if (getStoredToken()) {
-        await api.logout();
-      }
-    } catch {
-      // Clear local session even if token already expired
-    } finally {
+    const logoutToken = getStoredToken();
+    // Immediately clear local state only for this exact token so a subsequent login
+    // is never wiped when a delayed logout network request finishes later.
+    if (!logoutToken || getStoredToken() === logoutToken) {
       setStoredToken(null);
-      activeTokenRef.current = null;
-      setUser(null);
+      if (activeTokenRef.current === logoutToken) {
+        activeTokenRef.current = null;
+        setUser(null);
+      }
+    }
+    if (!logoutToken) {
+      return;
+    }
+    try {
+      await api.logout(logoutToken);
+    } catch {
+      // Local session for logoutToken is already cleared even if backend revocation fails
     }
   }, []);
 

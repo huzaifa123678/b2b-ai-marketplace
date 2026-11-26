@@ -14,6 +14,27 @@ ROOT_ENV_FILE = PROJECT_ROOT / ".env"
 ALLOWED_APP_ENVS: frozenset[str] = frozenset({"development", "test", "staging", "production"})
 ALLOWED_RATE_LIMIT_FAILURE_POLICIES: frozenset[str] = frozenset({"fail_closed", "fail_open"})
 
+# Known checked-in example / placeholder JWT secret fragments forbidden in production.
+UNSAFE_JWT_SECRET_MARKERS: tuple[str, ...] = (
+    "change_me",
+    "changeme",
+    "placeholder",
+    "example",
+    "replace_me",
+    "your_secret",
+    "your-secret",
+    "dev_secret",
+    "dev-secret",
+    "test_secret",
+    "test-secret",
+    "default_secret",
+    "default-secret",
+    "secret_key",
+    "secret-key",
+    "insecure",
+)
+MIN_PRODUCTION_SECRET_UNIQUE_CHARS = 12
+
 
 class Settings(BaseSettings):
     """Typed runtime configuration. Never hardcode production secrets."""
@@ -41,12 +62,15 @@ class Settings(BaseSettings):
     # Must remain False outside a bounded rolling deployment window.
     JWT_ALLOW_LEGACY_UNSCOPED_TOKENS: bool = Field(default=False)
 
-    # TLS / HSTS assumption: production deployments terminate HTTPS at a reverse proxy/load balancer.
+    # TLS / HSTS: mandatory in production unless HSTS is explicitly verified on a trusted HTTPS edge.
     ENABLE_HSTS: bool = Field(default=True)
+    TRUSTED_HTTPS_EDGE: bool = Field(default=False)
 
     CORS_ORIGINS: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
     UPLOAD_DIR: str = Field(default=str(PROJECT_ROOT / "backend" / "storage" / "uploads"))
     MAX_IMAGE_UPLOAD_BYTES: int = Field(default=5 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
+    UPLOAD_READ_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.05, le=300.0)
+    UPLOAD_MAX_CONCURRENT_REQUESTS: int = Field(default=8, ge=1, le=200)
 
     # Login rate limiting (failed/in-flight attempts within a sliding window)
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
@@ -62,6 +86,8 @@ class Settings(BaseSettings):
 
     # Shared rate-limit store failure policy ("fail_closed" required in production)
     RATE_LIMIT_FAILURE_POLICY: str = Field(default="fail_closed")
+    # Background bounded cleanup cadence in seconds (0 disables in-app loop if run externally)
+    RATE_LIMIT_CLEANUP_INTERVAL_SECONDS: int = Field(default=300, ge=0, le=86400)
 
     # Comma-separated trusted reverse-proxy IPs or CIDRs (e.g., "10.0.0.0/8,127.0.0.1/32").
     # Empty means X-Forwarded-For is never trusted and direct peer IP is always used.
@@ -115,10 +141,34 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def enforce_production_invariants(self) -> "Settings":
-        if self.APP_ENV == "production" and self.RATE_LIMIT_FAILURE_POLICY != "fail_closed":
+        if self.APP_ENV != "production":
+            return self
+
+        if self.RATE_LIMIT_FAILURE_POLICY != "fail_closed":
             raise ValueError(
                 "RATE_LIMIT_FAILURE_POLICY must be 'fail_closed' when APP_ENV is 'production'."
             )
+
+        secret_clean = self.JWT_SECRET_KEY.strip()
+        secret_lower = secret_clean.lower()
+        if any(marker in secret_lower for marker in UNSAFE_JWT_SECRET_MARKERS):
+            raise ValueError(
+                "Unsafe placeholder or example JWT_SECRET_KEY is forbidden in production. "
+                "Generate a cryptographically secure random key (e.g., `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`)."
+            )
+        if len(set(secret_clean)) < MIN_PRODUCTION_SECRET_UNIQUE_CHARS:
+            raise ValueError(
+                "JWT_SECRET_KEY has insufficient entropy for production use. "
+                "Provide a cryptographically random key with at least 32 characters and high character diversity."
+            )
+
+        if not self.ENABLE_HSTS:
+            if not (self.TRUSTED_HTTPS_EDGE and self.trusted_proxy_networks):
+                raise ValueError(
+                    "Production requires ENABLE_HSTS=true at the application OR explicit "
+                    "TRUSTED_HTTPS_EDGE=true together with TRUSTED_PROXY_IPS confirming HSTS at the HTTPS edge."
+                )
+
         return self
 
     @property

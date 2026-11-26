@@ -324,8 +324,19 @@ def test_chunked_oversized_upload_and_client_disconnect_handled_safely() -> None
     """Bounded parser enforces streamed byte limit without Content-Length and handles ClientDisconnect."""
     import asyncio
 
-    # 1) Oversized streamed payload with NO Content-Length header -> HTTP 413
+    # 1) Oversized streamed multipart payload with NO Content-Length header -> HTTP 413
+    first_chunk = True
+
     async def _oversized_receive():
+        nonlocal first_chunk
+        if first_chunk:
+            first_chunk = False
+            preamble = (
+                b"------b\r\n"
+                b'Content-Disposition: form-data; name="file"; filename="oversized.png"\r\n'
+                b"Content-Type: image/png\r\n\r\n"
+            )
+            return {"type": "http.request", "body": preamble + (b"A" * (1024 * 1024)), "more_body": True}
         return {"type": "http.request", "body": b"A" * (1024 * 1024), "more_body": True}
 
     scope = {
@@ -461,7 +472,7 @@ def test_app_env_validation_rejects_unknown_values_and_enforces_prod_fail_closed
     """Unknown APP_ENV values or fail_open rate limit in production must fail startup validation."""
     base_kwargs = {
         "DATABASE_URL": "postgresql+psycopg://u:p@localhost:5432/db",
-        "JWT_SECRET_KEY": "a" * 40,
+        "JWT_SECRET_KEY": "K9x2!vP7#mQ4@nR8$tW3%zY6^bC1&fH5*jL0(dG2",
     }
     for bad_env in ("prod", "qa", "unknown", "", "   "):
         with pytest.raises(ValidationError):
@@ -476,9 +487,12 @@ def test_app_env_validation_rejects_unknown_values_and_enforces_prod_fail_closed
     with pytest.raises(ValidationError):
         Settings(APP_ENV="production", RATE_LIMIT_FAILURE_POLICY="fail_open", **base_kwargs)
 
-    # ENABLE_HSTS=false suppresses HSTS header cleanly when TLS is handled differently
+    # ENABLE_HSTS=false suppresses HSTS header cleanly ONLY when explicitly paired with verified HTTPS edge proxy
     monkeypatch.setenv("APP_ENV", "PRODUCTION")
+    monkeypatch.setenv("JWT_SECRET_KEY", "K9x2!vP7#mQ4@nR8$tW3%zY6^bC1&fH5*jL0(dG2")
     monkeypatch.setenv("ENABLE_HSTS", "false")
+    monkeypatch.setenv("TRUSTED_HTTPS_EDGE", "true")
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "10.0.0.0/8")
     get_settings.cache_clear()
     try:
         prod_app = create_app()
@@ -487,7 +501,10 @@ def test_app_env_validation_rejects_unknown_values_and_enforces_prod_fail_closed
             assert "strict-transport-security" not in prod_client.get("/").headers
     finally:
         monkeypatch.delenv("APP_ENV", raising=False)
+        monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
         monkeypatch.delenv("ENABLE_HSTS", raising=False)
+        monkeypatch.delenv("TRUSTED_HTTPS_EDGE", raising=False)
+        monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
         get_settings.cache_clear()
 
 

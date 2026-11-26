@@ -1,7 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Building2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  RefreshCw,
   Search,
   ShieldCheck,
   Store,
@@ -11,7 +14,21 @@ import { AlertBanner } from "../components/AlertBanner";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
 import { api, ApiError } from "../lib/api";
-import type { AdminDashboardResponse } from "../types/auth";
+import type {
+  AdminBuyerRecord,
+  AdminDashboardResponse,
+  AdminSupplierRecord,
+} from "../types/auth";
+
+const DIRECTORY_PAGE_SIZE = 20;
+
+interface DirectoryState<T> {
+  items: T[];
+  total: number;
+  page: number;
+  loading: boolean;
+  error: string | null;
+}
 
 export function AdminDashboardPage() {
   const [data, setData] = useState<AdminDashboardResponse | null>(null);
@@ -20,12 +37,131 @@ export function AdminDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [buyersState, setBuyersState] = useState<DirectoryState<AdminBuyerRecord>>({
+    items: [],
+    total: 0,
+    page: 1,
+    loading: false,
+    error: null,
+  });
+  const [suppliersState, setSuppliersState] = useState<
+    DirectoryState<AdminSupplierRecord>
+  >({
+    items: [],
+    total: 0,
+    page: 1,
+    loading: false,
+    error: null,
+  });
+
+  const buyersRequestIdRef = useRef(0);
+  const suppliersRequestIdRef = useRef(0);
+
+  const fetchBuyersPage = useCallback(async (page: number, search: string) => {
+    const requestId = ++buyersRequestIdRef.current;
+    const trimmed = search.trim() || undefined;
+    const offset = (page - 1) * DIRECTORY_PAGE_SIZE;
+    setBuyersState((prev) => ({
+      ...prev,
+      page,
+      loading: true,
+      error: null,
+    }));
+    try {
+      const res = await api.getAdminBuyersPage({
+        search: trimmed,
+        limit: DIRECTORY_PAGE_SIZE,
+        offset,
+      });
+      if (buyersRequestIdRef.current !== requestId) {
+        return;
+      }
+      setBuyersState({
+        items: res.items,
+        total: res.total,
+        page,
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      if (buyersRequestIdRef.current !== requestId) {
+        return;
+      }
+      setBuyersState((prev) => ({
+        ...prev,
+        page,
+        loading: false,
+        error:
+          err instanceof ApiError
+            ? err.message
+            : "Failed to load registered buyers.",
+      }));
+    }
+  }, []);
+
+  const fetchSuppliersPage = useCallback(async (page: number, search: string) => {
+    const requestId = ++suppliersRequestIdRef.current;
+    const trimmed = search.trim() || undefined;
+    const offset = (page - 1) * DIRECTORY_PAGE_SIZE;
+    setSuppliersState((prev) => ({
+      ...prev,
+      page,
+      loading: true,
+      error: null,
+    }));
+    try {
+      const res = await api.getAdminSuppliersPage({
+        search: trimmed,
+        limit: DIRECTORY_PAGE_SIZE,
+        offset,
+      });
+      if (suppliersRequestIdRef.current !== requestId) {
+        return;
+      }
+      setSuppliersState({
+        items: res.items,
+        total: res.total,
+        page,
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      if (suppliersRequestIdRef.current !== requestId) {
+        return;
+      }
+      setSuppliersState((prev) => ({
+        ...prev,
+        page,
+        loading: false,
+        error:
+          err instanceof ApiError
+            ? err.message
+            : "Failed to load registered suppliers.",
+      }));
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     api
       .getAdminDashboard()
       .then((res) => {
-        if (active) setData(res);
+        if (!active) return;
+        setData(res);
+        setBuyersState({
+          items: res.buyers.slice(0, DIRECTORY_PAGE_SIZE),
+          total: res.metrics.total_buyers,
+          page: 1,
+          loading: false,
+          error: null,
+        });
+        setSuppliersState({
+          items: res.suppliers.slice(0, DIRECTORY_PAGE_SIZE),
+          total: res.metrics.total_suppliers,
+          page: 1,
+          loading: false,
+          error: null,
+        });
       })
       .catch((err) => {
         if (active) {
@@ -44,28 +180,55 @@ export function AdminDashboardPage() {
     };
   }, []);
 
-  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const handleSearchChange = (nextQuery: string) => {
+    setSearchQuery(nextQuery);
+    if (!data) return;
+    if (activeTab === "buyers") {
+      void fetchBuyersPage(1, nextQuery);
+    } else {
+      void fetchSuppliersPage(1, nextQuery);
+    }
+  };
 
-  const filteredBuyers = (data?.buyers ?? []).filter((b) => {
-    if (!normalizedSearch) return true;
-    return [b.full_name, b.email, b.company_name, b.city, b.country]
-      .filter(Boolean)
-      .some((val) => String(val).toLowerCase().includes(normalizedSearch));
-  });
+  const handleTabChange = (nextTab: "buyers" | "suppliers") => {
+    setActiveTab(nextTab);
+    if (!data) return;
+    const trimmed = searchQuery.trim();
+    if (trimmed) {
+      if (nextTab === "buyers") {
+        void fetchBuyersPage(1, trimmed);
+      } else {
+        void fetchSuppliersPage(1, trimmed);
+      }
+    }
+  };
 
-  const filteredSuppliers = (data?.suppliers ?? []).filter((s) => {
-    if (!normalizedSearch) return true;
-    return [
-      s.full_name,
-      s.email,
-      s.company_name,
-      s.registration_number,
-      s.city,
-      s.country,
-    ]
-      .filter(Boolean)
-      .some((val) => String(val).toLowerCase().includes(normalizedSearch));
-  });
+  const activeState = activeTab === "buyers" ? buyersState : suppliersState;
+  const totalPages = Math.max(1, Math.ceil(activeState.total / DIRECTORY_PAGE_SIZE));
+  const currentPage = Math.min(activeState.page, totalPages);
+  const rangeStart =
+    activeState.total === 0 ? 0 : (currentPage - 1) * DIRECTORY_PAGE_SIZE + 1;
+  const rangeEnd = Math.min(
+    activeState.total,
+    (currentPage - 1) * DIRECTORY_PAGE_SIZE + activeState.items.length
+  );
+
+  const handlePageChange = (targetPage: number) => {
+    if (targetPage < 1 || targetPage > totalPages) return;
+    if (activeTab === "buyers") {
+      void fetchBuyersPage(targetPage, searchQuery);
+    } else {
+      void fetchSuppliersPage(targetPage, searchQuery);
+    }
+  };
+
+  const handleRetryActiveDirectory = () => {
+    if (activeTab === "buyers") {
+      void fetchBuyersPage(buyersState.page, searchQuery);
+    } else {
+      void fetchSuppliersPage(suppliersState.page, searchQuery);
+    }
+  };
 
   return (
     <DashboardLayout
@@ -143,27 +306,27 @@ export function AdminDashboardPage() {
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "buyers"}
-                  onClick={() => setActiveTab("buyers")}
+                  onClick={() => handleTabChange("buyers")}
                   className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
                     activeTab === "buyers"
                       ? "bg-brand-700 text-white"
                       : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                   }`}
                 >
-                  Buyers ({data.buyers.length})
+                  Buyers ({buyersState.total})
                 </button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "suppliers"}
-                  onClick={() => setActiveTab("suppliers")}
+                  onClick={() => handleTabChange("suppliers")}
                   className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
                     activeTab === "suppliers"
                       ? "bg-brand-700 text-white"
                       : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                   }`}
                 >
-                  Suppliers ({data.suppliers.length})
+                  Suppliers ({suppliersState.total})
                 </button>
               </div>
 
@@ -172,7 +335,7 @@ export function AdminDashboardPage() {
                 <input
                   type="search"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => handleSearchChange(e.target.value)}
                   placeholder="Filter by company, name, email..."
                   aria-label="Filter registered accounts"
                   className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm"
@@ -180,8 +343,28 @@ export function AdminDashboardPage() {
               </div>
             </div>
 
+            {activeState.error && (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-200 bg-rose-50 px-6 py-3 text-sm text-rose-800">
+                <span>{activeState.error}</span>
+                <button
+                  type="button"
+                  onClick={handleRetryActiveDirectory}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              </div>
+            )}
+
             <div className="overflow-x-auto">
-              {activeTab === "buyers" ? (
+              {activeState.loading ? (
+                <div className="px-6 py-10">
+                  <LoadingSpinner
+                    label={`Loading ${activeTab === "buyers" ? "buyers" : "suppliers"} directory...`}
+                  />
+                </div>
+              ) : activeTab === "buyers" ? (
                 <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
                   <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
@@ -193,7 +376,7 @@ export function AdminDashboardPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredBuyers.length === 0 ? (
+                    {buyersState.items.length === 0 ? (
                       <tr>
                         <td
                           colSpan={5}
@@ -203,7 +386,7 @@ export function AdminDashboardPage() {
                         </td>
                       </tr>
                     ) : (
-                      filteredBuyers.map((buyer) => (
+                      buyersState.items.map((buyer) => (
                         <tr key={buyer.user_id} className="hover:bg-slate-50/70">
                           <td className="px-6 py-4 font-semibold text-slate-900">
                             {buyer.company_name || "—"}
@@ -252,7 +435,7 @@ export function AdminDashboardPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredSuppliers.length === 0 ? (
+                    {suppliersState.items.length === 0 ? (
                       <tr>
                         <td
                           colSpan={5}
@@ -262,7 +445,7 @@ export function AdminDashboardPage() {
                         </td>
                       </tr>
                     ) : (
-                      filteredSuppliers.map((supplier) => (
+                      suppliersState.items.map((supplier) => (
                         <tr
                           key={supplier.user_id}
                           className="hover:bg-slate-50/70"
@@ -308,6 +491,36 @@ export function AdminDashboardPage() {
                   </tbody>
                 </table>
               )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-6 py-3 text-sm text-slate-600">
+              <span>
+                Showing {rangeStart}–{rangeEnd} of {activeState.total}{" "}
+                {activeTab === "buyers" ? "buyers" : "suppliers"}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handlePageChange(currentPage - 1)}
+                  disabled={activeState.loading || currentPage <= 1}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                  Previous
+                </button>
+                <span className="px-2 text-xs font-medium text-slate-700">
+                  Page {currentPage} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handlePageChange(currentPage + 1)}
+                  disabled={activeState.loading || currentPage >= totalPages}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Next
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
         </div>

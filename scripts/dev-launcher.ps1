@@ -254,7 +254,7 @@ if ($Headless) {
     $beLog = Join-Path $PidDir "backend-dev.log"
     $beErr = Join-Path $PidDir "backend-dev.err.log"
     $beProc = Start-Process -FilePath $VenvPython `
-        -ArgumentList "-m", "uvicorn", "app.main:app", "--reload", "--reload-dir", "app", "--host", "127.0.0.1", "--port", "$BackendPort" `
+        -ArgumentList "-m", "uvicorn", "app.main:app", "--reload", "--reload-dir", "app", "--host", "127.0.0.1", "--port", "$BackendPort", "--no-proxy-headers" `
         -WorkingDirectory $BackendDir `
         -RedirectStandardOutput $beLog `
         -RedirectStandardError $beErr `
@@ -307,7 +307,7 @@ for ($i = 1; $i -le $maxAttempts; $i++) {
     if ($beProc.HasExited) {
         & (Join-Path $PSScriptRoot "dev-stop.ps1") -Quiet
         Write-Fail "FastAPI backend exited unexpectedly during startup" @(
-            "Inspect backend logs or run manually: cd backend && .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port $BackendPort"
+            "Inspect backend logs or run manually: cd backend && .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port $BackendPort --no-proxy-headers"
         )
         exit 1
     }

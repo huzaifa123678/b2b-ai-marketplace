@@ -18,12 +18,15 @@ from app.core.uploads import (
     write_validated_image_bytes,
 )
 from app.core.validation import escape_like_pattern
+from app.db.session import get_worker_session_factory
 from app.models import (
     Category,
     InventoryRecord,
     Product,
     ProductImage,
     ProductPricingTier,
+    RevokedToken,
+    RoleName,
     SupplierProfile,
     User,
 )
@@ -934,106 +937,141 @@ def get_supplier_inventory_dashboard(
 
 
 def _persist_supplier_product_image_sync(
-    db: Session,
     user_id: UUID,
     product_id: UUID,
     *,
+    token_jti: str | None = None,
     reencoded_bytes: bytes,
     original_name: str,
     content_type: str,
     safe_ext: str,
 ) -> ProductImageResponse:
-    """Re-verify active supplier + owned product under FOR UPDATE and commit image off event loop."""
-    user = db.scalar(select(User).where(User.id == user_id))
-    if user is None or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User account is inactive.",
-        )
-    supplier = _get_supplier_profile_or_404(db, user)
-    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
-    existing_images = list(
-        db.scalars(
-            select(ProductImage)
-            .where(ProductImage.product_id == product.id)
-            .order_by(ProductImage.sort_order.asc())
-        ).all()
-    )
-    if len(existing_images) >= MAX_IMAGES_PER_PRODUCT:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"A product can have at most {MAX_IMAGES_PER_PRODUCT} images.",
-        )
+    """Open an independent worker DB session, revalidate user/role/token/ownership under lock, and commit atomically.
 
-    has_primary = any(img.is_primary for img in existing_images)
-    next_order = max((img.sort_order for img in existing_images), default=-1) + 1
-    storage_filename = write_validated_image_bytes(reencoded_bytes, safe_ext)
-
-    image_row = ProductImage(
-        product_id=product.id,
-        storage_filename=storage_filename,
-        original_filename=original_name,
-        content_type=content_type,
-        file_size_bytes=len(reencoded_bytes),
-        is_primary=not has_primary,
-        sort_order=next_order,
-    )
-    db.add(image_row)
+    Lock order: User (FOR SHARE) -> Product (FOR UPDATE) so concurrent account deactivation or role
+    demotion serializes safely without blocking concurrent reads or deadlocking.
+    """
+    worker_session = get_worker_session_factory()()
+    storage_filename: str | None = None
     try:
-        db.commit()
-    except Exception:
-        db.rollback()
-        delete_stored_image(storage_filename)
-        raise
+        user = worker_session.scalar(
+            select(User)
+            .options(joinedload(User.role))
+            .where(User.id == user_id)
+            .with_for_update(read=True, of=User)
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authenticated user account no longer exists.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is inactive.",
+            )
+        if user.role_name != RoleName.SUPPLIER.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions to access this resource.",
+            )
+        if token_jti:
+            revoked = worker_session.scalar(
+                select(RevokedToken.id).where(RevokedToken.jti == token_jti)
+            )
+            if revoked is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Token has been revoked. Please log in again.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
-    db.refresh(image_row)
-    return ProductImageResponse(
-        id=image_row.id,
-        original_filename=image_row.original_filename,
-        content_type=image_row.content_type,
-        file_size_bytes=image_row.file_size_bytes,
-        is_primary=image_row.is_primary,
-        sort_order=image_row.sort_order,
-        url=_image_url(image_row.id),
-    )
+        supplier = _get_supplier_profile_or_404(worker_session, user)
+        product = _get_owned_product_or_error(worker_session, product_id, supplier, for_update=True)
+        existing_images = list(
+            worker_session.scalars(
+                select(ProductImage)
+                .where(ProductImage.product_id == product.id)
+                .order_by(ProductImage.sort_order.asc())
+            ).all()
+        )
+        if len(existing_images) >= MAX_IMAGES_PER_PRODUCT:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"A product can have at most {MAX_IMAGES_PER_PRODUCT} images.",
+            )
+
+        has_primary = any(img.is_primary for img in existing_images)
+        next_order = max((img.sort_order for img in existing_images), default=-1) + 1
+        storage_filename = write_validated_image_bytes(reencoded_bytes, safe_ext)
+
+        image_row = ProductImage(
+            product_id=product.id,
+            storage_filename=storage_filename,
+            original_filename=original_name,
+            content_type=content_type,
+            file_size_bytes=len(reencoded_bytes),
+            is_primary=not has_primary,
+            sort_order=next_order,
+        )
+        worker_session.add(image_row)
+        worker_session.commit()
+        worker_session.refresh(image_row)
+        return ProductImageResponse(
+            id=image_row.id,
+            original_filename=image_row.original_filename,
+            content_type=image_row.content_type,
+            file_size_bytes=image_row.file_size_bytes,
+            is_primary=image_row.is_primary,
+            sort_order=image_row.sort_order,
+            url=_image_url(image_row.id),
+        )
+    except Exception:
+        worker_session.rollback()
+        if storage_filename is not None:
+            delete_stored_image(storage_filename)
+        raise
+    finally:
+        worker_session.close()
 
 
 async def precheck_supplier_product_upload_access(
-    db: Session,
-    current_user_or_id: User | UUID,
+    user_id: UUID,
     product_id: UUID,
 ) -> None:
-    """Verify supplier owns product, then release the DB transaction before reading upload bytes."""
-    user_id = current_user_or_id if isinstance(current_user_or_id, UUID) else current_user_or_id.id
+    """Verify supplier owns product in an independent short-lived worker session closed before I/O."""
 
-    def _precheck_and_release() -> None:
+    def _precheck_and_close() -> None:
+        worker_session = get_worker_session_factory()()
         try:
-            supplier = db.scalar(select(SupplierProfile).where(SupplierProfile.user_id == user_id))
+            supplier = worker_session.scalar(
+                select(SupplierProfile).where(SupplierProfile.user_id == user_id)
+            )
             if supplier is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Supplier business profile not found.",
                 )
-            _get_owned_product_or_error(db, product_id, supplier)
+            _get_owned_product_or_error(worker_session, product_id, supplier)
         finally:
-            # Release open read transaction/connection immediately so it is never held idle across I/O
-            db.rollback()
+            worker_session.rollback()
+            worker_session.close()
 
-    await run_in_threadpool(_precheck_and_release)
+    await run_in_threadpool(_precheck_and_close)
 
 
 async def upload_supplier_product_image(
-    db: Session,
-    current_user_or_id: User | UUID,
+    user_id: UUID,
     product_id: UUID,
     upload: UploadFile,
     *,
+    token_jti: str | None = None,
     skip_precheck: bool = False,
 ) -> ProductImageResponse:
-    """Validate, decode, re-encode, and serialize image metadata writes off the event loop."""
-    user_id = current_user_or_id if isinstance(current_user_or_id, UUID) else current_user_or_id.id
+    """Validate, decode, re-encode, and commit image using independent worker-thread DB sessions."""
     if not skip_precheck:
-        await precheck_supplier_product_upload_access(db, user_id, product_id)
+        await precheck_supplier_product_upload_access(user_id, product_id)
 
     reencoded_bytes, original_name, content_type, safe_ext = (
         await validate_and_reencode_product_image(upload)
@@ -1041,9 +1079,9 @@ async def upload_supplier_product_image(
 
     return await run_in_threadpool(
         _persist_supplier_product_image_sync,
-        db,
         user_id,
         product_id,
+        token_jti=token_jti,
         reencoded_bytes=reencoded_bytes,
         original_name=original_name,
         content_type=content_type,

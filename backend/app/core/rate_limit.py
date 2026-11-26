@@ -1,8 +1,13 @@
-"""PostgreSQL-backed distributed sliding-window rate limiters and trusted-proxy IP extraction.
+"""PostgreSQL-backed distributed sliding-window rate limiters, bounded cleanup, and trusted-proxy IP extraction.
 
 Uses PostgreSQL transactional advisory locks (`pg_advisory_xact_lock`) in deterministic sorted
 key order over the shared `rate_limit_events` table so rate limits remain atomic and consistent
 across multiple workers and application instances without requiring separate Redis infrastructure.
+
+Timestamp sampling occurs strictly AFTER advisory locks are acquired so requests waiting across
+a window boundary evaluate expiry and `Retry-After` against live post-lock timestamps.
+Global expired-row pruning runs strictly outside request transactions via `cleanup_expired_rate_limit_events()`
+using `pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED` to eliminate cleanup deadlocks.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ rate_limit_logger = logging.getLogger("app.security")
 
 # Safety ceiling so an unexpectedly crashed worker cannot hold an in-flight login slot forever.
 STALE_IN_FLIGHT_SECONDS = 120
+GLOBAL_CLEANUP_LOCK_KEY = "rate_limit:global_cleanup"
 
 _session_factory: Callable[[], Session] = SessionLocal
 
@@ -87,11 +93,12 @@ def _extract_xff_hops(request: Request) -> list[str]:
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP safely, trusting X-Forwarded-For ONLY from explicitly trusted proxies.
+    """Single authoritative client IP extractor, trusting X-Forwarded-For ONLY from TRUSTED_PROXY_IPS.
 
-    When the direct peer is listed in TRUSTED_PROXY_IPS, walks the X-Forwarded-For chain from
-    right to left, skipping trusted proxy hops and returning the rightmost untrusted valid IP.
-    Spoofed left-hand headers injected by untrusted clients are therefore ignored.
+    All supported server launch scripts run Uvicorn with `--no-proxy-headers` (`proxy_headers=False`)
+    so Uvicorn never independently rewrites `request.client.host`. When the direct peer is listed in
+    `TRUSTED_PROXY_IPS`, walks the `X-Forwarded-For` chain right-to-left, skipping trusted proxy hops
+    and returning the rightmost untrusted valid IP.
     """
     peer_ip = str(request.client.host) if (request.client and request.client.host) else "unknown"
     settings = get_settings()
@@ -107,17 +114,14 @@ def get_client_ip(request: Request) -> str:
     if not hops:
         return peer_ip
 
-    # Walk right-to-left: skip configured trusted proxies; return rightmost untrusted valid IP.
     for hop in reversed(hops):
         hop_addr = _parse_ip(hop)
         if hop_addr is None:
-            # Malformed hop inserted after or by proxy -> do not trust further left entries
             return peer_ip
         if _is_trusted_proxy(hop_addr, trusted_networks):
             continue
         return str(hop_addr)
 
-    # All forwarded hops were trusted proxies; fall back safely to direct peer.
     return str(peer_addr) if peer_addr is not None else peer_ip
 
 
@@ -146,6 +150,7 @@ def _purge_expired_for_buckets(
     bucket_keys: list[str],
     now_utc: datetime,
 ) -> None:
+    """Purge expired rows ONLY for the advisory-locked buckets (zero cross-bucket row locks)."""
     stale_in_flight_cutoff = now_utc - timedelta(seconds=STALE_IN_FLIGHT_SECONDS)
     db.execute(
         delete(RateLimitEvent).where(
@@ -160,17 +165,61 @@ def _purge_expired_for_buckets(
     )
 
 
-def _purge_globally_expired(db: Session, now_utc: datetime) -> None:
-    stale_in_flight_cutoff = now_utc - timedelta(seconds=STALE_IN_FLIGHT_SECONDS)
-    db.execute(
-        delete(RateLimitEvent).where(
-            or_(
-                (RateLimitEvent.is_in_flight.is_(False)) & (RateLimitEvent.expires_at <= now_utc),
-                (RateLimitEvent.is_in_flight.is_(True))
-                & (RateLimitEvent.created_at <= stale_in_flight_cutoff),
+def cleanup_expired_rate_limit_events(*, batch_size: int = 1000) -> int:
+    """Bounded, deadlock-free global cleanup intended for periodic background/cron execution.
+
+    Uses a non-blocking advisory lock (`pg_try_advisory_xact_lock`) so at most one worker runs
+    cleanup at a time, and selects expired rows via `ORDER BY id LIMIT :batch_size FOR UPDATE SKIP LOCKED`
+    so active request transactions and active in-flight reservations are never blocked or deadlocked.
+    """
+    if batch_size < 1:
+        return 0
+    try:
+        with _rate_limit_session() as db:
+            acquired = db.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))"),
+                {"k": GLOBAL_CLEANUP_LOCK_KEY},
             )
+            if not acquired:
+                db.rollback()
+                return 0
+
+            now_utc = datetime.now(timezone.utc)
+            stale_in_flight_cutoff = now_utc - timedelta(seconds=STALE_IN_FLIGHT_SECONDS)
+
+            expired_ids = list(
+                db.scalars(
+                    select(RateLimitEvent.id)
+                    .where(
+                        or_(
+                            (RateLimitEvent.is_in_flight.is_(False))
+                            & (RateLimitEvent.expires_at <= now_utc),
+                            (RateLimitEvent.is_in_flight.is_(True))
+                            & (RateLimitEvent.created_at <= stale_in_flight_cutoff),
+                        )
+                    )
+                    .order_by(RateLimitEvent.id.asc())
+                    .limit(batch_size)
+                    .with_for_update(skip_locked=True)
+                ).all()
+            )
+            if not expired_ids:
+                db.commit()
+                return 0
+
+            result = db.execute(
+                delete(RateLimitEvent).where(RateLimitEvent.id.in_(expired_ids))
+            )
+            db.commit()
+            return int(result.rowcount or 0)
+    except SQLAlchemyError as exc:
+        log_structured_event(
+            rate_limit_logger,
+            logging.WARNING,
+            "rate_limit_cleanup_failed",
+            error_type=type(exc).__name__,
         )
-    )
+        return 0
 
 
 def _handle_store_failure(operation: str, scope: str, exc: Exception) -> None:
@@ -199,13 +248,11 @@ class LoginRateLimiter:
     SCOPE = "login"
 
     def acquire(self, client_ip: str, email: str) -> tuple[bool, int, str | None]:
-        """Atomically check (ip, email) and ip budgets and reserve one in-flight verification slot."""
+        """Atomically lock (ip, email) and ip budgets, sample post-lock time, and reserve a slot."""
         settings = get_settings()
         window = settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
         max_acct = settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS
         max_ip = settings.LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS
-        now_utc = datetime.now(timezone.utc)
-        expires_at = now_utc + timedelta(seconds=window)
 
         acct_key = _account_key(client_ip, email)
         ip_key = _ip_key(client_ip)
@@ -214,6 +261,9 @@ class LoginRateLimiter:
         try:
             with _rate_limit_session() as db:
                 _acquire_advisory_locks(db, self.SCOPE, keys)
+                # Sample fresh timestamp strictly AFTER acquiring advisory locks
+                now_utc = datetime.now(timezone.utc)
+                expires_at = now_utc + timedelta(seconds=window)
                 _purge_expired_for_buckets(db, self.SCOPE, keys, now_utc)
 
                 blocked = False
@@ -362,7 +412,6 @@ class LoginRateLimiter:
                 db.execute(delete(RateLimitEvent).where(RateLimitEvent.scope == self.SCOPE))
                 db.commit()
         except SQLAlchemyError:
-            # Table may not exist yet before session-level migrations run
             pass
 
 
@@ -378,12 +427,11 @@ class SlidingWindowRateLimiter:
     ) -> tuple[bool, int]:
         """Atomically verify and consume one slot across ALL `(identifier, max_attempts, window_seconds)` budgets.
 
-        If ANY budget is exhausted, consumes ZERO slots across all budgets and returns `(False, retry_after)`.
+        Samples post-lock timestamps and purges ONLY locked buckets (no global cross-bucket deletes).
         """
         if not budgets:
             return True, 0
 
-        now_utc = datetime.now(timezone.utc)
         normalized = [
             (f"{self._prefix}:{identifier}", max_attempts, window_seconds)
             for identifier, max_attempts, window_seconds in budgets
@@ -393,6 +441,8 @@ class SlidingWindowRateLimiter:
         try:
             with _rate_limit_session() as db:
                 _acquire_advisory_locks(db, self._prefix, bucket_keys)
+                # Sample fresh timestamp strictly AFTER acquiring advisory locks
+                now_utc = datetime.now(timezone.utc)
                 _purge_expired_for_buckets(db, self._prefix, bucket_keys, now_utc)
 
                 blocked = False
@@ -429,8 +479,6 @@ class SlidingWindowRateLimiter:
                         for key, _max_attempts, window_seconds in normalized
                     ]
                 )
-                # Opportunistically clean up globally expired rows so table growth stays bounded
-                _purge_globally_expired(db, now_utc)
                 db.commit()
                 return True, 0
         except SQLAlchemyError as exc:

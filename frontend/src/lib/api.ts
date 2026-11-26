@@ -186,11 +186,30 @@ function extractErrorMessage(body: unknown, fallback: string): string {
   return fallback;
 }
 
-async function apiRequest<T>(
+interface ApiRequestOptions extends RequestInit {
+  auth?: boolean;
+  isFormData?: boolean;
+  explicitToken?: string | null;
+  skipUnauthorizedEvent?: boolean;
+}
+
+export interface PaginatedDirectoryResponse<T> {
+  items: T[];
+  total: number;
+}
+
+async function apiRequestWithHeaders<T>(
   path: string,
-  options: RequestInit & { auth?: boolean; isFormData?: boolean } = {}
-): Promise<T> {
-  const { auth = false, isFormData = false, headers = {}, ...rest } = options;
+  options: ApiRequestOptions = {}
+): Promise<{ data: T; headers: Headers }> {
+  const {
+    auth = false,
+    isFormData = false,
+    explicitToken,
+    skipUnauthorizedEvent = false,
+    headers = {},
+    ...rest
+  } = options;
   const finalHeaders: Record<string, string> = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(headers as Record<string, string>),
@@ -198,7 +217,8 @@ async function apiRequest<T>(
 
   let requestToken: string | null = null;
   if (auth) {
-    requestToken = getStoredToken();
+    requestToken =
+      explicitToken !== undefined ? explicitToken : getStoredToken();
     if (requestToken) {
       finalHeaders.Authorization = `Bearer ${requestToken}`;
     }
@@ -217,8 +237,14 @@ async function apiRequest<T>(
     );
   }
 
+  // Handle HTTP 401 IMMEDIATELY from response status before reading/parsing the body
+  // so slow, malformed, or hanging error bodies never delay session invalidation.
+  if (auth && response.status === 401 && !skipUnauthorizedEvent) {
+    invalidateSessionIfTokenMatches(requestToken);
+  }
+
   if (response.status === 204) {
-    return undefined as T;
+    return { data: undefined as T, headers: response.headers };
   }
 
   let data: unknown = null;
@@ -232,9 +258,6 @@ async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    if (auth && response.status === 401) {
-      invalidateSessionIfTokenMatches(requestToken);
-    }
     const message = extractErrorMessage(
       data,
       `Request failed with status ${response.status}`
@@ -242,7 +265,15 @@ async function apiRequest<T>(
     throw new ApiError(message, response.status);
   }
 
-  return data as T;
+  return { data: data as T, headers: response.headers };
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const { data } = await apiRequestWithHeaders<T>(path, options);
+  return data;
 }
 
 function toQueryString(params: Record<string, string | number | undefined | null>): string {
@@ -278,10 +309,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  logout: () =>
+  logout: (explicitToken?: string) =>
     apiRequest<{ message: string }>("/auth/logout", {
       method: "POST",
       auth: true,
+      explicitToken,
+      skipUnauthorizedEvent: true,
     }),
 
   getMe: () =>
@@ -474,11 +507,39 @@ export const api = {
       auth: true,
     }),
 
+  getAdminBuyersPage: async (params?: {
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<PaginatedDirectoryResponse<AdminBuyerRecord>> => {
+    const { data, headers } = await apiRequestWithHeaders<AdminBuyerRecord[]>(
+      `/admin/buyers${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    );
+    const headerTotal = Number(headers.get("X-Total-Count"));
+    const total = Number.isFinite(headerTotal) && headerTotal >= 0 ? headerTotal : data.length;
+    return { items: data, total };
+  },
+
   getAdminSuppliers: (search?: string) =>
     apiRequest<AdminSupplierRecord[]>(
       `/admin/suppliers${toQueryString({ search })}`,
       { method: "GET", auth: true }
     ),
+
+  getAdminSuppliersPage: async (params?: {
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<PaginatedDirectoryResponse<AdminSupplierRecord>> => {
+    const { data, headers } = await apiRequestWithHeaders<AdminSupplierRecord[]>(
+      `/admin/suppliers${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    );
+    const headerTotal = Number(headers.get("X-Total-Count"));
+    const total = Number.isFinite(headerTotal) && headerTotal >= 0 ? headerTotal : data.length;
+    return { items: data, total };
+  },
 
   getAdminProducts: (params?: {
     q?: string;

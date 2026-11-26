@@ -102,7 +102,9 @@ To reset the local development database (`b2b_ai_marketplace_dev`) back to a fre
 cd backend
 .\.venv\Scripts\Activate.ps1
 alembic upgrade head
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-proxy-headers
+# Or use the authoritative launcher module (enforces proxy_headers=False):
+# python -m app.server --host 127.0.0.1 --port 8000 --reload
 
 # Frontend (second terminal)
 cd frontend

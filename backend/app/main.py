@@ -1,7 +1,8 @@
 """FastAPI application entrypoint."""
 
+import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import logging
 import time
 
@@ -9,6 +10,7 @@ from fastapi import FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
@@ -17,6 +19,7 @@ from app.core.logging_config import (
     log_structured_event,
     sanitize_access_path,
 )
+from app.core.rate_limit import cleanup_expired_rate_limit_events
 from app.core.validation import sanitize_validation_errors
 
 configure_logging()
@@ -25,11 +28,28 @@ access_logger = logging.getLogger("app.access")
 settings = get_settings()
 
 
+async def _rate_limit_cleanup_loop(interval_seconds: int) -> None:
+    """Independently scheduled bounded cleanup loop for expired rate-limit rows."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        await run_in_threadpool(cleanup_expired_rate_limit_events)
+
+
 @asynccontextmanager
 async def _lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
     # Re-apply filter installation after Uvicorn/ASGI server initializes its handlers.
     configure_logging()
-    yield
+    cleanup_task: asyncio.Task[None] | None = None
+    interval = get_settings().RATE_LIMIT_CLEANUP_INTERVAL_SECONDS
+    if interval > 0:
+        cleanup_task = asyncio.create_task(_rate_limit_cleanup_loop(interval))
+    try:
+        yield
+    finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
 
 
 def create_app() -> FastAPI:

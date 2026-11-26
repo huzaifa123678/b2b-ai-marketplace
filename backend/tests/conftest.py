@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.core.rate_limit import reset_all_rate_limiters, set_rate_limit_session_factory
-from app.db.session import get_db
+from app.db.session import get_db, set_worker_session_factory
 from app.main import app
 from app.models import (
     BuyerProfile,
@@ -101,8 +101,9 @@ def apply_test_migrations() -> Generator[None, None, None]:
         else:
             os.environ["DATABASE_URL"] = original_db_url
 
-    # Wire PostgreSQL shared rate-limit store strictly to isolated TEST_DATABASE_URL
+    # Wire PostgreSQL shared rate-limit store & worker DB sessions strictly to isolated TEST_DATABASE_URL
     set_rate_limit_session_factory(TestingSessionLocal)
+    set_worker_session_factory(TestingSessionLocal)
     reset_all_rate_limiters()
 
     yield
@@ -113,9 +114,11 @@ def apply_test_migrations() -> Generator[None, None, None]:
 def _reset_shared_rate_limits() -> Generator[None, None, None]:
     """Ensure every test starts and ends with clean PostgreSQL rate-limit buckets."""
     set_rate_limit_session_factory(TestingSessionLocal)
+    set_worker_session_factory(TestingSessionLocal)
     reset_all_rate_limiters()
     yield
     set_rate_limit_session_factory(TestingSessionLocal)
+    set_worker_session_factory(TestingSessionLocal)
     reset_all_rate_limiters()
 
 

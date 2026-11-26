@@ -1,7 +1,10 @@
-"""Secure product image upload parsing, strict format allowlist, pixel decode, re-encoding, and path-safe storage."""
+"""Secure product image upload parsing, concurrency bounds, strict format allowlist, pixel decode, metadata stripping, and staged atomic storage."""
 
+import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from io import BytesIO
+import os
 from pathlib import Path
 import re
 from uuid import uuid4
@@ -9,6 +12,7 @@ import warnings
 
 from fastapi import HTTPException, Request, status
 from PIL import Image, UnidentifiedImageError
+from PIL.MpoImagePlugin import MpoImageFile
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -31,7 +35,6 @@ ALLOWED_CONTENT_TYPES: set[str] = {
 }
 
 CHUNK_SIZE = 64 * 1024
-# Bounded multipart framing overhead for boundary strings and form headers around the image part.
 MULTIPART_OVERHEAD_BYTES = 128 * 1024
 MAX_MULTIPART_FILES = 1
 MAX_MULTIPART_FIELDS = 5
@@ -44,6 +47,41 @@ MAX_IMAGE_FRAMES = 1
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_BOUNDARY_RE = re.compile(r'(?:^|;)\s*boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
+
+# Per-event-loop bounded upload concurrency semaphore keyed by (loop_id, max_concurrent)
+_concurrency_semaphores: dict[tuple[int, int], asyncio.Semaphore] = {}
+
+
+def _get_upload_semaphore() -> asyncio.Semaphore:
+    limit = get_settings().UPLOAD_MAX_CONCURRENT_REQUESTS
+    loop = asyncio.get_running_loop()
+    key = (id(loop), limit)
+    sem = _concurrency_semaphores.get(key)
+    if sem is None:
+        if len(_concurrency_semaphores) > 32:
+            _concurrency_semaphores.clear()
+        sem = asyncio.Semaphore(limit)
+        _concurrency_semaphores[key] = sem
+    return sem
+
+
+@asynccontextmanager
+async def upload_concurrency_slot() -> AsyncGenerator[None, None]:
+    """Bound aggregate concurrent upload streaming + decoding per worker process."""
+    sem = _get_upload_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=0.05)
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image upload service is currently busy. Please retry shortly.",
+            headers={"Retry-After": "5"},
+        ) from exc
+    try:
+        yield
+    finally:
+        sem.release()
 
 
 def get_upload_dir() -> Path:
@@ -60,20 +98,30 @@ def sanitize_display_filename(filename: str | None) -> str:
     return cleaned[:200] or "product-image"
 
 
-async def _iter_bounded_chunks(data: bytes) -> AsyncGenerator[bytes, None]:
-    for offset in range(0, len(data), CHUNK_SIZE):
-        yield data[offset : offset + CHUNK_SIZE]
+def _extract_multipart_boundary(content_type: str) -> bytes | None:
+    match = _BOUNDARY_RE.search(content_type)
+    if not match:
+        return None
+    boundary_str = (match.group(1) or match.group(2) or "").strip()
+    if not boundary_str or len(boundary_str) > 200:
+        return None
+    try:
+        return boundary_str.encode("latin-1")
+    except UnicodeEncodeError:
+        return None
 
 
 async def parse_bounded_image_upload(request: Request) -> UploadFile:
-    """Enforce Content-Length, streamed byte bounds, and bounded multipart parsing BEFORE temp spooling.
+    """Single-pass bounded multipart parser with Content-Length check, streamed byte cap,
+    read deadline (`UPLOAD_READ_TIMEOUT_SECONDS`), and closing-boundary verification.
 
-    Must be invoked ONLY after authentication, authorization, and rate limiting have succeeded.
-    Callers MUST close the returned UploadFile in a `finally:` block to clean up temp storage.
+    Avoids buffering a duplicate full-body copy in memory and guarantees temp-file cleanup
+    on every failure path. Must be invoked ONLY after auth and rate-limiting succeed.
     """
     settings = get_settings()
     max_image_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
     max_multipart_bytes = max_image_bytes + MULTIPART_OVERHEAD_BYTES
+    read_timeout_seconds = settings.UPLOAD_READ_TIMEOUT_SECONDS
 
     content_type = (request.headers.get("content-type") or "").strip()
     if not content_type.lower().startswith("multipart/form-data"):
@@ -81,6 +129,14 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Image uploads must use multipart/form-data.",
         )
+
+    boundary_bytes = _extract_multipart_boundary(content_type)
+    if boundary_bytes is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed multipart Content-Type boundary.",
+        )
+    closing_marker = b"--" + boundary_bytes + b"--"
 
     raw_content_length = request.headers.get("content-length")
     if raw_content_length is not None:
@@ -102,50 +158,84 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
                 detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
             )
 
-    # Stream raw body with hard byte cap (guards missing or spoofed Content-Length headers)
-    raw_buffer = bytearray()
-    try:
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            raw_buffer.extend(chunk)
-            if len(raw_buffer) > max_multipart_bytes:
-                raise HTTPException(
-                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                    detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
-                )
-    except ClientDisconnect as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Image upload was interrupted before completion.",
-        ) from exc
+    total_received = 0
+    tail_window_size = len(closing_marker) + 128
+    tail = bytearray()
 
-    if not raw_buffer:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded image file is empty.",
-        )
+    async def _bounded_stream() -> AsyncGenerator[bytes, None]:
+        nonlocal total_received
+        try:
+            async with asyncio.timeout(read_timeout_seconds):
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total_received += len(chunk)
+                    if total_received > max_multipart_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
+                        )
+                    # Maintain only a tiny rolling tail (~256 bytes) to verify RFC 7578 closing boundary
+                    if len(chunk) >= tail_window_size:
+                        tail[:] = chunk[-tail_window_size:]
+                    else:
+                        tail.extend(chunk)
+                        if len(tail) > tail_window_size:
+                            del tail[:-tail_window_size]
+                    yield chunk
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_408_REQUEST_TIMEOUT,
+                detail="Image upload timed out before completing.",
+            ) from exc
+        except ClientDisconnect as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Image upload was interrupted before completion.",
+            ) from exc
 
     parser = MultiPartParser(
         headers=request.headers,
-        stream=_iter_bounded_chunks(bytes(raw_buffer)),
+        stream=_bounded_stream(),
         max_files=MAX_MULTIPART_FILES,
         max_fields=MAX_MULTIPART_FIELDS,
         max_part_size=max_image_bytes + (64 * 1024),
     )
+
+    form = None
     try:
         form = await parser.parse()
+    except HTTPException:
+        raise
     except MultiPartException as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Malformed or excessive multipart upload payload.",
         ) from exc
 
+    async def _close_all_form_uploads(except_item: UploadFile | None = None) -> None:
+        if form is None:
+            return
+        for _key, value in form.multi_items():
+            if value is not except_item and isinstance(value, UploadFile):
+                await value.close()
+
+    if total_received == 0:
+        await _close_all_form_uploads()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is empty.",
+        )
+
+    if closing_marker not in tail:
+        await _close_all_form_uploads()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed or incomplete multipart upload payload (missing final boundary).",
+        )
+
     upload_item = form.get("file")
-    # Close any extra uploaded files if unexpected keys were sent
-    for key, value in form.multi_items():
-        if value is not upload_item and isinstance(value, UploadFile):
-            await value.close()
+    await _close_all_form_uploads(except_item=upload_item if isinstance(upload_item, UploadFile) else None)
 
     if not isinstance(upload_item, UploadFile):
         raise HTTPException(
@@ -160,17 +250,22 @@ def _decode_and_reencode_image_bytes(
     raw_content_type: str,
     max_bytes: int,
 ) -> tuple[bytes, str, str]:
-    """CPU-bound Pillow decode & metadata-stripping re-encode executed safely off the event loop."""
+    """CPU-bound Pillow decode & metadata-stripping re-encode executed safely off the event loop.
+
+    Note on Pillow JPEG/MPO factory behavior: Pillow registers `jpeg_factory` for `"JPEG"`, which
+    inspects APP2 MPF headers and may return an `MpoImageFile` (`format="MPO"`, `n_frames >= 2`).
+    We explicitly reject `MpoImageFile`, non-allowlisted `img.format`, and multi-frame/animated
+    images BEFORE invoking `img.load()`.
+    """
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            # Restrict Pillow strictly to JPEG/PNG/WEBP so ~40 unused image decoders are never probed.
             with Image.open(BytesIO(raw_bytes), formats=ALLOWED_PILLOW_FORMATS) as img:
                 detected_format = (img.format or "").upper()
-                if detected_format not in ALLOWED_IMAGE_FORMATS:
+                if isinstance(img, MpoImageFile) or detected_format not in ALLOWED_IMAGE_FORMATS:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="Unsupported image format. Only JPEG, PNG, and WEBP images are permitted.",
+                        detail="Unsupported image format. Only single-frame JPEG, PNG, and WEBP images are permitted.",
                     )
 
                 canonical_mime, safe_ext = ALLOWED_IMAGE_FORMATS[detected_format]
@@ -196,7 +291,7 @@ def _decode_and_reencode_image_bytes(
                         ),
                     )
 
-                if getattr(img, "n_frames", 1) > MAX_IMAGE_FRAMES:
+                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > MAX_IMAGE_FRAMES:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="Animated or multi-frame images are not permitted.",
@@ -205,7 +300,7 @@ def _decode_and_reencode_image_bytes(
                 # Fully decode pixels (catches truncated/corrupt payloads)
                 img.load()
 
-                # Copy raw pixel data into a fresh Image instance to guarantee all EXIF/XMP/ICC/text metadata is stripped
+                # Copy raw pixel bytes into a fresh Image instance so all EXIF/XMP/ICC/tEXt metadata is stripped
                 if detected_format == "JPEG":
                     converted = img.convert("RGB")
                     clean_img = Image.frombytes(converted.mode, converted.size, converted.tobytes())
@@ -253,11 +348,7 @@ def _decode_and_reencode_image_bytes(
 async def validate_and_reencode_product_image(
     upload: UploadFile,
 ) -> tuple[bytes, str, str, str]:
-    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode.
-
-    Returns (reencoded_bytes, sanitized_original_name, canonical_content_type, safe_ext).
-    Converts truncated images, unsupported formats, and decompression bombs into HTTP 400 (never 500).
-    """
+    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode."""
     settings = get_settings()
     max_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
 
@@ -303,18 +394,32 @@ async def validate_and_reencode_product_image(
 
 
 def write_validated_image_bytes(image_bytes: bytes, safe_ext: str) -> str:
-    """Persist already-validated image bytes under a random UUID filename inside UPLOAD_DIR."""
+    """Persist validated image bytes atomically via staged temp file + fsync + os.replace.
+
+    Cleans up any partial temp file on write/fsync/rename failure so UPLOAD_DIR never retains
+    truncated or orphaned files.
+    """
     storage_filename = f"{uuid4().hex}{safe_ext}"
     upload_dir = get_upload_dir()
     target_path = (upload_dir / storage_filename).resolve()
+    tmp_path = (upload_dir / f".{storage_filename}.tmp").resolve()
 
-    if target_path.parent != upload_dir:
+    if target_path.parent != upload_dir or tmp_path.parent != upload_dir:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Invalid storage target path.",
         )
 
-    target_path.write_bytes(image_bytes)
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(image_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
     return storage_filename
 
 
