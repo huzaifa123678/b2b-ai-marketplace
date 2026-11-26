@@ -22,9 +22,11 @@ from sqlalchemy.orm import Session
 from app.api.v1 import supplier as supplier_api
 from app.core import rate_limit, uploads as uploads_module
 from app.core.config import get_settings
+from app.db.session import get_db
 from app.main import app, create_app
 from app.models import Category
 from scripts.bootstrap_admin import bootstrap_admin_account
+from tests.conftest import TestingSessionLocal
 
 
 def _register_buyer(client: TestClient, email: str, company: str = "Review Buyer Co") -> dict:
@@ -325,6 +327,13 @@ def test_concurrent_registration_burst_enforces_exact_sliding_window_limit(
     monkeypatch.setattr(rate_limit, "get_settings", lambda: patched)
     run_id = uuid4().hex[:8]
 
+    def _per_request_test_db():
+        sess = TestingSessionLocal()
+        try:
+            yield sess
+        finally:
+            sess.close()
+
     def _register_one(idx: int) -> int:
         with TestClient(app) as local_client:
             res = local_client.post(
@@ -338,8 +347,16 @@ def test_concurrent_registration_burst_enforces_exact_sliding_window_limit(
             )
             return res.status_code
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        statuses = list(pool.map(_register_one, range(8)))
+    previous_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = _per_request_test_db
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(pool.map(_register_one, range(8)))
+    finally:
+        if previous_override is not None:
+            app.dependency_overrides[get_db] = previous_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
 
     assert statuses.count(201) == 3, f"Expected exactly 3 registrations allowed, got {statuses}"
     assert statuses.count(429) == 5, f"Expected 5 throttled responses, got {statuses}"
