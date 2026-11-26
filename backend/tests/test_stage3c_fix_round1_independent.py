@@ -133,7 +133,7 @@ def test_downgrade_preserves_an_external_order_committed_while_waiting_for_lock(
     assert client.post(f"/api/v1/buyer/quotations/{quote}/accept", headers=buyer).status_code == 200
     db_session.rollback()
     dsn = make_url(TEST_DB_URL).set(drivername="postgresql").render_as_string(hide_password=False)
-    head = "0010_stage3d_order_tracking"
+    head = "0011_step2_security_hardening"
     parent = "0008_stage3b_multi_supplier"
     output = StringIO()
     migration_config.output_buffer = output

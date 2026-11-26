@@ -4,12 +4,15 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
+  ApiError,
   api,
   getStoredToken,
   setStoredToken,
+  TOKEN_STORAGE_KEY,
   UNAUTHORIZED_EVENT,
 } from "../lib/api";
 import type {
@@ -47,20 +50,38 @@ export function getDashboardPathForRole(role: UserRole): string {
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  // Tracks the token bound to the currently active React session so stale async responses cannot overwrite it.
+  const activeTokenRef = useRef<string | null>(getStoredToken());
 
   const refreshUser = useCallback(async () => {
-    const token = getStoredToken();
-    if (!token) {
+    const requestToken = getStoredToken();
+    activeTokenRef.current = requestToken;
+    if (!requestToken) {
       setUser(null);
       setLoading(false);
       return;
     }
     try {
       const currentUser = await api.getMe();
+      if (getStoredToken() !== requestToken) {
+        return;
+      }
       setUser(currentUser);
-    } catch {
-      setStoredToken(null);
-      setUser(null);
+    } catch (err) {
+      if (getStoredToken() !== requestToken) {
+        return;
+      }
+      // Clear local session only on authentication rejection (401) or deactivated account on /auth/me (403).
+      // Preserve token on ordinary transient network outages (status === 0).
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setStoredToken(null);
+        activeTokenRef.current = null;
+        setUser(null);
+      } else if (!(err instanceof ApiError)) {
+        setStoredToken(null);
+        activeTokenRef.current = null;
+        setUser(null);
+      }
     } finally {
       setLoading(false);
     }
@@ -71,19 +92,55 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   useEffect(() => {
-    const handleUnauthorized = () => {
+    const handleUnauthorized = (event: Event) => {
+      const detail = (event as CustomEvent<{ token?: string }>).detail;
+      const failedToken = detail?.token ?? null;
+      const currentToken = getStoredToken();
+      // Never allow an outdated session's 401 event to wipe a newer valid token.
+      if (failedToken && currentToken && currentToken !== failedToken) {
+        return;
+      }
+      if (
+        failedToken &&
+        activeTokenRef.current &&
+        activeTokenRef.current !== failedToken &&
+        currentToken === activeTokenRef.current
+      ) {
+        return;
+      }
       setStoredToken(null);
+      activeTokenRef.current = null;
       setUser(null);
     };
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== TOKEN_STORAGE_KEY) {
+        return;
+      }
+      const nextToken = event.key === null ? null : event.newValue;
+      if (!nextToken) {
+        activeTokenRef.current = null;
+        setUser(null);
+        return;
+      }
+      if (nextToken !== activeTokenRef.current) {
+        activeTokenRef.current = nextToken;
+        void refreshUser();
+      }
+    };
+
     window.addEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    window.addEventListener("storage", handleStorage);
     return () => {
       window.removeEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+      window.removeEventListener("storage", handleStorage);
     };
-  }, []);
+  }, [refreshUser]);
 
   const login = useCallback(async (payload: LoginPayload) => {
     const response = await api.login(payload);
     setStoredToken(response.access_token);
+    activeTokenRef.current = response.access_token;
     setUser(response.user);
     return response.user;
   }, []);
@@ -91,6 +148,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const registerBuyer = useCallback(async (payload: BuyerRegisterPayload) => {
     const response = await api.registerBuyer(payload);
     setStoredToken(response.access_token);
+    activeTokenRef.current = response.access_token;
     setUser(response.user);
     return response.user;
   }, []);
@@ -99,6 +157,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (payload: SupplierRegisterPayload) => {
       const response = await api.registerSupplier(payload);
       setStoredToken(response.access_token);
+      activeTokenRef.current = response.access_token;
       setUser(response.user);
       return response.user;
     },
@@ -114,6 +173,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Clear local session even if token already expired
     } finally {
       setStoredToken(null);
+      activeTokenRef.current = null;
       setUser(null);
     }
   }, []);

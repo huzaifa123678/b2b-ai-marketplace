@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.core import rate_limit
 from app.core.config import get_settings
-from app.core.security import create_access_token
+from app.core.security import create_access_token, decode_access_token
 from app.main import create_app
 from app.models import (
     Category,
@@ -267,11 +267,7 @@ def test_concurrent_logout_is_idempotent_and_purges_expired_revoked_tokens(
     buyer = _register_buyer(client, "concurrent.logout@example.com", "Logout Race Co")
     user_id = buyer["user"]["id"]
     token = buyer["access_token"]
-    payload = jwt.decode(
-        token,
-        get_settings().JWT_SECRET_KEY,
-        algorithms=[get_settings().JWT_ALGORITHM],
-    )
+    payload = decode_access_token(token)
 
     # Seed an already-expired revoked token row to verify cleanup
     expired_jti = str(uuid4())

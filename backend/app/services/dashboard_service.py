@@ -321,7 +321,14 @@ def build_supplier_dashboard(
     profile_response: SupplierProfileResponse,
     completion_percent: int,
 ) -> SupplierDashboardResponse:
-    buyers_count = int(db.scalar(select(func.count(BuyerProfile.id))) or 0)
+    buyers_count = int(
+        db.scalar(
+            select(func.count(BuyerProfile.id))
+            .join(User, User.id == BuyerProfile.user_id)
+            .where(User.is_active.is_(True))
+        )
+        or 0
+    )
 
     # 1) Product & Inventory summary in one grouped SQL query
     inv_row = db.execute(

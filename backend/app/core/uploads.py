@@ -1,14 +1,18 @@
-"""Secure product image upload validation, full pixel decode, re-encoding, and path-safe storage."""
+"""Secure product image upload parsing, strict format allowlist, pixel decode, re-encoding, and path-safe storage."""
 
+from collections.abc import AsyncGenerator
 from io import BytesIO
 from pathlib import Path
 import re
 from uuid import uuid4
 import warnings
 
-from fastapi import HTTPException, UploadFile, status
+from fastapi import HTTPException, Request, status
 from PIL import Image, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 
 from app.core.config import get_settings
 
@@ -18,6 +22,8 @@ ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
     "WEBP": ("image/webp", ".webp"),
 }
 
+ALLOWED_PILLOW_FORMATS: tuple[str, ...] = tuple(ALLOWED_IMAGE_FORMATS.keys())
+
 ALLOWED_CONTENT_TYPES: set[str] = {
     "image/jpeg",
     "image/png",
@@ -25,6 +31,10 @@ ALLOWED_CONTENT_TYPES: set[str] = {
 }
 
 CHUNK_SIZE = 64 * 1024
+# Bounded multipart framing overhead for boundary strings and form headers around the image part.
+MULTIPART_OVERHEAD_BYTES = 128 * 1024
+MAX_MULTIPART_FILES = 1
+MAX_MULTIPART_FIELDS = 5
 MAX_IMAGE_WIDTH = 4096
 MAX_IMAGE_HEIGHT = 4096
 MAX_IMAGE_PIXELS = 16_000_000
@@ -50,16 +60,112 @@ def sanitize_display_filename(filename: str | None) -> str:
     return cleaned[:200] or "product-image"
 
 
+async def _iter_bounded_chunks(data: bytes) -> AsyncGenerator[bytes, None]:
+    for offset in range(0, len(data), CHUNK_SIZE):
+        yield data[offset : offset + CHUNK_SIZE]
+
+
+async def parse_bounded_image_upload(request: Request) -> UploadFile:
+    """Enforce Content-Length, streamed byte bounds, and bounded multipart parsing BEFORE temp spooling.
+
+    Must be invoked ONLY after authentication, authorization, and rate limiting have succeeded.
+    Callers MUST close the returned UploadFile in a `finally:` block to clean up temp storage.
+    """
+    settings = get_settings()
+    max_image_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
+    max_multipart_bytes = max_image_bytes + MULTIPART_OVERHEAD_BYTES
+
+    content_type = (request.headers.get("content-type") or "").strip()
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image uploads must use multipart/form-data.",
+        )
+
+    raw_content_length = request.headers.get("content-length")
+    if raw_content_length is not None:
+        try:
+            declared_length = int(raw_content_length.strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Content-Length header.",
+            ) from exc
+        if declared_length < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Content-Length header.",
+            )
+        if declared_length > max_multipart_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
+            )
+
+    # Stream raw body with hard byte cap (guards missing or spoofed Content-Length headers)
+    raw_buffer = bytearray()
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            raw_buffer.extend(chunk)
+            if len(raw_buffer) > max_multipart_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=f"Image exceeds the maximum allowed size of {max_image_bytes // (1024 * 1024)} MB.",
+                )
+    except ClientDisconnect as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image upload was interrupted before completion.",
+        ) from exc
+
+    if not raw_buffer:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is empty.",
+        )
+
+    parser = MultiPartParser(
+        headers=request.headers,
+        stream=_iter_bounded_chunks(bytes(raw_buffer)),
+        max_files=MAX_MULTIPART_FILES,
+        max_fields=MAX_MULTIPART_FIELDS,
+        max_part_size=max_image_bytes + (64 * 1024),
+    )
+    try:
+        form = await parser.parse()
+    except MultiPartException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed or excessive multipart upload payload.",
+        ) from exc
+
+    upload_item = form.get("file")
+    # Close any extra uploaded files if unexpected keys were sent
+    for key, value in form.multi_items():
+        if value is not upload_item and isinstance(value, UploadFile):
+            await value.close()
+
+    if not isinstance(upload_item, UploadFile):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A multipart 'file' field containing an image is required.",
+        )
+    return upload_item
+
+
 def _decode_and_reencode_image_bytes(
     raw_bytes: bytes,
     raw_content_type: str,
     max_bytes: int,
 ) -> tuple[bytes, str, str]:
-    """CPU-bound Pillow decode & re-encode executed safely off the asyncio event loop."""
+    """CPU-bound Pillow decode & metadata-stripping re-encode executed safely off the event loop."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(raw_bytes)) as img:
+            # Restrict Pillow strictly to JPEG/PNG/WEBP so ~40 unused image decoders are never probed.
+            with Image.open(BytesIO(raw_bytes), formats=ALLOWED_PILLOW_FORMATS) as img:
                 detected_format = (img.format or "").upper()
                 if detected_format not in ALLOWED_IMAGE_FORMATS:
                     raise HTTPException(
@@ -99,16 +205,23 @@ def _decode_and_reencode_image_bytes(
                 # Fully decode pixels (catches truncated/corrupt payloads)
                 img.load()
 
-                # Re-encode into clean image bytes (strips metadata/EXIF/trailing payloads)
-                out = BytesIO()
+                # Copy raw pixel data into a fresh Image instance to guarantee all EXIF/XMP/ICC/text metadata is stripped
                 if detected_format == "JPEG":
-                    clean_img = img.convert("RGB")
+                    converted = img.convert("RGB")
+                    clean_img = Image.frombytes(converted.mode, converted.size, converted.tobytes())
+                    out = BytesIO()
                     clean_img.save(out, format="JPEG", quality=90, optimize=True)
                 elif detected_format == "PNG":
-                    clean_img = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+                    target_mode = "RGBA" if img.mode in ("RGBA", "LA", "P") else "RGB"
+                    converted = img.convert(target_mode)
+                    clean_img = Image.frombytes(converted.mode, converted.size, converted.tobytes())
+                    out = BytesIO()
                     clean_img.save(out, format="PNG", optimize=True)
                 else:
-                    clean_img = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+                    target_mode = "RGBA" if img.mode in ("RGBA", "LA", "P") else "RGB"
+                    converted = img.convert(target_mode)
+                    clean_img = Image.frombytes(converted.mode, converted.size, converted.tobytes())
+                    out = BytesIO()
                     clean_img.save(out, format="WEBP", quality=90)
 
                 reencoded_bytes = out.getvalue()
@@ -125,7 +238,7 @@ def _decode_and_reencode_image_bytes(
     ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is corrupted, truncated, or exceeds safe image decoding limits.",
+            detail="Uploaded file is unsupported, corrupted, truncated, or exceeds safe image decoding limits.",
         )
 
     if len(reencoded_bytes) > max_bytes:
@@ -143,7 +256,7 @@ async def validate_and_reencode_product_image(
     """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode.
 
     Returns (reencoded_bytes, sanitized_original_name, canonical_content_type, safe_ext).
-    Converts truncated images and decompression bombs into HTTP 400 (never 500).
+    Converts truncated images, unsupported formats, and decompression bombs into HTTP 400 (never 500).
     """
     settings = get_settings()
     max_bytes = settings.MAX_IMAGE_UPLOAD_BYTES

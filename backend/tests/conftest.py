@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.rate_limit import reset_all_rate_limiters
+from app.core.rate_limit import reset_all_rate_limiters, set_rate_limit_session_factory
 from app.db.session import get_db
 from app.main import app
 from app.models import (
@@ -25,6 +25,7 @@ from app.models import (
     ProductImage,
     ProductPricingTier,
     Quotation,
+    RateLimitEvent,
     RevokedToken,
     RFQ,
     RFQInvitedSupplier,
@@ -100,8 +101,22 @@ def apply_test_migrations() -> Generator[None, None, None]:
         else:
             os.environ["DATABASE_URL"] = original_db_url
 
+    # Wire PostgreSQL shared rate-limit store strictly to isolated TEST_DATABASE_URL
+    set_rate_limit_session_factory(TestingSessionLocal)
+    reset_all_rate_limiters()
+
     yield
     test_engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _reset_shared_rate_limits() -> Generator[None, None, None]:
+    """Ensure every test starts and ends with clean PostgreSQL rate-limit buckets."""
+    set_rate_limit_session_factory(TestingSessionLocal)
+    reset_all_rate_limiters()
+    yield
+    set_rate_limit_session_factory(TestingSessionLocal)
+    reset_all_rate_limiters()
 
 
 def _ensure_head_schema(db: Session) -> None:
@@ -112,7 +127,7 @@ def _ensure_head_schema(db: Session) -> None:
     except Exception:
         db.rollback()
         current_rev = None
-    if current_rev != "0010_stage3d_order_tracking":
+    if current_rev != "0011_step2_security_hardening":
         db.rollback()
         backend_dir = Path(__file__).resolve().parents[1]
         alembic_cfg = Config(str(backend_dir / "alembic.ini"))
@@ -152,6 +167,7 @@ def _cleanup_test_tables(db: Session) -> None:
             Category.slug.not_in(SEEDED_CATEGORY_SLUGS),
         )
     )
+    db.execute(delete(RateLimitEvent))
     db.execute(delete(RevokedToken))
     db.execute(delete(BuyerProfile))
     db.execute(delete(SupplierProfile))

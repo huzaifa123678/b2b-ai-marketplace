@@ -34,7 +34,14 @@ async def _lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
 
 def create_app() -> FastAPI:
     app_settings = get_settings()
-    is_production = app_settings.APP_ENV == "production"
+    is_production = app_settings.is_production
+    api_prefix = app_settings.API_V1_PREFIX.rstrip("/")
+    sensitive_prefixes = (
+        f"{api_prefix}/auth",
+        f"{api_prefix}/buyer",
+        f"{api_prefix}/supplier",
+        f"{api_prefix}/admin",
+    )
     application = FastAPI(
         title=app_settings.APP_NAME,
         version="0.1.0",
@@ -65,11 +72,10 @@ def create_app() -> FastAPI:
                 "Content-Security-Policy",
                 "default-src 'none'; frame-ancestors 'none'",
             )
-        auth_prefix = f"{app_settings.API_V1_PREFIX.rstrip('/')}/auth"
-        if path == auth_prefix or path.startswith(f"{auth_prefix}/"):
+        if any(path == prefix or path.startswith(f"{prefix}/") for prefix in sensitive_prefixes):
             response.headers.setdefault("Cache-Control", "no-store")
             response.headers.setdefault("Pragma", "no-cache")
-        if is_production:
+        if is_production and app_settings.ENABLE_HSTS:
             response.headers.setdefault(
                 "Strict-Transport-Security",
                 "max-age=31536000; includeSubDomains",
@@ -129,6 +135,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+        expose_headers=["X-Total-Count", "Retry-After"],
     )
 
     application.include_router(api_router, prefix=app_settings.API_V1_PREFIX)

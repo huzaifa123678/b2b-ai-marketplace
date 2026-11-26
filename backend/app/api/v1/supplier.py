@@ -4,7 +4,7 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import AfterValidator
 from sqlalchemy.orm import Session
@@ -14,7 +14,7 @@ from app.core import rate_limit
 from app.core.exact_json import ExactDecimalAPIRoute
 from app.core.logging_config import log_structured_event
 from app.core.rate_limit import get_client_ip, upload_rate_limiter
-from app.core.uploads import resolve_stored_image_path
+from app.core.uploads import parse_bounded_image_upload, resolve_stored_image_path
 from app.core.validation import reject_nul_chars_optional
 from app.db.session import get_db
 from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
@@ -208,28 +208,52 @@ def supplier_inventory_dashboard(
     "/products/{product_id}/images",
     response_model=ProductImageResponse,
     status_code=status.HTTP_201_CREATED,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    }
+                }
+            },
+        }
+    },
 )
 async def upload_product_image(
     request: Request,
     product_id: UUID,
-    file: UploadFile = File(...),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
     db: Session = Depends(get_db),
 ) -> ProductImageResponse:
+    """Enforce auth, atomic per-user + per-IP rate limits, and ownership BEFORE multipart parsing."""
     client_ip = get_client_ip(request)
     settings = rate_limit.get_settings()
-    allowed, retry_after = upload_rate_limiter.consume(
-        f"{current_user.id}:{client_ip}",
-        max_attempts=settings.UPLOAD_RATE_LIMIT_MAX_ATTEMPTS,
-        window_seconds=settings.UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+    user_max = settings.UPLOAD_RATE_LIMIT_MAX_ATTEMPTS
+    ip_max = getattr(settings, "UPLOAD_RATE_LIMIT_IP_MAX_ATTEMPTS", max(user_max * 2, user_max))
+    window_seconds = settings.UPLOAD_RATE_LIMIT_WINDOW_SECONDS
+
+    # Capture scalar user metadata BEFORE releasing the DB transaction so accessing ORM attributes
+    # after db.rollback() cannot trigger a lazy-load SELECT that re-opens a transaction across I/O.
+    user_id = current_user.id
+    user_role = current_user.role_name
+
+    allowed, retry_after = upload_rate_limiter.consume_multi(
+        [
+            (f"user:{user_id}", user_max, window_seconds),
+            (f"ip:{client_ip}", ip_max, window_seconds),
+        ]
     )
     if not allowed:
         log_structured_event(
             supplier_logger,
             logging.WARNING,
             "supplier_upload_rate_limited",
-            user_id=str(current_user.id),
-            role=current_user.role_name,
+            user_id=str(user_id),
+            role=user_role,
             client_ip=client_ip,
             outcome="blocked",
             reason="too_many_upload_attempts",
@@ -240,7 +264,22 @@ async def upload_product_image(
             detail="Too many image upload attempts. Please try again later.",
             headers={"Retry-After": str(retry_after)},
         )
-    return await marketplace_service.upload_supplier_product_image(db, current_user, product_id, file)
+
+    # Verify ownership in a short read transaction and immediately release DB transaction/connection
+    # before reading or decoding untrusted upload bytes.
+    await marketplace_service.precheck_supplier_product_upload_access(db, user_id, product_id)
+
+    upload = await parse_bounded_image_upload(request)
+    try:
+        return await marketplace_service.upload_supplier_product_image(
+            db,
+            user_id,
+            product_id,
+            upload,
+            skip_precheck=True,
+        )
+    finally:
+        await upload.close()
 
 
 @router.get("/products/{product_id}/images/{image_id}/content")

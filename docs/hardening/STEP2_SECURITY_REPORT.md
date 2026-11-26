@@ -162,14 +162,12 @@ In addition to all existing Step 1 RBAC and isolation tests, Step 2 closed **all
 
 ---
 
-## 8. GitHub Actions CI & Final Git State
+## 8. GitHub Actions CI, Fix Round 1 & Final Git State
 
 - **Branch:** `hardening-step2-auth-api-security` (NOT merged into `main`)
-- **Implementation Commit Verified on CI:** `c41134c13e462bd6793c661eefa3e623eabfa367`
-- **GitHub Actions CI Run:** `45868203658` (`https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/45868203658`) — **`completed / success`**
-  - `Frontend Vitest & Production Build` (Job `140076483860`): **success** (`39s`)
-  - `Backend Migrations & Pytest` (Job `140076484129`): **success**
-  - `End-to-End Playwright Browser Tests` (Job `140077542063`): **success**
-- **Final Report Commit:** Committed and pushed to `origin/hardening-step2-auth-api-security` immediately following CI run `45868203658` (verified local HEAD == remote `origin/hardening-step2-auth-api-security` HEAD and final CI green).
+- **Initial Step 2 Implementation Commit Verified on CI:** `c41134c13e462bd6793c661eefa3e623eabfa367` (CI Run `45868203658` — `completed / success`)
+- **Initial Step 2 Report Commit Verified on CI:** `732d6042fe0104516219739c36589e51743b2623` (CI Run `45869027951` — `completed / success`)
+- **Independent Step 2 Security Review:** Identified 5 reproducible defects (`F-01`–`F-05`), 1 production architecture blocker (`F-06`), 1 runtime dependency upgrade (`Pillow 12.3.0` -> `13.0.0`), and 6 `P3` defense-in-depth improvements.
+- **Step 2 Fix Round 1:** Resolved all findings `F-01` through `F-06`, all 6 `P3` items, and upgraded `Pillow` (`13.0.0`, `0` OSV vulns) & `pytest` (`9.2.0`, `0` OSV vulns) with Alembic migration `0011_step2_security_hardening` and PostgreSQL-backed distributed rate limiting + trusted-proxy support. Full details, TDD Red/Green evidence, and CI results are documented in `docs/hardening/STEP2_FIX_ROUND1_REPORT.md`.
 
-**Status:** Ready for independent Codex security review. Step 3 has NOT been started.
+**Status:** Step 2 Fix Round 1 completed; awaiting independent Codex re-review. Step 3 has NOT been started.

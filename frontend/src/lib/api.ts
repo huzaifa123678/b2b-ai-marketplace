@@ -67,7 +67,7 @@ export function resolveMediaUrl(relativeOrAbsoluteUrl: string): string {
 
 export const UNAUTHORIZED_EVENT = "nexusb2b:unauthorized";
 
-const TOKEN_STORAGE_KEY = "nexusb2b_access_token";
+export const TOKEN_STORAGE_KEY = "nexusb2b_access_token";
 
 export class ApiError extends Error {
   status: number;
@@ -97,6 +97,68 @@ export function setStoredToken(token: string | null): void {
   } catch {
     // Ignore storage errors in restricted environments
   }
+}
+
+/**
+ * Invalidate the active session ONLY if the 401 response belongs to the currently stored token.
+ * Prevents a delayed 401 from an older session from logging out a newer valid session.
+ */
+export function invalidateSessionIfTokenMatches(
+  requestToken: string | null
+): void {
+  if (!requestToken) {
+    return;
+  }
+  const currentToken = getStoredToken();
+  if (currentToken !== requestToken) {
+    return;
+  }
+  setStoredToken(null);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent<{ token: string }>(UNAUTHORIZED_EVENT, {
+        detail: { token: requestToken },
+      })
+    );
+  }
+}
+
+/**
+ * Shared security-aware binary fetch for protected image/file endpoints.
+ * Enforces identical Bearer attachment and race-safe HTTP 401 session invalidation
+ * without clearing sessions on HTTP 403, 404, or ordinary network failures.
+ */
+export async function fetchAuthenticatedBlob(
+  path: string,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const requestToken = getStoredToken();
+  const headers: Record<string, string> = {};
+  if (requestToken) {
+    headers.Authorization = `Bearer ${requestToken}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, { headers, signal });
+  } catch {
+    throw new ApiError(
+      "Unable to reach the server. Please verify the backend API is running.",
+      0
+    );
+  }
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      invalidateSessionIfTokenMatches(requestToken);
+    }
+    throw new ApiError(
+      `Resource request failed with status ${response.status}`,
+      response.status
+    );
+  }
+
+  return response.blob();
 }
 
 function extractErrorMessage(body: unknown, fallback: string): string {
@@ -134,10 +196,11 @@ async function apiRequest<T>(
     ...(headers as Record<string, string>),
   };
 
+  let requestToken: string | null = null;
   if (auth) {
-    const token = getStoredToken();
-    if (token) {
-      finalHeaders.Authorization = `Bearer ${token}`;
+    requestToken = getStoredToken();
+    if (requestToken) {
+      finalHeaders.Authorization = `Bearer ${requestToken}`;
     }
   }
 
@@ -161,15 +224,16 @@ async function apiRequest<T>(
   let data: unknown = null;
   const contentType = response.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
-    data = await response.json();
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
   }
 
   if (!response.ok) {
     if (auth && response.status === 401) {
-      setStoredToken(null);
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
-      }
+      invalidateSessionIfTokenMatches(requestToken);
     }
     const message = extractErrorMessage(
       data,

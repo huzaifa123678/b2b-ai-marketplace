@@ -13,18 +13,25 @@ from app.schemas.admin import (
 )
 
 
-def list_buyers(db: Session, search: str | None = None) -> list[AdminBuyerRecord]:
-    stmt = (
+DEFAULT_ADMIN_LIST_LIMIT = 200
+
+
+def list_buyers_bounded(
+    db: Session,
+    *,
+    search: str | None = None,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+) -> tuple[list[AdminBuyerRecord], int]:
+    base_stmt = (
         select(User)
         .join(Role, User.role_id == Role.id)
         .outerjoin(BuyerProfile, BuyerProfile.user_id == User.id)
-        .options(joinedload(User.buyer_profile))
         .where(Role.name == RoleName.BUYER.value)
-        .order_by(User.created_at.desc())
     )
     if search and search.strip():
         pattern = f"%{escape_like_pattern(search.strip())}%"
-        stmt = stmt.where(
+        base_stmt = base_stmt.where(
             or_(
                 User.email.ilike(pattern, escape="\\"),
                 User.full_name.ilike(pattern, escape="\\"),
@@ -33,8 +40,21 @@ def list_buyers(db: Session, search: str | None = None) -> list[AdminBuyerRecord
             )
         )
 
-    users = list(db.scalars(stmt).unique().all())
-    return [
+    total = int(db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0)
+    if total == 0 or offset >= total:
+        return [], total
+
+    users = list(
+        db.scalars(
+            base_stmt.options(joinedload(User.buyer_profile))
+            .order_by(User.created_at.desc(), User.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        .unique()
+        .all()
+    )
+    records = [
         AdminBuyerRecord(
             user_id=u.id,
             email=u.email,
@@ -50,20 +70,36 @@ def list_buyers(db: Session, search: str | None = None) -> list[AdminBuyerRecord
         )
         for u in users
     ]
+    return records, total
 
 
-def list_suppliers(db: Session, search: str | None = None) -> list[AdminSupplierRecord]:
-    stmt = (
+def list_buyers(
+    db: Session,
+    search: str | None = None,
+    *,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+) -> list[AdminBuyerRecord]:
+    records, _ = list_buyers_bounded(db, search=search, limit=limit, offset=offset)
+    return records
+
+
+def list_suppliers_bounded(
+    db: Session,
+    *,
+    search: str | None = None,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+) -> tuple[list[AdminSupplierRecord], int]:
+    base_stmt = (
         select(User)
         .join(Role, User.role_id == Role.id)
         .outerjoin(SupplierProfile, SupplierProfile.user_id == User.id)
-        .options(joinedload(User.supplier_profile))
         .where(Role.name == RoleName.SUPPLIER.value)
-        .order_by(User.created_at.desc())
     )
     if search and search.strip():
         pattern = f"%{escape_like_pattern(search.strip())}%"
-        stmt = stmt.where(
+        base_stmt = base_stmt.where(
             or_(
                 User.email.ilike(pattern, escape="\\"),
                 User.full_name.ilike(pattern, escape="\\"),
@@ -72,8 +108,21 @@ def list_suppliers(db: Session, search: str | None = None) -> list[AdminSupplier
             )
         )
 
-    users = list(db.scalars(stmt).unique().all())
-    return [
+    total = int(db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0)
+    if total == 0 or offset >= total:
+        return [], total
+
+    users = list(
+        db.scalars(
+            base_stmt.options(joinedload(User.supplier_profile))
+            .order_by(User.created_at.desc(), User.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        .unique()
+        .all()
+    )
+    records = [
         AdminSupplierRecord(
             user_id=u.id,
             email=u.email,
@@ -91,6 +140,18 @@ def list_suppliers(db: Session, search: str | None = None) -> list[AdminSupplier
         )
         for u in users
     ]
+    return records, total
+
+
+def list_suppliers(
+    db: Session,
+    search: str | None = None,
+    *,
+    limit: int = DEFAULT_ADMIN_LIST_LIMIT,
+    offset: int = 0,
+) -> list[AdminSupplierRecord]:
+    records, _ = list_suppliers_bounded(db, search=search, limit=limit, offset=offset)
+    return records
 
 
 def get_admin_dashboard(db: Session) -> AdminDashboardResponse:

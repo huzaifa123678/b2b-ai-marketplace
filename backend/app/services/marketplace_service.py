@@ -935,7 +935,7 @@ def get_supplier_inventory_dashboard(
 
 def _persist_supplier_product_image_sync(
     db: Session,
-    supplier: SupplierProfile,
+    user_id: UUID,
     product_id: UUID,
     *,
     reencoded_bytes: bytes,
@@ -943,7 +943,14 @@ def _persist_supplier_product_image_sync(
     content_type: str,
     safe_ext: str,
 ) -> ProductImageResponse:
-    """Serialize concurrent uploads per product under FOR UPDATE and persist image off event loop."""
+    """Re-verify active supplier + owned product under FOR UPDATE and commit image off event loop."""
+    user = db.scalar(select(User).where(User.id == user_id))
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is inactive.",
+        )
+    supplier = _get_supplier_profile_or_404(db, user)
     product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
     existing_images = list(
         db.scalars(
@@ -991,19 +998,42 @@ def _persist_supplier_product_image_sync(
     )
 
 
+async def precheck_supplier_product_upload_access(
+    db: Session,
+    current_user_or_id: User | UUID,
+    product_id: UUID,
+) -> None:
+    """Verify supplier owns product, then release the DB transaction before reading upload bytes."""
+    user_id = current_user_or_id if isinstance(current_user_or_id, UUID) else current_user_or_id.id
+
+    def _precheck_and_release() -> None:
+        try:
+            supplier = db.scalar(select(SupplierProfile).where(SupplierProfile.user_id == user_id))
+            if supplier is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Supplier business profile not found.",
+                )
+            _get_owned_product_or_error(db, product_id, supplier)
+        finally:
+            # Release open read transaction/connection immediately so it is never held idle across I/O
+            db.rollback()
+
+    await run_in_threadpool(_precheck_and_release)
+
+
 async def upload_supplier_product_image(
     db: Session,
-    current_user: User,
+    current_user_or_id: User | UUID,
     product_id: UUID,
     upload: UploadFile,
+    *,
+    skip_precheck: bool = False,
 ) -> ProductImageResponse:
     """Validate, decode, re-encode, and serialize image metadata writes off the event loop."""
-    def _precheck_ownership() -> SupplierProfile:
-        sup = _get_supplier_profile_or_404(db, current_user)
-        _get_owned_product_or_error(db, product_id, sup)
-        return sup
-
-    supplier = await run_in_threadpool(_precheck_ownership)
+    user_id = current_user_or_id if isinstance(current_user_or_id, UUID) else current_user_or_id.id
+    if not skip_precheck:
+        await precheck_supplier_product_upload_access(db, user_id, product_id)
 
     reencoded_bytes, original_name, content_type, safe_ext = (
         await validate_and_reencode_product_image(upload)
@@ -1012,7 +1042,7 @@ async def upload_supplier_product_image(
     return await run_in_threadpool(
         _persist_supplier_product_image_sync,
         db,
-        supplier,
+        user_id,
         product_id,
         reencoded_bytes=reencoded_bytes,
         original_name=original_name,

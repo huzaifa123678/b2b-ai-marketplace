@@ -1,30 +1,124 @@
-"""Thread-safe sliding-window login rate limiter with atomic in-flight reservation.
+"""PostgreSQL-backed distributed sliding-window rate limiters and trusted-proxy IP extraction.
 
-Protects POST /api/v1/auth/login against concurrent brute-force bursts and
-IP-based credential stuffing by reserving admission atomically before password
-verification and settling the reservation on success, failure, or error.
+Uses PostgreSQL transactional advisory locks (`pg_advisory_xact_lock`) in deterministic sorted
+key order over the shared `rate_limit_events` table so rate limits remain atomic and consistent
+across multiple workers and application instances without requiring separate Redis infrastructure.
 """
 
 from __future__ import annotations
 
-from collections import deque
+from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import hashlib
+import ipaddress
+import logging
 import math
-import threading
-import time
+from uuid import uuid4
 
-from fastapi import Request
+from fastapi import HTTPException, Request, status
+from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.logging_config import log_structured_event
+from app.db.session import SessionLocal
+from app.models.rate_limit_event import RateLimitEvent
 
-_MAX_TRACKED_KEYS = 10_000
+rate_limit_logger = logging.getLogger("app.security")
+
+# Safety ceiling so an unexpectedly crashed worker cannot hold an in-flight login slot forever.
+STALE_IN_FLIGHT_SECONDS = 120
+
+_session_factory: Callable[[], Session] = SessionLocal
+
+
+def set_rate_limit_session_factory(factory: Callable[[], Session]) -> None:
+    """Configure the SQLAlchemy sessionmaker used by the shared rate-limit store (e.g., tests)."""
+    global _session_factory
+    _session_factory = factory
+
+
+def get_rate_limit_session_factory() -> Callable[[], Session]:
+    return _session_factory
+
+
+@contextmanager
+def _rate_limit_session():
+    """Open an independent short-lived DB session so business rollbacks never erase rate limits."""
+    db = _session_factory()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    trusted_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    if ip_obj is None or not trusted_networks:
+        return False
+    return any(ip_obj in net for net in trusted_networks)
+
+
+def _extract_xff_hops(request: Request) -> list[str]:
+    if "headers" not in request.scope:
+        return []
+    raw_values = request.headers.getlist("x-forwarded-for")
+    hops: list[str] = []
+    for header_val in raw_values:
+        for part in header_val.split(","):
+            part_clean = part.strip()
+            if part_clean:
+                hops.append(part_clean)
+    return hops
 
 
 def get_client_ip(request: Request) -> str:
-    """Return the direct peer IP address without trusting spoofable forwarding headers."""
-    if request.client and request.client.host:
-        return str(request.client.host)
-    return "unknown"
+    """Extract client IP safely, trusting X-Forwarded-For ONLY from explicitly trusted proxies.
+
+    When the direct peer is listed in TRUSTED_PROXY_IPS, walks the X-Forwarded-For chain from
+    right to left, skipping trusted proxy hops and returning the rightmost untrusted valid IP.
+    Spoofed left-hand headers injected by untrusted clients are therefore ignored.
+    """
+    peer_ip = str(request.client.host) if (request.client and request.client.host) else "unknown"
+    settings = get_settings()
+    trusted_networks = getattr(settings, "trusted_proxy_networks", ())
+    if not trusted_networks:
+        return peer_ip
+
+    peer_addr = _parse_ip(peer_ip)
+    if not _is_trusted_proxy(peer_addr, trusted_networks):
+        return peer_ip
+
+    hops = _extract_xff_hops(request)
+    if not hops:
+        return peer_ip
+
+    # Walk right-to-left: skip configured trusted proxies; return rightmost untrusted valid IP.
+    for hop in reversed(hops):
+        hop_addr = _parse_ip(hop)
+        if hop_addr is None:
+            # Malformed hop inserted after or by proxy -> do not trust further left entries
+            return peer_ip
+        if _is_trusted_proxy(hop_addr, trusted_networks):
+            continue
+        return str(hop_addr)
+
+    # All forwarded hops were trusted proxies; fall back safely to direct peer.
+    return str(peer_addr) if peer_addr is not None else peer_ip
 
 
 def _account_key(client_ip: str, email: str) -> str:
@@ -37,193 +131,329 @@ def _ip_key(client_ip: str) -> str:
     return f"ip:{client_ip}"
 
 
-class LoginRateLimiter:
-    """Atomic reserve-and-settle sliding-window limiter keyed by (ip, email) and ip."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._next_reservation_id = 1
-        self._in_flight: set[int] = set()
-        # Maps bucket key -> deque of (monotonic_timestamp, reservation_id)
-        self._attempts: dict[str, deque[tuple[float, int]]] = {}
-
-    def _prune_bucket(self, key: str, now: float, window: int) -> deque[tuple[float, int]]:
-        bucket = self._attempts.get(key)
-        if bucket is None:
-            return deque()
-        cutoff = now - window
-        pruned = deque(
-            item for item in bucket if item[0] > cutoff or item[1] in self._in_flight
+def _acquire_advisory_locks(db: Session, scope: str, bucket_keys: list[str]) -> None:
+    """Acquire PostgreSQL transaction-scoped advisory locks in deterministic sorted order."""
+    for lock_key in sorted({f"{scope}:{k}" for k in bucket_keys}):
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": lock_key},
         )
-        if pruned:
-            self._attempts[key] = pruned
-        else:
-            self._attempts.pop(key, None)
-        return pruned
 
-    def _evict_if_oversized(self, now: float, window: int) -> None:
-        if len(self._attempts) < _MAX_TRACKED_KEYS:
-            return
-        cutoff = now - window
-        stale_keys = [
-            key
-            for key, bucket in self._attempts.items()
-            if (not bucket or bucket[-1][0] <= cutoff)
-            and all(item[1] not in self._in_flight for item in bucket)
-        ]
-        for key in stale_keys:
-            self._attempts.pop(key, None)
-        while len(self._attempts) >= _MAX_TRACKED_KEYS:
-            candidate = next(
-                (
-                    key
-                    for key, bucket in self._attempts.items()
-                    if all(item[1] not in self._in_flight for item in bucket)
-                ),
-                next(iter(self._attempts)),
+
+def _purge_expired_for_buckets(
+    db: Session,
+    scope: str,
+    bucket_keys: list[str],
+    now_utc: datetime,
+) -> None:
+    stale_in_flight_cutoff = now_utc - timedelta(seconds=STALE_IN_FLIGHT_SECONDS)
+    db.execute(
+        delete(RateLimitEvent).where(
+            RateLimitEvent.scope == scope,
+            RateLimitEvent.bucket_key.in_(bucket_keys),
+            or_(
+                (RateLimitEvent.is_in_flight.is_(False)) & (RateLimitEvent.expires_at <= now_utc),
+                (RateLimitEvent.is_in_flight.is_(True))
+                & (RateLimitEvent.created_at <= stale_in_flight_cutoff),
+            ),
+        )
+    )
+
+
+def _purge_globally_expired(db: Session, now_utc: datetime) -> None:
+    stale_in_flight_cutoff = now_utc - timedelta(seconds=STALE_IN_FLIGHT_SECONDS)
+    db.execute(
+        delete(RateLimitEvent).where(
+            or_(
+                (RateLimitEvent.is_in_flight.is_(False)) & (RateLimitEvent.expires_at <= now_utc),
+                (RateLimitEvent.is_in_flight.is_(True))
+                & (RateLimitEvent.created_at <= stale_in_flight_cutoff),
             )
-            self._attempts.pop(candidate, None)
+        )
+    )
 
-    def _remove_reservation(self, key: str, reservation_id: int) -> None:
-        bucket = self._attempts.get(key)
-        if not bucket:
-            return
-        filtered = deque(item for item in bucket if item[1] != reservation_id)
-        if filtered:
-            self._attempts[key] = filtered
-        else:
-            self._attempts.pop(key, None)
 
-    def acquire(self, client_ip: str, email: str) -> tuple[bool, int, int | None]:
-        """Atomically check budgets and reserve one in-flight verification slot.
+def _handle_store_failure(operation: str, scope: str, exc: Exception) -> None:
+    settings = get_settings()
+    policy = str(getattr(settings, "RATE_LIMIT_FAILURE_POLICY", "fail_closed")).strip().lower()
+    is_prod = bool(getattr(settings, "is_production", False))
+    log_structured_event(
+        rate_limit_logger,
+        logging.ERROR,
+        "rate_limit_store_unavailable",
+        scope=scope,
+        operation=operation,
+        policy="fail_closed" if is_prod else policy,
+        error_type=type(exc).__name__,
+    )
+    if is_prod or policy != "fail_open":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Rate limiting service is temporarily unavailable. Please try again shortly.",
+        ) from exc
 
-        Returns `(allowed, retry_after_seconds, reservation_id)`.
-        """
+
+class LoginRateLimiter:
+    """PostgreSQL-backed atomic reserve-and-settle login rate limiter shared across workers."""
+
+    SCOPE = "login"
+
+    def acquire(self, client_ip: str, email: str) -> tuple[bool, int, str | None]:
+        """Atomically check (ip, email) and ip budgets and reserve one in-flight verification slot."""
         settings = get_settings()
         window = settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
         max_acct = settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS
         max_ip = settings.LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS
-        now = time.monotonic()
+        now_utc = datetime.now(timezone.utc)
+        expires_at = now_utc + timedelta(seconds=window)
 
         acct_key = _account_key(client_ip, email)
         ip_key = _ip_key(client_ip)
+        keys = [acct_key, ip_key]
 
-        with self._lock:
-            acct_bucket = self._prune_bucket(acct_key, now, window)
-            ip_bucket = self._prune_bucket(ip_key, now, window)
+        try:
+            with _rate_limit_session() as db:
+                _acquire_advisory_locks(db, self.SCOPE, keys)
+                _purge_expired_for_buckets(db, self.SCOPE, keys, now_utc)
 
-            blocked = False
-            retry_after = 0
-            if len(acct_bucket) >= max_acct:
-                blocked = True
-                retry_after = max(retry_after, math.ceil(window - (now - acct_bucket[0][0])))
-            if len(ip_bucket) >= max_ip:
-                blocked = True
-                retry_after = max(retry_after, math.ceil(window - (now - ip_bucket[0][0])))
+                blocked = False
+                retry_after = 0
+                for key, limit in ((acct_key, max_acct), (ip_key, max_ip)):
+                    cnt, oldest_exp = db.execute(
+                        select(func.count(RateLimitEvent.id), func.min(RateLimitEvent.expires_at)).where(
+                            RateLimitEvent.scope == self.SCOPE,
+                            RateLimitEvent.bucket_key == key,
+                        )
+                    ).one()
+                    if int(cnt or 0) >= limit:
+                        blocked = True
+                        if oldest_exp is not None:
+                            delta = math.ceil((oldest_exp - now_utc).total_seconds())
+                            retry_after = max(retry_after, delta)
+                        else:
+                            retry_after = max(retry_after, 1)
 
-            if blocked:
-                return False, max(1, retry_after), None
+                if blocked:
+                    db.commit()
+                    return False, max(1, retry_after), None
 
-            self._evict_if_oversized(now, window)
-            reservation_id = self._next_reservation_id
-            self._next_reservation_id += 1
-            self._in_flight.add(reservation_id)
-
-            acct_bucket.append((now, reservation_id))
-            ip_bucket.append((now, reservation_id))
-            self._attempts[acct_key] = acct_bucket
-            self._attempts[ip_key] = ip_bucket
-            return True, 0, reservation_id
-
-    def settle_failure(self, client_ip: str, email: str, reservation_id: int) -> None:
-        """Finalize a failed authentication attempt (keeps the reserved slot counted)."""
-        _ = (client_ip, email)
-        with self._lock:
-            self._in_flight.discard(reservation_id)
-
-    def settle_success(self, client_ip: str, email: str, reservation_id: int) -> None:
-        """Clear prior settled account failures while preserving other active in-flight reservations."""
-        acct_key = _account_key(client_ip, email)
-        ip_key = _ip_key(client_ip)
-        with self._lock:
-            self._in_flight.discard(reservation_id)
-            bucket = self._attempts.get(acct_key)
-            if bucket:
-                preserved = deque(
-                    item
-                    for item in bucket
-                    if item[1] != reservation_id and item[1] in self._in_flight
+                reservation_id = uuid4().hex
+                db.add_all(
+                    [
+                        RateLimitEvent(
+                            scope=self.SCOPE,
+                            bucket_key=acct_key,
+                            reservation_id=reservation_id,
+                            is_in_flight=True,
+                            created_at=now_utc,
+                            expires_at=expires_at,
+                        ),
+                        RateLimitEvent(
+                            scope=self.SCOPE,
+                            bucket_key=ip_key,
+                            reservation_id=reservation_id,
+                            is_in_flight=True,
+                            created_at=now_utc,
+                            expires_at=expires_at,
+                        ),
+                    ]
                 )
-                if preserved:
-                    self._attempts[acct_key] = preserved
-                else:
-                    self._attempts.pop(acct_key, None)
-            self._remove_reservation(ip_key, reservation_id)
+                db.commit()
+                return True, 0, reservation_id
+        except SQLAlchemyError as exc:
+            _handle_store_failure("acquire", self.SCOPE, exc)
+            return True, 0, f"failopen-{uuid4().hex}"
 
-    def settle_release(self, client_ip: str, email: str, reservation_id: int) -> None:
-        """Release an in-flight reservation when verification did not fail due to bad credentials."""
+    def settle_failure(self, client_ip: str, email: str, reservation_id: str) -> None:
+        """Finalize a failed authentication attempt (keeps the reserved slot counted until expiry)."""
+        if reservation_id.startswith("failopen-"):
+            return
         acct_key = _account_key(client_ip, email)
         ip_key = _ip_key(client_ip)
-        with self._lock:
-            self._in_flight.discard(reservation_id)
-            self._remove_reservation(acct_key, reservation_id)
-            self._remove_reservation(ip_key, reservation_id)
+        try:
+            with _rate_limit_session() as db:
+                _acquire_advisory_locks(db, self.SCOPE, [acct_key, ip_key])
+                db.execute(
+                    update(RateLimitEvent)
+                    .where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.reservation_id == reservation_id,
+                    )
+                    .values(is_in_flight=False)
+                )
+                db.commit()
+        except SQLAlchemyError as exc:
+            log_structured_event(
+                rate_limit_logger,
+                logging.ERROR,
+                "rate_limit_settle_failed",
+                scope=self.SCOPE,
+                operation="settle_failure",
+                error_type=type(exc).__name__,
+            )
+
+    def settle_success(self, client_ip: str, email: str, reservation_id: str) -> None:
+        """Clear prior settled account failures while preserving other active in-flight attempts."""
+        if reservation_id.startswith("failopen-"):
+            return
+        acct_key = _account_key(client_ip, email)
+        ip_key = _ip_key(client_ip)
+        try:
+            with _rate_limit_session() as db:
+                _acquire_advisory_locks(db, self.SCOPE, [acct_key, ip_key])
+                db.execute(
+                    delete(RateLimitEvent).where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.bucket_key == acct_key,
+                        or_(
+                            RateLimitEvent.is_in_flight.is_(False),
+                            RateLimitEvent.reservation_id == reservation_id,
+                        ),
+                    )
+                )
+                db.execute(
+                    delete(RateLimitEvent).where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.bucket_key == ip_key,
+                        RateLimitEvent.reservation_id == reservation_id,
+                    )
+                )
+                db.commit()
+        except SQLAlchemyError as exc:
+            log_structured_event(
+                rate_limit_logger,
+                logging.ERROR,
+                "rate_limit_settle_failed",
+                scope=self.SCOPE,
+                operation="settle_success",
+                error_type=type(exc).__name__,
+            )
+
+    def settle_release(self, client_ip: str, email: str, reservation_id: str) -> None:
+        """Release an in-flight reservation when verification aborted due to an unexpected error."""
+        if reservation_id.startswith("failopen-"):
+            return
+        acct_key = _account_key(client_ip, email)
+        ip_key = _ip_key(client_ip)
+        try:
+            with _rate_limit_session() as db:
+                _acquire_advisory_locks(db, self.SCOPE, [acct_key, ip_key])
+                db.execute(
+                    delete(RateLimitEvent).where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.reservation_id == reservation_id,
+                    )
+                )
+                db.commit()
+        except SQLAlchemyError as exc:
+            log_structured_event(
+                rate_limit_logger,
+                logging.ERROR,
+                "rate_limit_settle_failed",
+                scope=self.SCOPE,
+                operation="settle_release",
+                error_type=type(exc).__name__,
+            )
 
     def reset(self) -> None:
-        """Reset all tracked rate-limit buckets (used by automated test fixtures)."""
-        with self._lock:
-            self._attempts.clear()
-            self._in_flight.clear()
-            self._next_reservation_id = 1
+        """Reset tracked login rate-limit rows in the shared store (used by test fixtures)."""
+        try:
+            with _rate_limit_session() as db:
+                db.execute(delete(RateLimitEvent).where(RateLimitEvent.scope == self.SCOPE))
+                db.commit()
+        except SQLAlchemyError:
+            # Table may not exist yet before session-level migrations run
+            pass
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe bounded sliding-window rate limiter for registration and expensive endpoints."""
+    """PostgreSQL-backed multi-bucket atomic sliding-window rate limiter shared across workers."""
 
     def __init__(self, *, prefix: str) -> None:
         self._prefix = prefix
-        self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
 
-    def _prune(self, key: str, now: float, window: int) -> deque[float]:
-        bucket = self._buckets.get(key)
-        if bucket is None:
-            return deque()
-        cutoff = now - window
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        if not bucket:
-            self._buckets.pop(key, None)
-        return bucket
+    def consume_multi(
+        self,
+        budgets: list[tuple[str, int, int]],
+    ) -> tuple[bool, int]:
+        """Atomically verify and consume one slot across ALL `(identifier, max_attempts, window_seconds)` budgets.
 
-    def _evict_if_oversized(self, now: float, window: int) -> None:
-        if len(self._buckets) < _MAX_TRACKED_KEYS:
-            return
-        cutoff = now - window
-        stale = [k for k, b in self._buckets.items() if not b or b[-1] <= cutoff]
-        for k in stale:
-            self._buckets.pop(k, None)
-        while len(self._buckets) >= _MAX_TRACKED_KEYS:
-            oldest_key = next(iter(self._buckets))
-            self._buckets.pop(oldest_key, None)
-
-    def consume(self, identifier: str, *, max_attempts: int, window_seconds: int) -> tuple[bool, int]:
-        """Atomically record an attempt if within budget; return `(allowed, retry_after_seconds)`."""
-        now = time.monotonic()
-        key = f"{self._prefix}:{identifier}"
-        with self._lock:
-            bucket = self._prune(key, now, window_seconds)
-            if len(bucket) >= max_attempts:
-                retry_after = math.ceil(window_seconds - (now - bucket[0]))
-                return False, max(1, retry_after)
-            self._evict_if_oversized(now, window_seconds)
-            bucket.append(now)
-            self._buckets[key] = bucket
+        If ANY budget is exhausted, consumes ZERO slots across all budgets and returns `(False, retry_after)`.
+        """
+        if not budgets:
             return True, 0
 
+        now_utc = datetime.now(timezone.utc)
+        normalized = [
+            (f"{self._prefix}:{identifier}", max_attempts, window_seconds)
+            for identifier, max_attempts, window_seconds in budgets
+        ]
+        bucket_keys = [b[0] for b in normalized]
+
+        try:
+            with _rate_limit_session() as db:
+                _acquire_advisory_locks(db, self._prefix, bucket_keys)
+                _purge_expired_for_buckets(db, self._prefix, bucket_keys, now_utc)
+
+                blocked = False
+                retry_after = 0
+                for key, max_attempts, _window in normalized:
+                    cnt, oldest_exp = db.execute(
+                        select(func.count(RateLimitEvent.id), func.min(RateLimitEvent.expires_at)).where(
+                            RateLimitEvent.scope == self._prefix,
+                            RateLimitEvent.bucket_key == key,
+                        )
+                    ).one()
+                    if int(cnt or 0) >= max_attempts:
+                        blocked = True
+                        if oldest_exp is not None:
+                            delta = math.ceil((oldest_exp - now_utc).total_seconds())
+                            retry_after = max(retry_after, delta)
+                        else:
+                            retry_after = max(retry_after, 1)
+
+                if blocked:
+                    db.commit()
+                    return False, max(1, retry_after)
+
+                db.add_all(
+                    [
+                        RateLimitEvent(
+                            scope=self._prefix,
+                            bucket_key=key,
+                            reservation_id=None,
+                            is_in_flight=False,
+                            created_at=now_utc,
+                            expires_at=now_utc + timedelta(seconds=window_seconds),
+                        )
+                        for key, _max_attempts, window_seconds in normalized
+                    ]
+                )
+                # Opportunistically clean up globally expired rows so table growth stays bounded
+                _purge_globally_expired(db, now_utc)
+                db.commit()
+                return True, 0
+        except SQLAlchemyError as exc:
+            _handle_store_failure("consume_multi", self._prefix, exc)
+            return True, 0
+
+    def consume(
+        self,
+        identifier: str,
+        *,
+        max_attempts: int,
+        window_seconds: int,
+    ) -> tuple[bool, int]:
+        """Atomically record an attempt for a single identifier if within budget."""
+        return self.consume_multi([(identifier, max_attempts, window_seconds)])
+
     def reset(self) -> None:
-        with self._lock:
-            self._buckets.clear()
+        try:
+            with _rate_limit_session() as db:
+                db.execute(delete(RateLimitEvent).where(RateLimitEvent.scope == self._prefix))
+                db.commit()
+        except SQLAlchemyError:
+            pass
 
 
 login_rate_limiter = LoginRateLimiter()
@@ -232,7 +462,10 @@ upload_rate_limiter = SlidingWindowRateLimiter(prefix="upload")
 
 
 def reset_all_rate_limiters() -> None:
-    """Reset all in-memory rate limiters (used by automated test fixtures)."""
-    login_rate_limiter.reset()
-    registration_rate_limiter.reset()
-    upload_rate_limiter.reset()
+    """Clear all shared rate-limit rows (used exclusively by automated test fixtures)."""
+    try:
+        with _rate_limit_session() as db:
+            db.execute(delete(RateLimitEvent))
+            db.commit()
+    except SQLAlchemyError:
+        pass

@@ -74,6 +74,8 @@ ALLOWED_LOC_SEGMENTS: set[str] = {
     "stock_status",
     "page",
     "page_size",
+    "limit",
+    "offset",
     "file",
     # Stage 3A RFQ fields
     "rfq_id",
