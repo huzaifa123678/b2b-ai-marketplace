@@ -356,7 +356,18 @@ def place_buyer_order(
             detail=f"Only ACCEPTED quotations can be converted into orders (current status: {quotation.status}).",
         )
 
-    # Revalidate product listing eligibility under the held Product FOR SHARE lock
+    # Revalidate supplier account active status and product listing eligibility under lock
+    supplier_is_active = db.scalar(
+        select(User.is_active)
+        .join(SupplierProfile, SupplierProfile.user_id == User.id)
+        .where(SupplierProfile.id == quotation.supplier_id)
+    )
+    if not supplier_is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot place order because the supplier account is currently inactive.",
+        )
+
     if product.is_admin_suspended:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
@@ -24,6 +24,10 @@ _argon2_hasher = PasswordHasher(
     salt_len=16,
     type=Type.ID,
 )
+
+# Pre-computed Argon2id dummy hash executed when an email is not found during login
+# so unknown-account and wrong-password attempts perform equivalent work.
+DUMMY_PASSWORD_HASH: str = _argon2_hasher.hash("dummy-constant-work-shield-not-a-user-password")
 
 
 def is_argon2id_hash(password_hash: str) -> bool:
@@ -113,4 +117,21 @@ def decode_access_token(token: str) -> dict[str, Any]:
     )
     if payload.get("type") != "access":
         raise InvalidTokenError("Invalid token type")
+
+    for claim_name in ("sub", "role", "jti"):
+        claim_val = payload.get(claim_name)
+        if not isinstance(claim_val, str) or not claim_val.strip() or "\x00" in claim_val:
+            raise InvalidTokenError(f"Invalid {claim_name} claim")
+
+    for ts_claim in ("exp", "iat"):
+        ts_val = payload.get(ts_claim)
+        if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)):
+            raise InvalidTokenError(f"Invalid {ts_claim} claim")
+
+    try:
+        UUID(payload["sub"])
+        UUID(payload["jti"])
+    except ValueError as exc:
+        raise InvalidTokenError("Invalid UUID token claim") from exc
+
     return payload

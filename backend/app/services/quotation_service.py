@@ -566,6 +566,17 @@ def accept_buyer_quotation(
             detail="This quotation has expired and cannot be accepted.",
         )
 
+    supplier_is_active = db.scalar(
+        select(User.is_active)
+        .join(SupplierProfile, SupplierProfile.user_id == User.id)
+        .where(SupplierProfile.id == quotation.supplier_id)
+    )
+    if not supplier_is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot accept quotation because the supplier account is currently inactive.",
+        )
+
     now_utc = datetime.now(timezone.utc)
     quotation.status = QuotationStatus.ACCEPTED.value
     quotation.accepted_at = now_utc

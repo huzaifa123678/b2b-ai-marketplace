@@ -15,7 +15,10 @@ class ExactDecimalRequest(Request):
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
             body = await self.body()
-            self._json = json.loads(body, parse_float=Decimal)
+            try:
+                self._json = json.loads(body, parse_float=Decimal)
+            except UnicodeDecodeError as exc:
+                raise json.JSONDecodeError("Request body must be valid UTF-8 JSON.", "", 0) from exc
         return self._json
 
 

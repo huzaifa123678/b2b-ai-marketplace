@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.core.validation import reject_nul_chars
 from app.schemas.auth import normalize_optional_str
 from app.schemas.buyer import MonthlyOrderTrendPoint, OrderStatusBucket
 
@@ -54,6 +55,7 @@ class SupplierProfileUpdateRequest(BaseModel):
     def strip_non_empty(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        reject_nul_chars(value)
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Must contain at least 2 non-whitespace characters.")

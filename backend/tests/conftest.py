@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.rate_limit import login_rate_limiter
+from app.core.rate_limit import reset_all_rate_limiters
 from app.db.session import get_db
 from app.main import app
 from app.models import (
@@ -162,13 +162,13 @@ def _cleanup_test_tables(db: Session) -> None:
 @pytest.fixture()
 def db_session() -> Generator[Session, None, None]:
     """Provide a clean database session per test while keeping seeded roles and categories intact."""
-    login_rate_limiter.reset()
+    reset_all_rate_limiters()
     db = TestingSessionLocal()
     try:
         _cleanup_test_tables(db)
         yield db
     finally:
-        login_rate_limiter.reset()
+        reset_all_rate_limiters()
         db.rollback()
         _cleanup_test_tables(db)
         db.close()

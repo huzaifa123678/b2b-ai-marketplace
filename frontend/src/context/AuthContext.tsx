@@ -6,7 +6,12 @@ import React, {
   useMemo,
   useState,
 } from "react";
-import { api, getStoredToken, setStoredToken } from "../lib/api";
+import {
+  api,
+  getStoredToken,
+  setStoredToken,
+  UNAUTHORIZED_EVENT,
+} from "../lib/api";
 import type {
   BuyerRegisterPayload,
   LoginPayload,
@@ -64,6 +69,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refreshUser();
   }, [refreshUser]);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setStoredToken(null);
+      setUser(null);
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    };
+  }, []);
 
   const login = useCallback(async (payload: LoginPayload) => {
     const response = await api.login(payload);

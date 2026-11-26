@@ -1,12 +1,15 @@
 """Buyer dashboard, profile management, and Stage 3A/3B/3C RFQ, Quotation & Order endpoints."""
 
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Header, Query, Response, status
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
 from app.core.exact_json import ExactDecimalAPIRoute
+from app.core.validation import reject_nul_chars_optional
 from app.db.session import get_db
 from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.buyer import (
@@ -221,7 +224,7 @@ def place_order_from_quotation(
 @router.get("/orders", response_model=PaginatedOrderResponse)
 def list_own_orders(
     order_status: OrderStatus | None = Query(default=None, alias="status"),
-    q: str | None = Query(default=None, max_length=120),
+    q: Annotated[str | None, Query(max_length=120), AfterValidator(reject_nul_chars_optional)] = None,
     page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.BUYER)),

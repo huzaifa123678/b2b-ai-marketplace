@@ -6,8 +6,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.core.validation import reject_nul_chars
+
 
 def validate_password_strength(value: str) -> str:
+    reject_nul_chars(value)
     if len(value) < 8:
         raise ValueError("Password must be at least 8 characters long.")
     if len(value) > 128:
@@ -24,6 +27,7 @@ def validate_password_strength(value: str) -> str:
 def normalize_optional_str(value: str | None) -> str | None:
     if value is None:
         return None
+    reject_nul_chars(value)
     cleaned = value.strip()
     return cleaned if cleaned else None
 
@@ -53,6 +57,7 @@ class BuyerRegisterRequest(BaseModel):
     @field_validator("full_name", "company_name")
     @classmethod
     def strip_required(cls, value: str) -> str:
+        reject_nul_chars(value)
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Must contain at least 2 non-whitespace characters.")
@@ -91,6 +96,7 @@ class SupplierRegisterRequest(BaseModel):
     @field_validator("full_name", "company_name")
     @classmethod
     def strip_required(cls, value: str) -> str:
+        reject_nul_chars(value)
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Must contain at least 2 non-whitespace characters.")
@@ -112,6 +118,11 @@ class LoginRequest(BaseModel):
     @classmethod
     def normalize_email(cls, value: EmailStr) -> str:
         return str(value).strip().lower()
+
+    @field_validator("password")
+    @classmethod
+    def reject_nul_password(cls, value: str) -> str:
+        return reject_nul_chars(value)
 
 
 class UserSummary(BaseModel):

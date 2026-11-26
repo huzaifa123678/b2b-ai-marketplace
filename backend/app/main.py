@@ -33,14 +33,48 @@ async def _lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
 
 
 def create_app() -> FastAPI:
+    app_settings = get_settings()
+    is_production = app_settings.APP_ENV == "production"
     application = FastAPI(
-        title=settings.APP_NAME,
+        title=app_settings.APP_NAME,
         version="0.1.0",
         description="AI-Powered B2B E-Commerce & Supplier Marketplace API",
-        docs_url="/docs" if settings.APP_ENV != "production" else None,
-        redoc_url="/redoc" if settings.APP_ENV != "production" else None,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
         lifespan=_lifespan,
     )
+
+    @application.middleware("http")
+    async def security_headers_middleware(
+        request: Request,
+        call_next,
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
+        )
+        # Apply strict API CSP everywhere except interactive dev OpenAPI docs
+        path = request.url.path
+        if is_production or path not in ("/docs", "/redoc", "/docs/oauth2-redirect"):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; frame-ancestors 'none'",
+            )
+        auth_prefix = f"{app_settings.API_V1_PREFIX.rstrip('/')}/auth"
+        if path == auth_prefix or path.startswith(f"{auth_prefix}/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+            response.headers.setdefault("Pragma", "no-cache")
+        if is_production:
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            )
+        return response
 
     @application.middleware("http")
     async def structured_access_log_middleware(
@@ -91,20 +125,20 @@ def create_app() -> FastAPI:
 
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origins_list,
+        allow_origins=app_settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
     )
 
-    application.include_router(api_router, prefix=settings.API_V1_PREFIX)
+    application.include_router(api_router, prefix=app_settings.API_V1_PREFIX)
 
     @application.get("/", tags=["Root"])
     def root() -> dict[str, str]:
         return {
-            "service": settings.APP_NAME,
-            "stage": "2",
-            "api_prefix": settings.API_V1_PREFIX,
+            "service": app_settings.APP_NAME,
+            "stage": "4",
+            "api_prefix": app_settings.API_V1_PREFIX,
         }
 
     return application

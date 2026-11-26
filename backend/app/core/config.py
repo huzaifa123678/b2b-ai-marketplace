@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS: int = Field(default=20, ge=1, le=500)
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
 
+    # Registration & expensive-endpoint sliding-window rate limits
+    REGISTER_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=30, ge=1, le=200)
+    REGISTER_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
+    UPLOAD_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=30, ge=1, le=500)
+    UPLOAD_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=900, ge=10, le=86400)
+
     @field_validator("JWT_ALGORITHM")
     @classmethod
     def validate_algorithm(cls, value: str) -> str:

@@ -8,6 +8,7 @@ import warnings
 
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 
@@ -49,44 +50,12 @@ def sanitize_display_filename(filename: str | None) -> str:
     return cleaned[:200] or "product-image"
 
 
-async def validate_and_reencode_product_image(
-    upload: UploadFile,
-) -> tuple[bytes, str, str, str]:
-    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode.
-
-    Returns (reencoded_bytes, sanitized_original_name, canonical_content_type, safe_ext).
-    Converts truncated images and decompression bombs into HTTP 400 (never 500).
-    """
-    settings = get_settings()
-    max_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
-
-    raw_content_type = (upload.content_type or "").split(";")[0].strip().lower()
-    if raw_content_type not in ALLOWED_CONTENT_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported image type. Allowed formats: JPEG, PNG, WEBP.",
-        )
-
-    buffer = bytearray()
-    while True:
-        chunk = await upload.read(CHUNK_SIZE)
-        if not chunk:
-            break
-        buffer.extend(chunk)
-        if len(buffer) > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=f"Image exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
-            )
-
-    if len(buffer) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded image file is empty.",
-        )
-
-    raw_bytes = bytes(buffer)
-
+def _decode_and_reencode_image_bytes(
+    raw_bytes: bytes,
+    raw_content_type: str,
+    max_bytes: int,
+) -> tuple[bytes, str, str]:
+    """CPU-bound Pillow decode & re-encode executed safely off the asyncio event loop."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -164,6 +133,53 @@ async def validate_and_reencode_product_image(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Processed image exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
         )
+
+    return reencoded_bytes, canonical_mime, safe_ext
+
+
+async def validate_and_reencode_product_image(
+    upload: UploadFile,
+) -> tuple[bytes, str, str, str]:
+    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode.
+
+    Returns (reencoded_bytes, sanitized_original_name, canonical_content_type, safe_ext).
+    Converts truncated images and decompression bombs into HTTP 400 (never 500).
+    """
+    settings = get_settings()
+    max_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
+
+    raw_content_type = (upload.content_type or "").split(";")[0].strip().lower()
+    if raw_content_type not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported image type. Allowed formats: JPEG, PNG, WEBP.",
+        )
+
+    buffer = bytearray()
+    while True:
+        chunk = await upload.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        if len(buffer) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Image exceeds the maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
+            )
+
+    if len(buffer) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded image file is empty.",
+        )
+
+    raw_bytes = bytes(buffer)
+    reencoded_bytes, canonical_mime, safe_ext = await run_in_threadpool(
+        _decode_and_reencode_image_bytes,
+        raw_bytes,
+        raw_content_type,
+        max_bytes,
+    )
 
     return (
         reencoded_bytes,

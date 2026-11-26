@@ -177,4 +177,62 @@ class LoginRateLimiter:
             self._next_reservation_id = 1
 
 
+class SlidingWindowRateLimiter:
+    """Thread-safe bounded sliding-window rate limiter for registration and expensive endpoints."""
+
+    def __init__(self, *, prefix: str) -> None:
+        self._prefix = prefix
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def _prune(self, key: str, now: float, window: int) -> deque[float]:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            return deque()
+        cutoff = now - window
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if not bucket:
+            self._buckets.pop(key, None)
+        return bucket
+
+    def _evict_if_oversized(self, now: float, window: int) -> None:
+        if len(self._buckets) < _MAX_TRACKED_KEYS:
+            return
+        cutoff = now - window
+        stale = [k for k, b in self._buckets.items() if not b or b[-1] <= cutoff]
+        for k in stale:
+            self._buckets.pop(k, None)
+        while len(self._buckets) >= _MAX_TRACKED_KEYS:
+            oldest_key = next(iter(self._buckets))
+            self._buckets.pop(oldest_key, None)
+
+    def consume(self, identifier: str, *, max_attempts: int, window_seconds: int) -> tuple[bool, int]:
+        """Atomically record an attempt if within budget; return `(allowed, retry_after_seconds)`."""
+        now = time.monotonic()
+        key = f"{self._prefix}:{identifier}"
+        with self._lock:
+            bucket = self._prune(key, now, window_seconds)
+            if len(bucket) >= max_attempts:
+                retry_after = math.ceil(window_seconds - (now - bucket[0]))
+                return False, max(1, retry_after)
+            self._evict_if_oversized(now, window_seconds)
+            bucket.append(now)
+            self._buckets[key] = bucket
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
 login_rate_limiter = LoginRateLimiter()
+registration_rate_limiter = SlidingWindowRateLimiter(prefix="register")
+upload_rate_limiter = SlidingWindowRateLimiter(prefix="upload")
+
+
+def reset_all_rate_limiters() -> None:
+    """Reset all in-memory rate limiters (used by automated test fixtures)."""
+    login_rate_limiter.reset()
+    registration_rate_limiter.reset()
+    upload_rate_limiter.reset()

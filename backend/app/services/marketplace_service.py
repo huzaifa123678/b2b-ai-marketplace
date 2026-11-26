@@ -9,6 +9,7 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 from app.core.uploads import (
@@ -16,6 +17,7 @@ from app.core.uploads import (
     validate_and_reencode_product_image,
     write_validated_image_bytes,
 )
+from app.core.validation import escape_like_pattern
 from app.models import (
     Category,
     InventoryRecord,
@@ -83,9 +85,10 @@ def _buyer_visible_products_query():
     A product is available to buyers if and only if:
     1. Supplier published it (`is_active == True`),
     2. Platform admin has NOT suspended it (`is_admin_suspended == False`),
-    3. Available inventory satisfies minimum order quantity (`available_quantity >= min_order_quantity` and `> 0`),
-    4. Its parent category is active (`ParentCategory.is_active == True`), and
-    5. If assigned a subcategory, that subcategory is also active (`SubCategory.is_active == True`).
+    3. Owning supplier account is active (`User.is_active == True`),
+    4. Available inventory satisfies minimum order quantity (`available_quantity >= min_order_quantity` and `> 0`),
+    5. Its parent category is active (`ParentCategory.is_active == True`), and
+    6. If assigned a subcategory, that subcategory is also active (`SubCategory.is_active == True`).
     """
     parent_cat = aliased(Category)
     sub_cat = aliased(Category)
@@ -93,11 +96,13 @@ def _buyer_visible_products_query():
         select(Product)
         .join(InventoryRecord, InventoryRecord.product_id == Product.id)
         .join(SupplierProfile, SupplierProfile.id == Product.supplier_id)
+        .join(User, User.id == SupplierProfile.user_id)
         .join(parent_cat, parent_cat.id == Product.category_id)
         .outerjoin(sub_cat, sub_cat.id == Product.subcategory_id)
         .where(
             Product.is_active.is_(True),
             Product.is_admin_suspended.is_(False),
+            User.is_active.is_(True),
             InventoryRecord.available_quantity > 0,
             InventoryRecord.available_quantity >= Product.min_order_quantity,
             parent_cat.is_active.is_(True),
@@ -108,6 +113,8 @@ def _buyer_visible_products_query():
 
 def _is_product_buyer_visible(product: Product) -> bool:
     if not product.is_active or product.is_admin_suspended:
+        return False
+    if product.supplier is None or product.supplier.user is None or not product.supplier.user.is_active:
         return False
     if product.inventory is None:
         return False
@@ -242,7 +249,7 @@ def _serialize_product(product: Product) -> ProductDetailResponse:
 
 def _product_eager_options():
     return (
-        joinedload(Product.supplier),
+        joinedload(Product.supplier).joinedload(SupplierProfile.user),
         joinedload(Product.category),
         joinedload(Product.subcategory),
         joinedload(Product.inventory),
@@ -269,11 +276,28 @@ def _get_owned_product_or_error(
     for_update: bool = False,
 ) -> Product:
     if for_update:
-        product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
-    else:
+        # Owner-scoped FOR UPDATE prevents unauthorized rival suppliers from acquiring/waiting on victim row locks
         product = db.scalar(
-            select(Product).options(*_product_eager_options()).where(Product.id == product_id)
+            select(Product)
+            .where(Product.id == product_id, Product.supplier_id == supplier.id)
+            .with_for_update()
         )
+        if product is None:
+            exists_row = db.scalar(select(Product.id).where(Product.id == product_id))
+            if exists_row is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to access or modify another supplier's product.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Product not found.",
+            )
+        return product
+
+    product = db.scalar(
+        select(Product).options(*_product_eager_options()).where(Product.id == product_id)
+    )
     if product is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -548,12 +572,12 @@ def list_supplier_products(
         .where(Product.supplier_id == supplier.id)
     )
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        pattern = f"%{escape_like_pattern(q.strip())}%"
         base_stmt = base_stmt.where(
             or_(
-                Product.name.ilike(pattern),
-                Product.description.ilike(pattern),
-                Product.sku.ilike(pattern),
+                Product.name.ilike(pattern, escape="\\"),
+                Product.description.ilike(pattern, escape="\\"),
+                Product.sku.ilike(pattern, escape="\\"),
             )
         )
     if status_filter == "active":
@@ -578,9 +602,18 @@ def list_supplier_products(
     total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
 
+    if total == 0 or page > total_pages:
+        return PaginatedProductsResponse(
+            items=[],
+            total=int(total),
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
     items_stmt = (
         base_stmt.options(*_product_eager_options())
-        .order_by(Product.created_at.desc())
+        .order_by(Product.created_at.desc(), Product.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
@@ -900,22 +933,17 @@ def get_supplier_inventory_dashboard(
     )
 
 
-async def upload_supplier_product_image(
+def _persist_supplier_product_image_sync(
     db: Session,
-    current_user: User,
+    supplier: SupplierProfile,
     product_id: UUID,
-    upload: UploadFile,
+    *,
+    reencoded_bytes: bytes,
+    original_name: str,
+    content_type: str,
+    safe_ext: str,
 ) -> ProductImageResponse:
-    """Validate, decode, re-encode, and serialize image metadata writes under a product row lock."""
-    supplier = _get_supplier_profile_or_404(db, current_user)
-    # Verify ownership before reading/processing upload bytes
-    _get_owned_product_or_error(db, product_id, supplier)
-
-    reencoded_bytes, original_name, content_type, safe_ext = (
-        await validate_and_reencode_product_image(upload)
-    )
-
-    # Serialize concurrent uploads per product using SELECT ... FOR UPDATE
+    """Serialize concurrent uploads per product under FOR UPDATE and persist image off event loop."""
     product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
     existing_images = list(
         db.scalars(
@@ -960,6 +988,36 @@ async def upload_supplier_product_image(
         is_primary=image_row.is_primary,
         sort_order=image_row.sort_order,
         url=_image_url(image_row.id),
+    )
+
+
+async def upload_supplier_product_image(
+    db: Session,
+    current_user: User,
+    product_id: UUID,
+    upload: UploadFile,
+) -> ProductImageResponse:
+    """Validate, decode, re-encode, and serialize image metadata writes off the event loop."""
+    def _precheck_ownership() -> SupplierProfile:
+        sup = _get_supplier_profile_or_404(db, current_user)
+        _get_owned_product_or_error(db, product_id, sup)
+        return sup
+
+    supplier = await run_in_threadpool(_precheck_ownership)
+
+    reencoded_bytes, original_name, content_type, safe_ext = (
+        await validate_and_reencode_product_image(upload)
+    )
+
+    return await run_in_threadpool(
+        _persist_supplier_product_image_sync,
+        db,
+        supplier,
+        product_id,
+        reencoded_bytes=reencoded_bytes,
+        original_name=original_name,
+        content_type=content_type,
+        safe_ext=safe_ext,
     )
 
 
@@ -1043,6 +1101,7 @@ def get_buyer_visible_image(db: Session, image_id: UUID) -> ProductImage:
     image = db.scalar(
         select(ProductImage)
         .options(
+            joinedload(ProductImage.product).joinedload(Product.supplier).joinedload(SupplierProfile.user),
             joinedload(ProductImage.product).joinedload(Product.inventory),
             joinedload(ProductImage.product).joinedload(Product.category),
             joinedload(ProductImage.product).joinedload(Product.subcategory),
@@ -1081,13 +1140,13 @@ def browse_marketplace_products(
     base_stmt = _buyer_visible_products_query()
 
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        pattern = f"%{escape_like_pattern(q.strip())}%"
         base_stmt = base_stmt.where(
             or_(
-                Product.name.ilike(pattern),
-                Product.description.ilike(pattern),
-                Product.sku.ilike(pattern),
-                SupplierProfile.company_name.ilike(pattern),
+                Product.name.ilike(pattern, escape="\\"),
+                Product.description.ilike(pattern, escape="\\"),
+                Product.sku.ilike(pattern, escape="\\"),
+                SupplierProfile.company_name.ilike(pattern, escape="\\"),
             )
         )
 
@@ -1106,6 +1165,15 @@ def browse_marketplace_products(
 
     total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+
+    if total == 0 or page > total_pages:
+        return PaginatedProductsResponse(
+            items=[],
+            total=int(total),
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
 
     order_clause = {
         "price_asc": Product.base_price_pkr.asc(),
@@ -1153,6 +1221,7 @@ def calculate_bulk_price(
     product = db.scalar(
         select(Product)
         .options(
+            joinedload(Product.supplier).joinedload(SupplierProfile.user),
             joinedload(Product.inventory),
             joinedload(Product.category),
             joinedload(Product.subcategory),
@@ -1164,6 +1233,9 @@ def calculate_bulk_price(
         product is None
         or not product.is_active
         or product.is_admin_suspended
+        or product.supplier is None
+        or product.supplier.user is None
+        or not product.supplier.user.is_active
         or product.category is None
         or not product.category.is_active
         or (
@@ -1267,7 +1339,11 @@ def get_public_supplier_storefront(
     db: Session,
     supplier_id: UUID,
 ) -> PublicSupplierStorefrontResponse:
-    supplier = db.scalar(select(SupplierProfile).where(SupplierProfile.id == supplier_id))
+    supplier = db.scalar(
+        select(SupplierProfile)
+        .join(User, User.id == SupplierProfile.user_id)
+        .where(SupplierProfile.id == supplier_id, User.is_active.is_(True))
+    )
     if supplier is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1359,12 +1435,12 @@ def get_admin_catalog_overview(
         .join(InventoryRecord, InventoryRecord.product_id == Product.id)
     )
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        pattern = f"%{escape_like_pattern(q.strip())}%"
         base_stmt = base_stmt.where(
             or_(
-                Product.name.ilike(pattern),
-                Product.sku.ilike(pattern),
-                SupplierProfile.company_name.ilike(pattern),
+                Product.name.ilike(pattern, escape="\\"),
+                Product.sku.ilike(pattern, escape="\\"),
+                SupplierProfile.company_name.ilike(pattern, escape="\\"),
             )
         )
     if category_id is not None:
@@ -1386,16 +1462,19 @@ def get_admin_catalog_overview(
     filtered_total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(filtered_total / page_size)) if filtered_total > 0 else 1
 
-    rows = list(
-        db.scalars(
-            base_stmt.options(*_product_eager_options())
-            .order_by(Product.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+    if filtered_total == 0 or page > total_pages:
+        rows = []
+    else:
+        rows = list(
+            db.scalars(
+                base_stmt.options(*_product_eager_options())
+                .order_by(Product.created_at.desc(), Product.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            .unique()
+            .all()
         )
-        .unique()
-        .all()
-    )
 
     return AdminCatalogOverviewResponse(
         metrics=AdminCatalogMetrics(

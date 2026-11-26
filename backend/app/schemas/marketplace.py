@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
+from app.core.validation import reject_nul_chars
 from app.schemas.auth import normalize_optional_str
 
 # Strict integer types reject JSON booleans (true/false) and fractional floats
@@ -53,6 +54,7 @@ class CategoryCreateRequest(BaseModel):
     @field_validator("name")
     @classmethod
     def clean_name(cls, value: str) -> str:
+        reject_nul_chars(value)
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Category name must be at least 2 characters.")
@@ -76,6 +78,7 @@ class CategoryUpdateRequest(BaseModel):
     def clean_name(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        reject_nul_chars(value)
         cleaned = value.strip()
         if len(cleaned) < 2:
             raise ValueError("Category name must be at least 2 characters.")
@@ -198,6 +201,7 @@ class ProductCreateRequest(BaseModel):
     @field_validator("name", "description", "unit_of_measure")
     @classmethod
     def clean_required(cls, value: str) -> str:
+        reject_nul_chars(value)
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Field cannot be blank.")
@@ -240,6 +244,7 @@ class ProductUpdateRequest(BaseModel):
     def clean_optional_non_blank(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        reject_nul_chars(value)
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Field cannot be blank.")

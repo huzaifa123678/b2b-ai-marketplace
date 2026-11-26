@@ -65,6 +65,8 @@ export function resolveMediaUrl(relativeOrAbsoluteUrl: string): string {
   }
 }
 
+export const UNAUTHORIZED_EVENT = "nexusb2b:unauthorized";
+
 const TOKEN_STORAGE_KEY = "nexusb2b_access_token";
 
 export class ApiError extends Error {
@@ -163,6 +165,12 @@ async function apiRequest<T>(
   }
 
   if (!response.ok) {
+    if (auth && response.status === 401) {
+      setStoredToken(null);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      }
+    }
     const message = extractErrorMessage(
       data,
       `Request failed with status ${response.status}`

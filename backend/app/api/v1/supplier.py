@@ -1,14 +1,21 @@
 """Supplier dashboard, profile, product catalog, bulk pricing, inventory, and image endpoints."""
 
+import logging
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
+from app.core import rate_limit
 from app.core.exact_json import ExactDecimalAPIRoute
+from app.core.logging_config import log_structured_event
+from app.core.rate_limit import get_client_ip, upload_rate_limiter
 from app.core.uploads import resolve_stored_image_path
+from app.core.validation import reject_nul_chars_optional
 from app.db.session import get_db
 from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.marketplace import (
@@ -53,6 +60,7 @@ from app.services import (
 )
 
 router = APIRouter(prefix="/supplier", tags=["Supplier"], route_class=ExactDecimalAPIRoute)
+supplier_logger = logging.getLogger("app")
 
 
 @router.get("/dashboard", response_model=SupplierDashboardResponse)
@@ -97,10 +105,10 @@ def get_supplier_profile_by_id(
 
 @router.get("/products", response_model=PaginatedProductsResponse)
 def list_own_products(
-    q: str | None = Query(default=None, max_length=150),
+    q: Annotated[str | None, Query(max_length=150), AfterValidator(reject_nul_chars_optional)] = None,
     status_filter: str = Query(default="all", pattern="^(all|active|inactive)$"),
     stock_status: str = Query(default="all", pattern="^(all|in_stock|low_stock|out_of_stock)$"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
     db: Session = Depends(get_db),
@@ -202,11 +210,36 @@ def supplier_inventory_dashboard(
     status_code=status.HTTP_201_CREATED,
 )
 async def upload_product_image(
+    request: Request,
     product_id: UUID,
     file: UploadFile = File(...),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
     db: Session = Depends(get_db),
 ) -> ProductImageResponse:
+    client_ip = get_client_ip(request)
+    settings = rate_limit.get_settings()
+    allowed, retry_after = upload_rate_limiter.consume(
+        f"{current_user.id}:{client_ip}",
+        max_attempts=settings.UPLOAD_RATE_LIMIT_MAX_ATTEMPTS,
+        window_seconds=settings.UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+    )
+    if not allowed:
+        log_structured_event(
+            supplier_logger,
+            logging.WARNING,
+            "supplier_upload_rate_limited",
+            user_id=str(current_user.id),
+            role=current_user.role_name,
+            client_ip=client_ip,
+            outcome="blocked",
+            reason="too_many_upload_attempts",
+            retry_after_seconds=retry_after,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many image upload attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
     return await marketplace_service.upload_supplier_product_image(db, current_user, product_id, file)
 
 
@@ -341,7 +374,7 @@ def get_own_quotation(
 @router.get("/orders", response_model=PaginatedOrderResponse)
 def list_received_orders(
     order_status: OrderStatus | None = Query(default=None, alias="status"),
-    q: str | None = Query(default=None, max_length=120),
+    q: Annotated[str | None, Query(max_length=120), AfterValidator(reject_nul_chars_optional)] = None,
     page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),

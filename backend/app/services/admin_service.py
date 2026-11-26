@@ -3,6 +3,7 @@
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.validation import escape_like_pattern
 from app.models import BuyerProfile, Role, RoleName, SupplierProfile, User
 from app.schemas.admin import (
     AdminBuyerRecord,
@@ -22,13 +23,13 @@ def list_buyers(db: Session, search: str | None = None) -> list[AdminBuyerRecord
         .order_by(User.created_at.desc())
     )
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        pattern = f"%{escape_like_pattern(search.strip())}%"
         stmt = stmt.where(
             or_(
-                User.email.ilike(pattern),
-                User.full_name.ilike(pattern),
-                BuyerProfile.company_name.ilike(pattern),
-                BuyerProfile.city.ilike(pattern),
+                User.email.ilike(pattern, escape="\\"),
+                User.full_name.ilike(pattern, escape="\\"),
+                BuyerProfile.company_name.ilike(pattern, escape="\\"),
+                BuyerProfile.city.ilike(pattern, escape="\\"),
             )
         )
 
@@ -61,13 +62,13 @@ def list_suppliers(db: Session, search: str | None = None) -> list[AdminSupplier
         .order_by(User.created_at.desc())
     )
     if search and search.strip():
-        pattern = f"%{search.strip()}%"
+        pattern = f"%{escape_like_pattern(search.strip())}%"
         stmt = stmt.where(
             or_(
-                User.email.ilike(pattern),
-                User.full_name.ilike(pattern),
-                SupplierProfile.company_name.ilike(pattern),
-                SupplierProfile.city.ilike(pattern),
+                User.email.ilike(pattern, escape="\\"),
+                User.full_name.ilike(pattern, escape="\\"),
+                SupplierProfile.company_name.ilike(pattern, escape="\\"),
+                SupplierProfile.city.ilike(pattern, escape="\\"),
             )
         )
 

@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_token_payload
+from app.core import rate_limit
 from app.core.logging_config import log_structured_event
-from app.core.rate_limit import get_client_ip, login_rate_limiter
+from app.core.rate_limit import get_client_ip, login_rate_limiter, registration_rate_limiter
 from app.db.session import get_db
 from app.models import User
 from app.schemas.auth import (
@@ -25,16 +26,43 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 auth_logger = logging.getLogger("app.auth")
 
 
+def _enforce_registration_rate_limit(request: Request) -> None:
+    client_ip = get_client_ip(request)
+    settings = rate_limit.get_settings()
+    allowed, retry_after = registration_rate_limiter.consume(
+        client_ip,
+        max_attempts=settings.REGISTER_RATE_LIMIT_MAX_ATTEMPTS,
+        window_seconds=settings.REGISTER_RATE_LIMIT_WINDOW_SECONDS,
+    )
+    if not allowed:
+        log_structured_event(
+            auth_logger,
+            logging.WARNING,
+            "auth_register_rate_limited",
+            client_ip=client_ip,
+            outcome="blocked",
+            reason="too_many_registration_attempts",
+            retry_after_seconds=retry_after,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many registration attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 @router.post(
     "/register/buyer",
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def register_buyer(
+    request: Request,
     payload: BuyerRegisterRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     """Register a new BUYER account and associated buyer profile."""
+    _enforce_registration_rate_limit(request)
     response = auth_service.register_buyer(db, payload)
     log_structured_event(
         auth_logger,
@@ -53,10 +81,12 @@ def register_buyer(
     status_code=status.HTTP_201_CREATED,
 )
 def register_supplier(
+    request: Request,
     payload: SupplierRegisterRequest,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     """Register a new SUPPLIER account and associated business profile."""
+    _enforce_registration_rate_limit(request)
     response = auth_service.register_supplier(db, payload)
     log_structured_event(
         auth_logger,
@@ -112,7 +142,7 @@ def login(
                 reason="invalid_credentials",
             )
         elif exc.status_code == status.HTTP_403_FORBIDDEN:
-            login_rate_limiter.settle_release(client_ip, payload.email, reservation_id)
+            login_rate_limiter.settle_failure(client_ip, payload.email, reservation_id)
             settled = True
             log_structured_event(
                 auth_logger,

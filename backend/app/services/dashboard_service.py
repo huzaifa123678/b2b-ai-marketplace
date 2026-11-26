@@ -161,7 +161,14 @@ def build_buyer_dashboard(
     profile_response: BuyerProfileResponse,
     completion_percent: int,
 ) -> BuyerDashboardResponse:
-    suppliers_count = int(db.scalar(select(func.count(SupplierProfile.id))) or 0)
+    suppliers_count = int(
+        db.scalar(
+            select(func.count(SupplierProfile.id))
+            .join(User, User.id == SupplierProfile.user_id)
+            .where(User.is_active.is_(True))
+        )
+        or 0
+    )
 
     # 1) RFQ status summary
     rfq_status_rows = db.execute(
