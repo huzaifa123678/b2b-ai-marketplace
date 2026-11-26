@@ -138,12 +138,17 @@ Added to `.env.example`:
 | **Frontend TypeScript Check & Vite Production Build** | **`0 errors`** (`1614` modules built) |
 | **Playwright Chrome E2E Suite (isolated `TEST_DATABASE_URL`)** | **`8 passed, 0 failed`** |
 | **Backend OSV.dev Vulnerability Scan (`16` direct packages)** | **`0 vulnerabilities`** (`Pillow 13.0.0`, `pytest 9.2.0`) |
-| **GitHub Actions CI (Branch `hardening-step2-auth-api-security`)** | *Pending push — recorded below upon CI completion* |
+| **GitHub Actions CI (Implementation Commit `00b416f13189da28af88b93e6a5bc9f7cabc206f`)** | **`completed / success`** — Run `45875612352` (`https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/45875612352`) — Frontend Vitest & Build (`140101799431`: success), Backend Migrations & Pytest (`140101800186`: success), Playwright E2E (`140102985291`: success) |
 
 ---
 
 ## 9. Final Git & CI State
 
 - **Branch:** `hardening-step2-auth-api-security` (NOT merged into `main`)
-- **GitHub Issue #3:** Preserved `OPEN`
-- **Status:** Pending commit, push, and GitHub Actions CI verification; ready for independent Codex re-review.
+- **Starting HEAD:** `732d6042fe0104516219739c36589e51743b2623`
+- **Fix Round 1 Code & Tests Commits:**
+  - `6ca71bd29176fef582e49656f961293a1d9ae773` (Fix Round 1 implementation, migration `0011`, Pillow `13.0.0` & pytest `9.2.0`, permanent independent & Fix Round 1 regression tests)
+  - `00b416f13189da28af88b93e6a5bc9f7cabc206f` (Isolated concurrent registration burst test strictly to `TEST_DATABASE_URL`)
+- **Verified GitHub Actions CI Run:** `45875612352` (`https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/45875612352`) — **`completed / success`** (all 3 jobs green)
+- **Preserved Artifacts:** All 6 untracked Stage 2 review reports (`docs/STAGE2_*.md`), demo launchers, and **OPEN GitHub Issue #3** preserved untouched.
+- **Status:** Committed and pushed to `origin/hardening-step2-auth-api-security`; ready for independent Codex re-review. Step 3 has NOT been started.
