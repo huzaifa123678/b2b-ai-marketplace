@@ -218,6 +218,7 @@ class OrderStatusEvent(Base):
         PG_UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+        index=True,
     )
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     carrier_name: Mapped[str | None] = mapped_column(String(120), nullable=True)

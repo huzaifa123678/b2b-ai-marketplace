@@ -36,6 +36,7 @@ def migration_config(db_session, monkeypatch):
     migration_url = make_url(TEST_DB_URL).update_query_dict({"application_name": MIGRATION_APPLICATION})
     monkeypatch.setenv("DATABASE_URL", migration_url.render_as_string(hide_password=False))
     db_session.rollback()
+    command.downgrade(config, REVISION_0013)
     return config
 
 

@@ -1,9 +1,8 @@
 """Stage 3D: Order tracking lifecycle states, shipment details, and immutable status audit log."""
 
 from collections.abc import Sequence
-from uuid import uuid4
 
-from alembic import context, op
+from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
@@ -13,20 +12,29 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
-def _ensure_read_committed(conn: sa.Connection) -> None:
-    isolation = conn.execute(sa.text("SHOW transaction_isolation")).scalar_one()
-    if str(isolation).strip().lower() != "read committed":
-        raise RuntimeError(
-            "Migration 0010_stage3d_order_tracking requires READ COMMITTED transaction isolation "
-            f"(current isolation: {isolation})."
-        )
-
-
 def upgrade() -> None:
-    is_offline = context.is_offline_mode()
-    conn = None if is_offline else op.get_bind()
-    if conn is not None:
-        _ensure_read_committed(conn)
+    # Enforce READ COMMITTED and lock orders upfront in pure SQL so both online and
+    # offline (--sql) upgrades validate isolation and serialize concurrent writers.
+    op.execute(
+        sa.text(
+            """
+            DO $stage3d_up_iso$
+            DECLARE
+                iso text;
+            BEGIN
+                iso := lower(trim(current_setting('transaction_isolation')));
+                IF iso <> 'read committed' THEN
+                    RAISE EXCEPTION
+                        'Migration 0010_stage3d_order_tracking requires READ COMMITTED transaction isolation (current isolation: %)',
+                        iso;
+                END IF;
+
+                LOCK TABLE orders IN ACCESS EXCLUSIVE MODE;
+            END
+            $stage3d_up_iso$;
+            """
+        )
+    )
 
     op.add_column("orders", sa.Column("processing_at", sa.DateTime(timezone=True), nullable=True))
     op.add_column("orders", sa.Column("shipped_at", sa.DateTime(timezone=True), nullable=True))
@@ -83,51 +91,47 @@ def upgrade() -> None:
         unique=False,
     )
 
-    # Backfill audit history for pre-existing Stage 3C orders in online mode
-    if conn is not None:
-        existing_orders = conn.execute(
-            sa.text(
-                """
-                SELECT id, status, confirmed_at, cancelled_at, cancelled_by_role, cancellation_reason
-                FROM orders
-                """
+    # Backfill audit history for pre-existing Stage 3C orders in pure SQL so both
+    # online and offline (--sql) migrations preserve complete CONFIRMED / CANCELLED history.
+    op.execute(
+        sa.text(
+            """
+            INSERT INTO order_status_events (
+                id, order_id, from_status, to_status, actor_role, actor_user_id, note, created_at
             )
-        ).mappings().all()
-        for row in existing_orders:
-            conn.execute(
-                sa.text(
-                    """
-                    INSERT INTO order_status_events (
-                        id, order_id, from_status, to_status, actor_role, actor_user_id, note, created_at
-                    )
-                    VALUES (:id, :order_id, NULL, 'CONFIRMED', 'SYSTEM', NULL, :note, :created_at)
-                    """
-                ),
-                {
-                    "id": uuid4(),
-                    "order_id": row["id"],
-                    "note": "Order confirmed (backfilled from Stage 3C).",
-                    "created_at": row["confirmed_at"],
-                },
+            SELECT
+                gen_random_uuid(),
+                o.id,
+                NULL,
+                'CONFIRMED',
+                'SYSTEM',
+                NULL,
+                'Order confirmed (backfilled from Stage 3C).',
+                o.confirmed_at
+            FROM orders o;
+            """
+        )
+    )
+    op.execute(
+        sa.text(
+            """
+            INSERT INTO order_status_events (
+                id, order_id, from_status, to_status, actor_role, actor_user_id, note, created_at
             )
-            if row["status"] == "CANCELLED":
-                conn.execute(
-                    sa.text(
-                        """
-                        INSERT INTO order_status_events (
-                            id, order_id, from_status, to_status, actor_role, actor_user_id, note, created_at
-                        )
-                        VALUES (:id, :order_id, 'CONFIRMED', 'CANCELLED', :actor_role, NULL, :note, :created_at)
-                        """
-                    ),
-                    {
-                        "id": uuid4(),
-                        "order_id": row["id"],
-                        "actor_role": row["cancelled_by_role"] or "SYSTEM",
-                        "note": row["cancellation_reason"],
-                        "created_at": row["cancelled_at"] or row["confirmed_at"],
-                    },
-                )
+            SELECT
+                gen_random_uuid(),
+                o.id,
+                'CONFIRMED',
+                'CANCELLED',
+                COALESCE(o.cancelled_by_role, 'SYSTEM'),
+                NULL,
+                o.cancellation_reason,
+                COALESCE(o.cancelled_at, o.confirmed_at)
+            FROM orders o
+            WHERE o.status = 'CANCELLED';
+            """
+        )
+    )
 
 
 def downgrade() -> None:

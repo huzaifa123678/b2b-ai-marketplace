@@ -79,6 +79,7 @@ jobs:
           alembic downgrade base
           alembic upgrade head
           alembic current
+          alembic check
 
       - name: Run backend Pytest suite
         working-directory: backend
