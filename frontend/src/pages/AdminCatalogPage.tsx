@@ -44,7 +44,7 @@ export function AdminCatalogPage() {
   activeQueryKeyRef.current = activeQueryKey;
 
   const isCurrentQueryLoaded =
-    !loadError && overview !== null && loadedQueryKey === activeQueryKey;
+    !loading && !loadError && overview !== null && loadedQueryKey === activeQueryKey;
 
   const loadAll = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -61,7 +61,7 @@ export function AdminCatalogPage() {
         }),
         api.getAdminCategories(),
       ]);
-      if (requestIdRef.current !== requestId) {
+      if (requestIdRef.current !== requestId || activeQueryKeyRef.current !== requestedKey) {
         return;
       }
       const clampedPage = Math.max(1, prodRes.products.total_pages);
@@ -74,7 +74,7 @@ export function AdminCatalogPage() {
       setLoadedQueryKey(requestedKey);
       setCategories(catRes);
     } catch (err) {
-      if (requestIdRef.current !== requestId) {
+      if (requestIdRef.current !== requestId || activeQueryKeyRef.current !== requestedKey) {
         return;
       }
       setLoadedQueryKey(null);
@@ -89,6 +89,8 @@ export function AdminCatalogPage() {
       }
     }
   }, [q, statusFilter, page]);
+  const reloadCurrentQuery = useRef(loadAll);
+  reloadCurrentQuery.current = loadAll;
 
   useEffect(() => {
     void loadAll();
@@ -106,17 +108,16 @@ export function AdminCatalogPage() {
         !isSuspended ? "Suspended by administrator" : null
       );
       if (
-        mutationIdRef.current !== mutationId ||
-        activeQueryKeyRef.current !== startedQueryKey
+        mutationIdRef.current === mutationId &&
+        activeQueryKeyRef.current === startedQueryKey
       ) {
-        return;
+        setSuccess(
+          !isSuspended
+            ? "Product suspended by administrator."
+            : "Admin suspension lifted."
+        );
       }
-      setSuccess(
-        !isSuspended
-          ? "Product suspended by administrator."
-          : "Admin suspension lifted."
-      );
-      await loadAll();
+      await reloadCurrentQuery.current();
     } catch (err) {
       if (
         mutationIdRef.current !== mutationId ||
@@ -143,14 +144,13 @@ export function AdminCatalogPage() {
         parent_id: newCatParent || null,
         description: newCatDesc || null,
       });
-      if (mutationIdRef.current !== mutationId) {
-        return;
+      if (mutationIdRef.current === mutationId) {
+        setNewCatName("");
+        setNewCatParent("");
+        setNewCatDesc("");
+        setSuccess("Category created successfully.");
       }
-      setNewCatName("");
-      setNewCatParent("");
-      setNewCatDesc("");
-      setSuccess("Category created successfully.");
-      await loadAll();
+      await reloadCurrentQuery.current();
     } catch (err) {
       if (mutationIdRef.current !== mutationId) {
         return;
@@ -166,10 +166,7 @@ export function AdminCatalogPage() {
     setActionError(null);
     try {
       await api.updateAdminCategory(catId, { is_active: !isActive });
-      if (mutationIdRef.current !== mutationId) {
-        return;
-      }
-      await loadAll();
+      await reloadCurrentQuery.current();
     } catch (err) {
       if (mutationIdRef.current !== mutationId) {
         return;
@@ -213,7 +210,7 @@ export function AdminCatalogPage() {
 
       {overview && (
         <div className="space-y-6">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
+          {isCurrentQueryLoaded && <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
               <p className="text-xs font-medium uppercase text-slate-500">
                 Total Products
@@ -262,7 +259,7 @@ export function AdminCatalogPage() {
                 {overview.metrics.total_categories}
               </p>
             </div>
-          </div>
+          </div>}
 
           <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
@@ -293,7 +290,7 @@ export function AdminCatalogPage() {
                   }`}
                 >
                   <FolderTree className="h-4 w-4" />
-                  Categories ({categories.length})
+                  Categories{isCurrentQueryLoaded ? ` (${categories.length})` : ""}
                 </button>
               </div>
 
@@ -467,7 +464,7 @@ export function AdminCatalogPage() {
                   Unable to load products for the selected filters. Use Retry above or adjust your search.
                 </div>
               ) : null
-            ) : (
+            ) : isCurrentQueryLoaded ? (
               <div className="space-y-6 p-5">
                 <form
                   onSubmit={handleCreateCategory}
@@ -564,7 +561,11 @@ export function AdminCatalogPage() {
                   ))}
                 </div>
               </div>
-            )}
+            ) : !loading && loadError ? (
+              <div className="px-5 py-10 text-center text-sm text-slate-500">
+                Unable to load categories. Use Retry above.
+              </div>
+            ) : null}
           </div>
         </div>
       )}

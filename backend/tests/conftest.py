@@ -6,6 +6,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, delete
@@ -35,6 +36,7 @@ from app.models import (
 
 settings = get_settings()
 TEST_DB_URL = settings.TEST_DATABASE_URL
+ALEMBIC_HEAD = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic")).get_current_head()
 if not TEST_DB_URL:
     raise RuntimeError("TEST_DATABASE_URL must be configured in .env before running pytest.")
 if TEST_DB_URL == settings.DATABASE_URL:
@@ -130,7 +132,7 @@ def _ensure_head_schema(db: Session) -> None:
     except Exception:
         db.rollback()
         current_rev = None
-    if current_rev != "0012_step3_category_uniqueness":
+    if current_rev != ALEMBIC_HEAD:
         db.rollback()
         backend_dir = Path(__file__).resolve().parents[1]
         alembic_cfg = Config(str(backend_dir / "alembic.ini"))

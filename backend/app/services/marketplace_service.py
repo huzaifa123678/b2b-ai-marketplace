@@ -10,7 +10,7 @@ import threading
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import Text, cast, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
@@ -37,7 +37,7 @@ from app.models import (
     SupplierProfile,
     User,
 )
-from app.models.category import CATEGORY_TRIM_CHARS, normalize_category_name
+from app.models.category import CATEGORY_TRIM_CHARS
 from app.schemas.marketplace import (
     AdminCatalogMetrics,
     AdminCatalogOverviewResponse,
@@ -467,7 +467,9 @@ def _assert_unique_category_name_at_level(
     )
     stmt = select(Category.id).where(
         Category.parent_id.is_(None) if parent_id is None else Category.parent_id == parent_id,
-        func.lower(func.btrim(Category.name, CATEGORY_TRIM_CHARS)) == normalize_category_name(name),
+        # Both expressions use the same database collation as the category name indexes.
+        func.lower(func.btrim(cast(Category.name, Text), CATEGORY_TRIM_CHARS))
+        == func.lower(func.btrim(cast(name, Text), CATEGORY_TRIM_CHARS)),
     )
     if exclude_category_id is not None:
         stmt = stmt.where(Category.id != exclude_category_id)

@@ -49,7 +49,7 @@ from app.db.session import get_db
 from app.main import app, create_app
 from app.models import Category, ProductImage, RateLimitEvent, User
 from scripts.bootstrap_admin import bootstrap_admin_account
-from tests.conftest import TEST_DB_URL, TestingSessionLocal
+from tests.conftest import ALEMBIC_HEAD, TEST_DB_URL, TestingSessionLocal
 
 
 def _register_buyer(client: TestClient, email: str, company: str = "F1 Buyer Co") -> dict:
@@ -654,7 +654,7 @@ def test_p3_revoked_tokens_index_and_migration_0011_round_trip(db_session: Sessi
         assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0010_stage3d_order_tracking"
         assert db_session.scalar(text("SELECT to_regclass('rate_limit_events')")) is None
         command.upgrade(cfg, "head")
-        assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0012_step3_category_uniqueness"
+        assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == ALEMBIC_HEAD
         assert db_session.scalar(text("SELECT to_regclass('rate_limit_events')")) is not None
     finally:
         if orig is None:

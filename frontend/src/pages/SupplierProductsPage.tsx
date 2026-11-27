@@ -51,7 +51,7 @@ export function SupplierProductsPage() {
         page,
         page_size: SUPPLIER_PRODUCTS_PAGE_SIZE,
       });
-      if (requestIdRef.current !== requestId) {
+      if (requestIdRef.current !== requestId || activeQueryKeyRef.current !== requestedKey) {
         return;
       }
       const clampedPage = Math.max(1, res.total_pages);
@@ -62,7 +62,7 @@ export function SupplierProductsPage() {
       setData(res);
       setLoadedQueryKey(requestedKey);
     } catch (err) {
-      if (requestIdRef.current !== requestId) {
+      if (requestIdRef.current !== requestId || activeQueryKeyRef.current !== requestedKey) {
         return;
       }
       setData(null);
@@ -78,6 +78,8 @@ export function SupplierProductsPage() {
       }
     }
   }, [q, statusFilter, stockFilter, page]);
+  const reloadCurrentQuery = useRef(loadProducts);
+  reloadCurrentQuery.current = loadProducts;
 
   useEffect(() => {
     void loadProducts();
@@ -94,13 +96,7 @@ export function SupplierProductsPage() {
       } else {
         await api.updateSupplierProduct(productId, { is_active: true });
       }
-      if (
-        mutationIdRef.current !== mutationId ||
-        activeQueryKeyRef.current !== startedQueryKey
-      ) {
-        return;
-      }
-      await loadProducts();
+      await reloadCurrentQuery.current();
     } catch (err) {
       if (
         mutationIdRef.current !== mutationId ||

@@ -8,8 +8,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
 
-# Single source of truth for leading/trailing whitespace trimmed identically in Python and PostgreSQL.
-# Explicit character set guarantees identical IMMUTABLE, locale-independent behavior across OS/collations.
+# The trim set is independent of locale. PostgreSQL applies the database collation
+# to lowercase comparison keys, including the keys in the indexes below.
 CATEGORY_TRIM_CHARS = (
     " \t\n\r\v\f\u00a0\u1680"
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
@@ -21,11 +21,6 @@ CATEGORY_NORMALIZED_NAME_SQL = f"lower(btrim(name::text, '{CATEGORY_TRIM_CHARS}'
 def strip_category_name(name: str) -> str:
     """Trim leading/trailing ASCII and Unicode whitespace using the shared DB normalization set."""
     return name.strip(CATEGORY_TRIM_CHARS)
-
-
-def normalize_category_name(name: str) -> str:
-    """Normalize a category name identically to PostgreSQL CATEGORY_NORMALIZED_NAME_SQL."""
-    return strip_category_name(name).lower()
 
 
 class Category(Base, TimestampMixin):

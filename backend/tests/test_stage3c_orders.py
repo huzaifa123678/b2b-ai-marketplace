@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.main import app
-from tests.conftest import TestingSessionLocal
+from tests.conftest import ALEMBIC_HEAD, TestingSessionLocal
 from tests.test_stage3a_rfq import (
     _create_admin,
     _create_product,
@@ -943,7 +943,7 @@ def test_migration_0009_isolation_and_orphaned_reserved_accounting_guards(
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
     buf = StringIO()
     cfg.output_buffer = buf
-    command.downgrade(cfg, "0012_step3_category_uniqueness:0008_stage3b_multi_supplier", sql=True)
+    command.downgrade(cfg, f"{ALEMBIC_HEAD}:0008_stage3b_multi_supplier", sql=True)
     sql_script = buf.getvalue()
     assert "current_setting('transaction_isolation') <> 'read committed'" in sql_script
 
@@ -959,7 +959,7 @@ def test_migration_0009_isolation_and_orphaned_reserved_accounting_guards(
             raise AssertionError("Expected 0009 downgrade to reject orphaned reserved_quantity=10")
 
         rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert rev == "0012_step3_category_uniqueness"
+        assert rev == ALEMBIC_HEAD
 
 
 def test_migration_0009_upgrade_refuses_serializable_and_offline_orphaned_reserved_atomically(
