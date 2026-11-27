@@ -37,6 +37,7 @@ from app.models import (
     SupplierProfile,
     User,
 )
+from app.models.category import CATEGORY_TRIM_CHARS, normalize_category_name
 from app.schemas.marketplace import (
     AdminCatalogMetrics,
     AdminCatalogOverviewResponse,
@@ -466,11 +467,12 @@ def _assert_unique_category_name_at_level(
     )
     stmt = select(Category.id).where(
         Category.parent_id.is_(None) if parent_id is None else Category.parent_id == parent_id,
-        func.lower(func.btrim(Category.name)) == name.strip().lower(),
+        func.lower(func.btrim(Category.name, CATEGORY_TRIM_CHARS)) == normalize_category_name(name),
     )
     if exclude_category_id is not None:
         stmt = stmt.where(Category.id != exclude_category_id)
     if db.scalar(stmt) is not None:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A category with this name already exists at this level.",

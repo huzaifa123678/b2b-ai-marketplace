@@ -8,6 +8,25 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
 
+# Single source of truth for leading/trailing whitespace trimmed identically in Python and PostgreSQL.
+# Explicit character set guarantees identical IMMUTABLE, locale-independent behavior across OS/collations.
+CATEGORY_TRIM_CHARS = (
+    " \t\n\r\v\f\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+CATEGORY_NORMALIZED_NAME_SQL = f"lower(btrim(name::text, '{CATEGORY_TRIM_CHARS}'::text))"
+
+
+def strip_category_name(name: str) -> str:
+    """Trim leading/trailing ASCII and Unicode whitespace using the shared DB normalization set."""
+    return name.strip(CATEGORY_TRIM_CHARS)
+
+
+def normalize_category_name(name: str) -> str:
+    """Normalize a category name identically to PostgreSQL CATEGORY_NORMALIZED_NAME_SQL."""
+    return strip_category_name(name).lower()
+
 
 class Category(Base, TimestampMixin):
     __tablename__ = "categories"
@@ -15,14 +34,14 @@ class Category(Base, TimestampMixin):
         UniqueConstraint("parent_id", "name", name="uq_categories_parent_name"),
         Index(
             "uq_categories_root_normalized_name",
-            text("lower(btrim(name))"),
+            text(CATEGORY_NORMALIZED_NAME_SQL),
             unique=True,
             postgresql_where=text("parent_id IS NULL"),
         ),
         Index(
             "uq_categories_child_parent_normalized_name",
             "parent_id",
-            text("lower(btrim(name))"),
+            text(CATEGORY_NORMALIZED_NAME_SQL),
             unique=True,
             postgresql_where=text("parent_id IS NOT NULL"),
         ),

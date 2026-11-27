@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from app.core.validation import reject_nul_chars
+from app.models.category import strip_category_name
 from app.schemas.auth import normalize_optional_str
 
 # Strict integer types reject JSON booleans (true/false) and fractional floats
@@ -55,7 +56,7 @@ class CategoryCreateRequest(BaseModel):
     @classmethod
     def clean_name(cls, value: str) -> str:
         reject_nul_chars(value)
-        cleaned = value.strip()
+        cleaned = strip_category_name(value)
         if len(cleaned) < 2:
             raise ValueError("Category name must be at least 2 characters.")
         return cleaned
@@ -79,7 +80,7 @@ class CategoryUpdateRequest(BaseModel):
         if value is None:
             return None
         reject_nul_chars(value)
-        cleaned = value.strip()
+        cleaned = strip_category_name(value)
         if len(cleaned) < 2:
             raise ValueError("Category name must be at least 2 characters.")
         return cleaned

@@ -46,13 +46,13 @@ Five confirmed functional and data-integrity defects (`MKT-01` through `MKT-05`)
 | Suite / Check | Scope | Result |
 |---|---|---|
 | **TDD Red Phase** | `test_step3_marketplace_hardening.py` + `Step3MarketplaceHardening.test.tsx` on `2a3abf1f` | All 5 defects (`MKT-01`–`MKT-05`) reproduced Red |
-| **Full Backend Pytest** | `282` tests (`275` Step 3 baseline + `2` preserved independent + `5` Fix Round 1 tests) on isolated `TEST_DATABASE_URL` | **`282 passed, 0 failed`** |
-| **Alembic Verification** | Full round-trip (`upgrade head -> downgrade base -> upgrade head -> current`) on `TEST_DATABASE_URL` | `0012_step3_category_uniqueness (head)` |
-| **Full Frontend Vitest** | `24` test files (`92` Step 3 baseline + `3` preserved independent + `3` Fix Round 1 tests) | **`98 passed (98)`** |
+| **Full Backend Pytest** | `286` tests (`275` Step 3 baseline + `2` Round 1 independent + `5` Fix Round 1 + `2` Round 1 re-review independent + `2` Fix Round 2 tests) on isolated `TEST_DATABASE_URL` | **`286 passed, 0 failed`** |
+| **Alembic Verification** | Full round-trip (`downgrade base -> upgrade head`, `0011 <-> 0012`) & schema-drift check on `TEST_DATABASE_URL` | `0012_step3_category_uniqueness (head)` |
+| **Full Frontend Vitest** | `26` test files (`92` Step 3 baseline + `3` Round 1 independent + `3` Fix Round 1 + `3` Round 1 re-review independent + `2` Fix Round 2 tests) | **`103 passed (103)`** |
 | **TypeScript & Vite Build** | `npx tsc --noEmit` & `npm run build` | **`0` errors** (`1614` modules built) |
 | **Playwright Chrome E2E** | Isolated `TEST_DATABASE_URL`, disposable `UPLOAD_DIR`, Uvicorn `--no-proxy-headers`, Chrome | **`9 passed, 0 failed`** |
 
-> **Step 3 Fix Round 1 Update (2026-11-28):** Resolved all three independent review findings (`STEP3-IND-01` through `STEP3-IND-03`) plus Section 5 functional gaps (supplier self-catalog pagination, redundant filter-submit elimination, and required-field explicit-null validation). See `docs/hardening/STEP3_FIX_ROUND1_REPORT.md` for full Red/Green evidence, PostgreSQL migration `0012_step3_category_uniqueness` details, and concurrency test results.
+> **Step 3 Fix Round 1 & Round 2 Updates (2026-11-28):** Resolved all Step 3 independent review findings (`STEP3-IND-01`–`STEP3-IND-03`, `R1-IND-01a/b`, and `R1-IND-02`) plus Section 5 functional gaps. See `docs/hardening/STEP3_FIX_ROUND1_REPORT.md` and `docs/hardening/STEP3_FIX_ROUND2_REPORT.md` for full Red/Green evidence, the unified Python/PostgreSQL category normalization contract, `LOCK TABLE categories IN SHARE MODE` migration concurrency protection, and read/write error isolation.
 
 ---
 

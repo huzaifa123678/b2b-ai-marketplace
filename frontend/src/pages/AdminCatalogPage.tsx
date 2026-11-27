@@ -33,17 +33,24 @@ export function AdminCatalogPage() {
   const [newCatDesc, setNewCatDesc] = useState("");
 
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const requestIdRef = useRef(0);
+  const mutationIdRef = useRef(0);
 
   const activeQueryKey = `${q.trim()}::${statusFilter}::${page}`;
+  const activeQueryKeyRef = useRef(activeQueryKey);
+  activeQueryKeyRef.current = activeQueryKey;
+
+  const isCurrentQueryLoaded =
+    !loadError && overview !== null && loadedQueryKey === activeQueryKey;
 
   const loadAll = useCallback(async () => {
     const requestId = ++requestIdRef.current;
     const requestedKey = `${q.trim()}::${statusFilter}::${page}`;
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     try {
       const [prodRes, catRes] = await Promise.all([
         api.getAdminProducts({
@@ -71,7 +78,7 @@ export function AdminCatalogPage() {
         return;
       }
       setLoadedQueryKey(null);
-      setError(
+      setLoadError(
         err instanceof ApiError
           ? err.message
           : "Failed to load admin catalog overview."
@@ -88,7 +95,9 @@ export function AdminCatalogPage() {
   }, [loadAll]);
 
   const handleToggleProduct = async (productId: string, isSuspended: boolean) => {
-    setError(null);
+    const mutationId = ++mutationIdRef.current;
+    const startedQueryKey = activeQueryKeyRef.current;
+    setActionError(null);
     setSuccess(null);
     try {
       await api.adminToggleProductStatus(
@@ -96,6 +105,12 @@ export function AdminCatalogPage() {
         !isSuspended,
         !isSuspended ? "Suspended by administrator" : null
       );
+      if (
+        mutationIdRef.current !== mutationId ||
+        activeQueryKeyRef.current !== startedQueryKey
+      ) {
+        return;
+      }
       setSuccess(
         !isSuspended
           ? "Product suspended by administrator."
@@ -103,7 +118,13 @@ export function AdminCatalogPage() {
       );
       await loadAll();
     } catch (err) {
-      setError(
+      if (
+        mutationIdRef.current !== mutationId ||
+        activeQueryKeyRef.current !== startedQueryKey
+      ) {
+        return;
+      }
+      setActionError(
         err instanceof ApiError
           ? err.message
           : "Failed to update product moderation status."
@@ -113,7 +134,8 @@ export function AdminCatalogPage() {
 
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    const mutationId = ++mutationIdRef.current;
+    setActionError(null);
     setSuccess(null);
     try {
       await api.createAdminCategory({
@@ -121,25 +143,38 @@ export function AdminCatalogPage() {
         parent_id: newCatParent || null,
         description: newCatDesc || null,
       });
+      if (mutationIdRef.current !== mutationId) {
+        return;
+      }
       setNewCatName("");
       setNewCatParent("");
       setNewCatDesc("");
       setSuccess("Category created successfully.");
       await loadAll();
     } catch (err) {
-      setError(
+      if (mutationIdRef.current !== mutationId) {
+        return;
+      }
+      setActionError(
         err instanceof ApiError ? err.message : "Failed to create category."
       );
     }
   };
 
   const handleToggleCategory = async (catId: string, isActive: boolean) => {
-    setError(null);
+    const mutationId = ++mutationIdRef.current;
+    setActionError(null);
     try {
       await api.updateAdminCategory(catId, { is_active: !isActive });
+      if (mutationIdRef.current !== mutationId) {
+        return;
+      }
       await loadAll();
     } catch (err) {
-      setError(
+      if (mutationIdRef.current !== mutationId) {
+        return;
+      }
+      setActionError(
         err instanceof ApiError ? err.message : "Failed to update category."
       );
     }
@@ -150,10 +185,10 @@ export function AdminCatalogPage() {
       title="Products & Category Governance"
       subtitle="Administrative oversight over multi-vendor product listings and marketplace taxonomy."
     >
-      {error && (
+      {loadError && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex-1">
-            <AlertBanner variant="error" message={error} />
+            <AlertBanner variant="error" message={loadError} />
           </div>
           <button
             type="button"
@@ -162,6 +197,11 @@ export function AdminCatalogPage() {
           >
             Retry
           </button>
+        </div>
+      )}
+      {actionError && (
+        <div className="mb-4">
+          <AlertBanner variant="error" message={actionError} />
         </div>
       )}
       {success && (
@@ -239,7 +279,7 @@ export function AdminCatalogPage() {
                   }`}
                 >
                   <Package className="h-4 w-4" />
-                  Products ({overview.products.total})
+                  Products{isCurrentQueryLoaded ? ` (${overview.products.total})` : ""}
                 </button>
                 <button
                   type="button"
@@ -292,7 +332,7 @@ export function AdminCatalogPage() {
             </div>
 
             {activeTab === "products" ? (
-              !error && loadedQueryKey === activeQueryKey ? (
+              isCurrentQueryLoaded ? (
               <div className="overflow-x-auto">
                 <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
                   <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -422,7 +462,7 @@ export function AdminCatalogPage() {
                   </div>
                 </div>
               </div>
-              ) : !loading && error ? (
+              ) : !loading && loadError ? (
                 <div className="px-5 py-10 text-center text-sm text-slate-500">
                   Unable to load products for the selected filters. Use Retry above or adjust your search.
                 </div>

@@ -28,17 +28,21 @@ export function SupplierProductsPage() {
   const [stockFilter, setStockFilter] = useState("all");
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const requestIdRef = useRef(0);
+  const mutationIdRef = useRef(0);
 
   const activeQueryKey = `${q.trim()}::${statusFilter}::${stockFilter}::${page}`;
+  const activeQueryKeyRef = useRef(activeQueryKey);
+  activeQueryKeyRef.current = activeQueryKey;
 
   const loadProducts = useCallback(async () => {
     const requestId = ++requestIdRef.current;
     const requestedKey = `${q.trim()}::${statusFilter}::${stockFilter}::${page}`;
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     try {
       const res = await api.getSupplierProducts({
         q: q.trim() || undefined,
@@ -63,7 +67,7 @@ export function SupplierProductsPage() {
       }
       setData(null);
       setLoadedQueryKey(null);
-      setError(
+      setLoadError(
         err instanceof ApiError
           ? err.message
           : "Failed to load your products."
@@ -80,23 +84,39 @@ export function SupplierProductsPage() {
   }, [loadProducts]);
 
   const toggleProductActive = async (productId: string, currentlyActive: boolean) => {
+    const mutationId = ++mutationIdRef.current;
+    const startedQueryKey = activeQueryKeyRef.current;
     setActionBusyId(productId);
-    setError(null);
+    setActionError(null);
     try {
       if (currentlyActive) {
         await api.deactivateSupplierProduct(productId);
       } else {
         await api.updateSupplierProduct(productId, { is_active: true });
       }
+      if (
+        mutationIdRef.current !== mutationId ||
+        activeQueryKeyRef.current !== startedQueryKey
+      ) {
+        return;
+      }
       await loadProducts();
     } catch (err) {
-      setError(
+      if (
+        mutationIdRef.current !== mutationId ||
+        activeQueryKeyRef.current !== startedQueryKey
+      ) {
+        return;
+      }
+      setActionError(
         err instanceof ApiError
           ? err.message
           : "Unable to update product status."
       );
     } finally {
-      setActionBusyId(null);
+      if (mutationIdRef.current === mutationId) {
+        setActionBusyId(null);
+      }
     }
   };
 
@@ -162,10 +182,10 @@ export function SupplierProductsPage() {
           </Link>
         </div>
 
-        {error && (
+        {loadError && (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex-1">
-              <AlertBanner variant="error" message={error} />
+              <AlertBanner variant="error" message={loadError} />
             </div>
             <button
               type="button"
@@ -176,9 +196,10 @@ export function SupplierProductsPage() {
             </button>
           </div>
         )}
+        {actionError && <AlertBanner variant="error" message={actionError} />}
         {loading && <LoadingSpinner label="Loading your catalog..." />}
 
-        {!loading && !error && data && loadedQueryKey === activeQueryKey && (
+        {!loading && !loadError && data && loadedQueryKey === activeQueryKey && (
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
