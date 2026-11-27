@@ -46,11 +46,13 @@ Five confirmed functional and data-integrity defects (`MKT-01` through `MKT-05`)
 | Suite / Check | Scope | Result |
 |---|---|---|
 | **TDD Red Phase** | `test_step3_marketplace_hardening.py` + `Step3MarketplaceHardening.test.tsx` on `2a3abf1f` | All 5 defects (`MKT-01`–`MKT-05`) reproduced Red |
-| **Full Backend Pytest** | `275` tests (`267` baseline + `8` new Step 3 tests) on isolated `TEST_DATABASE_URL` | **`275 passed, 0 failed`** |
-| **Alembic Verification** | `alembic heads` (no new schema migrations added) | `0011_step2_security_hardening (head)` |
-| **Full Frontend Vitest** | `22` test files (`90` baseline + `2` new Step 3 tests) | **`92 passed (92)`** |
+| **Full Backend Pytest** | `282` tests (`275` Step 3 baseline + `2` preserved independent + `5` Fix Round 1 tests) on isolated `TEST_DATABASE_URL` | **`282 passed, 0 failed`** |
+| **Alembic Verification** | Full round-trip (`upgrade head -> downgrade base -> upgrade head -> current`) on `TEST_DATABASE_URL` | `0012_step3_category_uniqueness (head)` |
+| **Full Frontend Vitest** | `24` test files (`92` Step 3 baseline + `3` preserved independent + `3` Fix Round 1 tests) | **`98 passed (98)`** |
 | **TypeScript & Vite Build** | `npx tsc --noEmit` & `npm run build` | **`0` errors** (`1614` modules built) |
 | **Playwright Chrome E2E** | Isolated `TEST_DATABASE_URL`, disposable `UPLOAD_DIR`, Uvicorn `--no-proxy-headers`, Chrome | **`9 passed, 0 failed`** |
+
+> **Step 3 Fix Round 1 Update (2026-11-28):** Resolved all three independent review findings (`STEP3-IND-01` through `STEP3-IND-03`) plus Section 5 functional gaps (supplier self-catalog pagination, redundant filter-submit elimination, and required-field explicit-null validation). See `docs/hardening/STEP3_FIX_ROUND1_REPORT.md` for full Red/Green evidence, PostgreSQL migration `0012_step3_category_uniqueness` details, and concurrency test results.
 
 ---
 

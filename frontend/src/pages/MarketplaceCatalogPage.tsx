@@ -26,6 +26,7 @@ export function MarketplaceCatalogPage() {
   const [catalog, setCatalog] = useState<PaginatedProductsResponse | null>(
     null
   );
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
 
   const [q, setQ] = useState("");
   const [categoryId, setCategoryId] = useState("");
@@ -39,6 +40,17 @@ export function MarketplaceCatalogPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const requestIdRef = useRef(0);
+
+  const activeQueryKey = JSON.stringify({
+    q,
+    categoryId,
+    subcategoryId,
+    supplierId,
+    minPrice,
+    maxPrice,
+    sortBy,
+    page,
+  });
 
   useEffect(() => {
     let active = true;
@@ -58,6 +70,16 @@ export function MarketplaceCatalogPage() {
 
   const fetchProducts = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    const requestedKey = JSON.stringify({
+      q,
+      categoryId,
+      subcategoryId,
+      supplierId,
+      minPrice,
+      maxPrice,
+      sortBy,
+      page,
+    });
     setLoading(true);
     setError(null);
     try {
@@ -75,11 +97,20 @@ export function MarketplaceCatalogPage() {
       if (requestIdRef.current !== requestId) {
         return;
       }
+      const clampedPage = Math.max(1, res.total_pages);
+      if (clampedPage < page) {
+        // Strictly decreasing clamp recovers out-of-range pages without infinite loops
+        setPage(clampedPage);
+        return;
+      }
       setCatalog(res);
+      setLoadedQueryKey(requestedKey);
     } catch (err) {
       if (requestIdRef.current !== requestId) {
         return;
       }
+      setCatalog(null);
+      setLoadedQueryKey(null);
       setError(
         err instanceof ApiError
           ? err.message
@@ -101,8 +132,11 @@ export function MarketplaceCatalogPage() {
 
   const handleFilterSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    setPage(1);
-    void fetchProducts();
+    if (page !== 1) {
+      setPage(1);
+    } else {
+      void fetchProducts();
+    }
   };
 
   const resetFilters = () => {
@@ -254,10 +288,23 @@ export function MarketplaceCatalogPage() {
           </div>
         </form>
 
-        {error && <AlertBanner variant="error" message={error} />}
+        {error && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex-1">
+              <AlertBanner variant="error" message={error} />
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchProducts()}
+              className="rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {loading && <LoadingSpinner label="Loading available products..." />}
 
-        {!loading && catalog && (
+        {!loading && !error && catalog && loadedQueryKey === activeQueryKey && (
           <>
             <div className="flex items-center justify-between text-sm text-slate-600">
               <span>

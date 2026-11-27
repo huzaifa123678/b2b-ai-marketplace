@@ -411,6 +411,46 @@ def list_categories(db: Session, *, include_inactive: bool = False) -> list[Cate
     return result
 
 
+_CATEGORY_NAME_CONSTRAINTS = (
+    "uq_categories_root_normalized_name",
+    "uq_categories_child_parent_normalized_name",
+    "uq_categories_parent_name",
+)
+_CATEGORY_SLUG_MAX_RETRIES = 32
+
+
+def _integrity_constraint_name(exc: IntegrityError) -> str:
+    orig = exc.orig
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if constraint:
+        return str(constraint).lower()
+    return str(orig or exc).lower()
+
+
+def _is_category_slug_conflict(exc: IntegrityError) -> bool:
+    ident = _integrity_constraint_name(exc)
+    return "uq_categories_slug" in ident or "categories_slug_key" in ident or "ix_categories_slug" in ident
+
+
+def _raise_category_integrity_error(exc: IntegrityError) -> None:
+    ident = _integrity_constraint_name(exc)
+    if any(name in ident for name in _CATEGORY_NAME_CONSTRAINTS):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A category with this name already exists at this level.",
+        )
+    if _is_category_slug_conflict(exc):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Category slug conflict detected. Please retry.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Category operation conflicted with an existing database constraint.",
+    )
+
+
 def _assert_unique_category_name_at_level(
     db: Session,
     *,
@@ -418,7 +458,7 @@ def _assert_unique_category_name_at_level(
     name: str,
     exclude_category_id: UUID | None = None,
 ) -> None:
-    """Serialize category writes per parent level and enforce case-insensitive uniqueness even for root (parent_id IS NULL)."""
+    """Lock order Level 1: serialize category writes per parent level and enforce normalized uniqueness."""
     level_key = f"category:level:{parent_id if parent_id is not None else 'root'}"
     db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
@@ -426,7 +466,7 @@ def _assert_unique_category_name_at_level(
     )
     stmt = select(Category.id).where(
         Category.parent_id.is_(None) if parent_id is None else Category.parent_id == parent_id,
-        func.lower(Category.name) == name.strip().lower(),
+        func.lower(func.btrim(Category.name)) == name.strip().lower(),
     )
     if exclude_category_id is not None:
         stmt = stmt.where(Category.id != exclude_category_id)
@@ -438,6 +478,8 @@ def _assert_unique_category_name_at_level(
 
 
 def create_category(db: Session, payload: CategoryCreateRequest) -> CategoryResponse:
+    """Create a category with deterministic lock ordering (Level 1: parent level -> Level 2: base slug)
+    and savepoint-protected slug retry so cross-parent concurrent creations succeed even under REPEATABLE READ."""
     if payload.parent_id is not None:
         parent = db.scalar(select(Category).where(Category.id == payload.parent_id))
         if parent is None:
@@ -451,31 +493,57 @@ def create_category(db: Session, payload: CategoryCreateRequest) -> CategoryResp
                 detail="Subcategories cannot be nested more than two levels deep.",
             )
 
+    # Lock Level 1: parent level uniqueness
     _assert_unique_category_name_at_level(db, parent_id=payload.parent_id, name=payload.name)
 
+    # Lock Level 2: global base_slug serialization (strictly ordered AFTER Level 1 -> zero deadlocks)
     base_slug = _slugify(payload.name)
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"category:slug:{base_slug}"},
+    )
+
     slug = base_slug
     suffix = 1
     while db.scalar(select(Category.id).where(Category.slug == slug)) is not None:
         suffix += 1
         slug = f"{base_slug}-{suffix}"
 
-    cat = Category(
-        name=payload.name,
-        slug=slug,
-        parent_id=payload.parent_id,
-        description=payload.description,
-        is_active=True,
-    )
-    db.add(cat)
-    try:
-        db.commit()
-    except IntegrityError:
+    cat: Category | None = None
+    for _attempt in range(_CATEGORY_SLUG_MAX_RETRIES):
+        candidate = Category(
+            name=payload.name,
+            slug=slug,
+            parent_id=payload.parent_id,
+            description=payload.description,
+            is_active=True,
+        )
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            cat = candidate
+            break
+        except IntegrityError as exc:
+            if _is_category_slug_conflict(exc):
+                suffix += 1
+                slug = f"{base_slug}-{suffix}"
+                continue
+            db.rollback()
+            _raise_category_integrity_error(exc)
+
+    if cat is None:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A category with this name already exists at this level.",
+            detail="Category slug conflict detected. Please retry.",
         )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        _raise_category_integrity_error(exc)
 
     db.refresh(cat)
     return CategoryResponse(
@@ -514,18 +582,15 @@ def update_category(
             exclude_category_id=cat.id,
         )
     for field_name, field_value in update_data.items():
-        if field_name == "name" and field_value is None:
+        if field_name in {"name", "is_active"} and field_value is None:
             continue
         setattr(cat, field_name, field_value)
 
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A category with this name already exists at this level.",
-        )
+        _raise_category_integrity_error(exc)
 
     db.refresh(cat)
     return CategoryResponse(

@@ -654,7 +654,7 @@ def test_p3_revoked_tokens_index_and_migration_0011_round_trip(db_session: Sessi
         assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0010_stage3d_order_tracking"
         assert db_session.scalar(text("SELECT to_regclass('rate_limit_events')")) is None
         command.upgrade(cfg, "head")
-        assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0011_step2_security_hardening"
+        assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0012_step3_category_uniqueness"
         assert db_session.scalar(text("SELECT to_regclass('rate_limit_events')")) is not None
     finally:
         if orig is None:

@@ -89,6 +89,13 @@ class CategoryUpdateRequest(BaseModel):
     def clean_description(cls, value: str | None) -> str | None:
         return normalize_optional_str(value)
 
+    @model_validator(mode="after")
+    def reject_explicit_null_on_required_fields(self) -> "CategoryUpdateRequest":
+        for field_name in ("name", "is_active"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null.")
+        return self
+
 
 # ---------------------------------------------------------------------------
 # Bulk Pricing Tiers (Exact Decimal PKR Arithmetic, Strict Integer Quantities)

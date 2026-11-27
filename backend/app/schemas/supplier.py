@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.core.validation import reject_nul_chars
 from app.schemas.auth import normalize_optional_str
@@ -93,6 +93,13 @@ class SupplierProfileUpdateRequest(BaseModel):
     @classmethod
     def strip_optional(cls, value: str | None) -> str | None:
         return normalize_optional_str(value)
+
+    @model_validator(mode="after")
+    def reject_explicit_null_on_required_fields(self) -> "SupplierProfileUpdateRequest":
+        for field_name in ("full_name", "company_name"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null.")
+        return self
 
 
 class SupplierDashboardProductItem(BaseModel):

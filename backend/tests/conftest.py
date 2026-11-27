@@ -130,7 +130,7 @@ def _ensure_head_schema(db: Session) -> None:
     except Exception:
         db.rollback()
         current_rev = None
-    if current_rev != "0011_step2_security_hardening":
+    if current_rev != "0012_step3_category_uniqueness":
         db.rollback()
         backend_dir = Path(__file__).resolve().parents[1]
         alembic_cfg = Config(str(backend_dir / "alembic.ini"))

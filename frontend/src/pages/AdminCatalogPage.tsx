@@ -22,6 +22,7 @@ export function AdminCatalogPage() {
     "products"
   );
   const [overview, setOverview] = useState<AdminCatalogOverview | null>(null);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [q, setQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -36,8 +37,11 @@ export function AdminCatalogPage() {
   const [success, setSuccess] = useState<string | null>(null);
   const requestIdRef = useRef(0);
 
+  const activeQueryKey = `${q.trim()}::${statusFilter}::${page}`;
+
   const loadAll = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    const requestedKey = `${q.trim()}::${statusFilter}::${page}`;
     setLoading(true);
     setError(null);
     try {
@@ -53,12 +57,20 @@ export function AdminCatalogPage() {
       if (requestIdRef.current !== requestId) {
         return;
       }
+      const clampedPage = Math.max(1, prodRes.products.total_pages);
+      if (clampedPage < page) {
+        // Strictly decreasing clamp prevents infinite refetch loops while recovering out-of-range pages
+        setPage(clampedPage);
+        return;
+      }
       setOverview(prodRes);
+      setLoadedQueryKey(requestedKey);
       setCategories(catRes);
     } catch (err) {
       if (requestIdRef.current !== requestId) {
         return;
       }
+      setLoadedQueryKey(null);
       setError(
         err instanceof ApiError
           ? err.message
@@ -139,8 +151,17 @@ export function AdminCatalogPage() {
       subtitle="Administrative oversight over multi-vendor product listings and marketplace taxonomy."
     >
       {error && (
-        <div className="mb-4">
-          <AlertBanner variant="error" message={error} />
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex-1">
+            <AlertBanner variant="error" message={error} />
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+          >
+            Retry
+          </button>
         </div>
       )}
       {success && (
@@ -271,6 +292,7 @@ export function AdminCatalogPage() {
             </div>
 
             {activeTab === "products" ? (
+              !error && loadedQueryKey === activeQueryKey ? (
               <div className="overflow-x-auto">
                 <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
                   <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -400,6 +422,11 @@ export function AdminCatalogPage() {
                   </div>
                 </div>
               </div>
+              ) : !loading && error ? (
+                <div className="px-5 py-10 text-center text-sm text-slate-500">
+                  Unable to load products for the selected filters. Use Retry above or adjust your search.
+                </div>
+              ) : null
             ) : (
               <div className="space-y-6 p-5">
                 <form
