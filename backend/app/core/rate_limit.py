@@ -19,10 +19,12 @@ import hashlib
 import ipaddress
 import logging
 import math
+import threading
 from uuid import uuid4
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -195,7 +197,13 @@ def cleanup_expired_rate_limit_events(*, batch_size: int = 1000) -> int:
                             (RateLimitEvent.is_in_flight.is_(False))
                             & (RateLimitEvent.expires_at <= now_utc),
                             (RateLimitEvent.scope == "upload_slot")
-                            & (RateLimitEvent.expires_at <= now_utc),
+                            & (RateLimitEvent.expires_at <= now_utc)
+                            & (RateLimitEvent.reservation_id.is_not(None))
+                            & text(
+                                "pg_try_advisory_xact_lock("
+                                "hashtextextended('upload_slot_owner:' || rate_limit_events.reservation_id, 0)"
+                                ")"
+                            ),
                             (RateLimitEvent.scope != "upload_slot")
                             & (RateLimitEvent.is_in_flight.is_(True))
                             & (RateLimitEvent.created_at <= stale_in_flight_cutoff),
@@ -510,13 +518,102 @@ class SlidingWindowRateLimiter:
 class DistributedUploadConcurrencyLimiter:
     """PostgreSQL-backed deployment-wide upload concurrency slot manager.
 
-    Reuses the shared `rate_limit_events` table (`scope='upload_slot'`, `is_in_flight=True`)
-    with lease-based expiration (`expires_at`) so abandoned slots from crashed workers recover
-    automatically without prematurely releasing active uploads.
+    Combines durable `rate_limit_events` rows (`scope='upload_slot'`, `is_in_flight=True`) with
+    per-worker autocommit PostgreSQL session-level advisory locks (`upload_slot_owner:{reservation_id}`)
+    and periodic lease renewal:
+    - Active uploads NEVER lose their capacity reservation while the owning worker is alive, even
+      if the upload runs longer than the initial lease window or background cleanup runs.
+    - The liveness connection uses `AUTOCOMMIT` (no open database transactions, zero snapshot pinning).
+    - If a worker crashes or drops its DB connection, PostgreSQL automatically releases the session
+      advisory lock so expired reservations are safely and non-blockingly reclaimed via
+      `pg_try_advisory_xact_lock`.
+    - `renew()` verifies ownership and extends `expires_at`; lease loss is surfaced to callers so
+      stale owners cannot continue protected work.
+    - `release()` is idempotent and ownership-specific.
     """
 
     SCOPE = "upload_slot"
     BUCKET_KEY = "upload_slot:global"
+    OWNER_LOCK_PREFIX = "upload_slot_owner:"
+
+    def __init__(self) -> None:
+        self._liveness_lock = threading.Lock()
+        self._liveness_conn: Connection | None = None
+        self._active_reservations: dict[str, float] = {}
+
+    def _owner_lock_key(self, reservation_id: str) -> str:
+        return f"{self.OWNER_LOCK_PREFIX}{reservation_id}"
+
+    def _ensure_liveness_conn_locked(self, bind) -> Connection:
+        """Return a live autocommit PostgreSQL connection (caller must hold `_liveness_lock`)."""
+        if self._liveness_conn is not None and not self._liveness_conn.closed:
+            try:
+                self._liveness_conn.execute(text("SELECT 1"))
+                return self._liveness_conn
+            except SQLAlchemyError:
+                self._drop_liveness_conn_locked()
+        raw_conn = bind.connect()
+        self._liveness_conn = raw_conn.execution_options(isolation_level="AUTOCOMMIT")
+        return self._liveness_conn
+
+    def _drop_liveness_conn_locked(self, *, invalidate: bool = True) -> None:
+        conn = self._liveness_conn
+        self._liveness_conn = None
+        if conn is not None:
+            if invalidate:
+                try:
+                    conn.invalidate()
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_liveness_connection(self, *, force: bool = True) -> None:
+        """Close the worker's autocommit liveness connection, releasing all session advisory locks.
+
+        When `force=True` (default), invalidates the underlying DBAPI socket so PostgreSQL
+        immediately drops any session-level advisory locks instead of returning the connection
+        to the SQLAlchemy pool. When `force=False`, closes only if no reservations are active.
+        """
+        with self._liveness_lock:
+            if not force and self._active_reservations:
+                return
+            self._active_reservations.clear()
+            self._drop_liveness_conn_locked(invalidate=True)
+
+    def _acquire_owner_liveness_lock(self, bind, reservation_id: str) -> bool:
+        with self._liveness_lock:
+            conn = self._ensure_liveness_conn_locked(bind)
+            acquired = conn.scalar(
+                text("SELECT pg_try_advisory_lock(hashtextextended(:owner_key, 0))"),
+                {"owner_key": self._owner_lock_key(reservation_id)},
+            )
+            return bool(acquired)
+
+    def _release_owner_liveness_lock(self, reservation_id: str) -> None:
+        with self._liveness_lock:
+            self._active_reservations.pop(reservation_id, None)
+            conn = self._liveness_conn
+            if conn is not None and not conn.closed:
+                try:
+                    conn.execute(
+                        text("SELECT pg_advisory_unlock(hashtextextended(:owner_key, 0))"),
+                        {"owner_key": self._owner_lock_key(reservation_id)},
+                    )
+                except SQLAlchemyError:
+                    self._drop_liveness_conn_locked()
+            if not self._active_reservations:
+                self._drop_liveness_conn_locked()
+
+    def get_lease_seconds(self, reservation_id: str) -> float:
+        with self._liveness_lock:
+            if reservation_id in self._active_reservations:
+                return self._active_reservations[reservation_id]
+        settings = get_settings()
+        read_timeout = float(getattr(settings, "UPLOAD_READ_TIMEOUT_SECONDS", 30.0))
+        return max(read_timeout + 60.0, 120.0)
 
     def acquire(
         self,
@@ -534,16 +631,30 @@ class DistributedUploadConcurrencyLimiter:
             read_timeout = float(getattr(settings, "UPLOAD_READ_TIMEOUT_SECONDS", 30.0))
             lease_seconds = max(read_timeout + 60.0, 120.0)
 
+        reservation_id = uuid4().hex
+        owner_locked = False
         try:
             with _rate_limit_session() as db:
+                bind = db.get_bind()
+                owner_locked = self._acquire_owner_liveness_lock(bind, reservation_id)
+                if not owner_locked:
+                    return False, None
+
                 _acquire_advisory_locks(db, self.SCOPE, [self.BUCKET_KEY])
                 now_utc = datetime.now(timezone.utc)
-                # Purge ONLY expired/abandoned upload slots (never active slots before expires_at)
+                # Reclaim ONLY expired reservations whose owning worker is no longer alive
+                # (non-blocking pg_try_advisory_xact_lock returns False for any live owner).
                 db.execute(
                     delete(RateLimitEvent).where(
                         RateLimitEvent.scope == self.SCOPE,
                         RateLimitEvent.bucket_key == self.BUCKET_KEY,
                         RateLimitEvent.expires_at <= now_utc,
+                        RateLimitEvent.reservation_id.is_not(None),
+                        text(
+                            "pg_try_advisory_xact_lock("
+                            "hashtextextended('upload_slot_owner:' || rate_limit_events.reservation_id, 0)"
+                            ")"
+                        ),
                     )
                 )
                 active_count = int(
@@ -557,9 +668,10 @@ class DistributedUploadConcurrencyLimiter:
                 )
                 if active_count >= limit:
                     db.commit()
+                    self._release_owner_liveness_lock(reservation_id)
+                    owner_locked = False
                     return False, None
 
-                reservation_id = uuid4().hex
                 db.add(
                     RateLimitEvent(
                         scope=self.SCOPE,
@@ -571,10 +683,70 @@ class DistributedUploadConcurrencyLimiter:
                     )
                 )
                 db.commit()
+                with self._liveness_lock:
+                    self._active_reservations[reservation_id] = float(lease_seconds)
                 return True, reservation_id
         except SQLAlchemyError as exc:
+            if owner_locked:
+                self._release_owner_liveness_lock(reservation_id)
             _handle_store_failure("acquire_upload_slot", self.SCOPE, exc)
             return True, f"failopen-{uuid4().hex}"
+
+    def renew(
+        self,
+        reservation_id: str | None,
+        *,
+        lease_seconds: float | None = None,
+    ) -> bool:
+        """Verify ownership liveness and extend `expires_at` for an active reservation.
+
+        Returns True if the reservation is still owned and renewed, False if the lease was lost.
+        """
+        if not reservation_id:
+            return False
+        if reservation_id.startswith("failopen-"):
+            return True
+
+        with self._liveness_lock:
+            if reservation_id not in self._active_reservations:
+                return False
+            effective_lease = (
+                float(lease_seconds)
+                if lease_seconds is not None
+                else self._active_reservations[reservation_id]
+            )
+            conn = self._liveness_conn
+            if conn is None or conn.closed:
+                return False
+            try:
+                conn.execute(text("SELECT 1"))
+            except SQLAlchemyError:
+                self._drop_liveness_conn_locked()
+                return False
+
+        try:
+            with _rate_limit_session() as db:
+                now_utc = datetime.now(timezone.utc)
+                result = db.execute(
+                    update(RateLimitEvent)
+                    .where(
+                        RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.bucket_key == self.BUCKET_KEY,
+                        RateLimitEvent.reservation_id == reservation_id,
+                    )
+                    .values(expires_at=now_utc + timedelta(seconds=effective_lease))
+                )
+                db.commit()
+                return int(result.rowcount or 0) == 1
+        except SQLAlchemyError as exc:
+            log_structured_event(
+                rate_limit_logger,
+                logging.WARNING,
+                "upload_slot_renew_failed",
+                scope=self.SCOPE,
+                error_type=type(exc).__name__,
+            )
+            return False
 
     def release(self, reservation_id: str | None) -> None:
         if not reservation_id or reservation_id.startswith("failopen-"):
@@ -596,6 +768,8 @@ class DistributedUploadConcurrencyLimiter:
                 scope=self.SCOPE,
                 error_type=type(exc).__name__,
             )
+        finally:
+            self._release_owner_liveness_lock(reservation_id)
 
 
 login_rate_limiter = LoginRateLimiter()
@@ -606,6 +780,7 @@ upload_concurrency_limiter = DistributedUploadConcurrencyLimiter()
 
 def reset_all_rate_limiters() -> None:
     """Clear all shared rate-limit rows (used exclusively by automated test fixtures)."""
+    upload_concurrency_limiter.close_liveness_connection()
     try:
         with _rate_limit_session() as db:
             db.execute(delete(RateLimitEvent))

@@ -57,12 +57,23 @@ export function AdminDashboardPage() {
     error: null,
   });
 
-  const buyersRequestIdRef = useRef(0);
-  const suppliersRequestIdRef = useRef(0);
+  const searchQueryRef = useRef("");
+  const buyersRequestRef = useRef<{ id: number; query: string | null; page: number }>({
+    id: 0,
+    query: null,
+    page: 1,
+  });
+  const suppliersRequestRef = useRef<{ id: number; query: string | null; page: number }>({
+    id: 0,
+    query: null,
+    page: 1,
+  });
 
   const fetchBuyersPage = useCallback(async (page: number, search: string) => {
-    const requestId = ++buyersRequestIdRef.current;
     const normalized = search.trim();
+    const requestId = ++buyersRequestRef.current.id;
+    buyersRequestRef.current.query = normalized;
+    buyersRequestRef.current.page = page;
     const offset = (page - 1) * DIRECTORY_PAGE_SIZE;
     setBuyersState((prev) => ({
       ...prev,
@@ -76,9 +87,13 @@ export function AdminDashboardPage() {
         limit: DIRECTORY_PAGE_SIZE,
         offset,
       });
-      if (buyersRequestIdRef.current !== requestId) {
+      if (
+        buyersRequestRef.current.id !== requestId ||
+        searchQueryRef.current !== normalized
+      ) {
         return;
       }
+      buyersRequestRef.current.query = null;
       setBuyersState({
         items: res.items,
         total: res.total,
@@ -88,9 +103,13 @@ export function AdminDashboardPage() {
         error: null,
       });
     } catch (err) {
-      if (buyersRequestIdRef.current !== requestId) {
+      if (
+        buyersRequestRef.current.id !== requestId ||
+        searchQueryRef.current !== normalized
+      ) {
         return;
       }
+      buyersRequestRef.current.query = null;
       setBuyersState((prev) => ({
         ...prev,
         page,
@@ -104,8 +123,10 @@ export function AdminDashboardPage() {
   }, []);
 
   const fetchSuppliersPage = useCallback(async (page: number, search: string) => {
-    const requestId = ++suppliersRequestIdRef.current;
     const normalized = search.trim();
+    const requestId = ++suppliersRequestRef.current.id;
+    suppliersRequestRef.current.query = normalized;
+    suppliersRequestRef.current.page = page;
     const offset = (page - 1) * DIRECTORY_PAGE_SIZE;
     setSuppliersState((prev) => ({
       ...prev,
@@ -119,9 +140,13 @@ export function AdminDashboardPage() {
         limit: DIRECTORY_PAGE_SIZE,
         offset,
       });
-      if (suppliersRequestIdRef.current !== requestId) {
+      if (
+        suppliersRequestRef.current.id !== requestId ||
+        searchQueryRef.current !== normalized
+      ) {
         return;
       }
+      suppliersRequestRef.current.query = null;
       setSuppliersState({
         items: res.items,
         total: res.total,
@@ -131,9 +156,13 @@ export function AdminDashboardPage() {
         error: null,
       });
     } catch (err) {
-      if (suppliersRequestIdRef.current !== requestId) {
+      if (
+        suppliersRequestRef.current.id !== requestId ||
+        searchQueryRef.current !== normalized
+      ) {
         return;
       }
+      suppliersRequestRef.current.query = null;
       setSuppliersState((prev) => ({
         ...prev,
         page,
@@ -188,11 +217,22 @@ export function AdminDashboardPage() {
   }, []);
 
   const handleSearchChange = (nextQuery: string) => {
+    const normalized = nextQuery.trim();
+    searchQueryRef.current = normalized;
     setSearchQuery(nextQuery);
+    // Invalidate pending requests across ALL tabs (including inactive tabs) so delayed
+    // responses from prior queries can never overwrite the current search state.
+    buyersRequestRef.current.id += 1;
+    buyersRequestRef.current.query = null;
+    suppliersRequestRef.current.id += 1;
+    suppliersRequestRef.current.query = null;
+
     if (!data) return;
     if (activeTab === "buyers") {
+      setSuppliersState((prev) => (prev.loading ? { ...prev, loading: false } : prev));
       void fetchBuyersPage(1, nextQuery);
     } else {
+      setBuyersState((prev) => (prev.loading ? { ...prev, loading: false } : prev));
       void fetchSuppliersPage(1, nextQuery);
     }
   };
@@ -200,13 +240,23 @@ export function AdminDashboardPage() {
   const handleTabChange = (nextTab: "buyers" | "suppliers") => {
     setActiveTab(nextTab);
     if (!data) return;
-    const trimmed = searchQuery.trim();
+    const trimmed = searchQueryRef.current;
     if (nextTab === "buyers") {
-      if (buyersState.loadedSearch !== trimmed) {
+      const pendingQuery = buyersRequestRef.current.query;
+      const needsRefresh =
+        buyersState.loadedSearch !== trimmed ||
+        (pendingQuery !== null && pendingQuery !== trimmed) ||
+        buyersState.error !== null;
+      if (needsRefresh) {
         void fetchBuyersPage(1, trimmed);
       }
     } else {
-      if (suppliersState.loadedSearch !== trimmed) {
+      const pendingQuery = suppliersRequestRef.current.query;
+      const needsRefresh =
+        suppliersState.loadedSearch !== trimmed ||
+        (pendingQuery !== null && pendingQuery !== trimmed) ||
+        suppliersState.error !== null;
+      if (needsRefresh) {
         void fetchSuppliersPage(1, trimmed);
       }
     }

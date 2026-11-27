@@ -228,7 +228,8 @@ def test_r3_distributed_upload_concurrency_slots_recover_abandoned_and_fail_clos
     ok3, _ = worker_b.acquire(max_concurrent=1, lease_seconds=60.0)
     assert ok3 is False
 
-    # Simulate an abandoned/expired slot (worker crash) -> worker B automatically recovers it
+    # Simulate an abandoned/expired slot (worker crash drops liveness connection) -> worker B recovers it
+    worker_a.close_liveness_connection()
     row = db_session.scalar(select(RateLimitEvent).where(RateLimitEvent.reservation_id == slot1))
     assert row is not None
     row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)

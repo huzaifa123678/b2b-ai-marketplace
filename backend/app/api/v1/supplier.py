@@ -279,6 +279,8 @@ async def upload_product_image(
         # Verify ownership in an independent short-lived worker DB session (closed before I/O)
         await marketplace_service.precheck_supplier_product_upload_access(user_id, product_id)
 
+        # parse_bounded_image_upload establishes one unified monotonic deadline and attaches it
+        # onto the returned UploadFile so validate_and_reencode_product_image shares the budget.
         upload = await parse_bounded_image_upload(request)
         try:
             return await marketplace_service.upload_supplier_product_image(

@@ -138,7 +138,10 @@ def decode_access_token(token: str) -> dict[str, Any]:
         decode_kwargs["issuer"] = expected_iss
         decode_kwargs["audience"] = expected_aud
 
-    payload = jwt.decode(token, settings.JWT_SECRET_KEY, **decode_kwargs)
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, **decode_kwargs)
+    except (OverflowError, ValueError) as exc:
+        raise InvalidTokenError("Invalid or non-finite numeric JWT claim") from exc
 
     # Even during legacy rollover, any present iss/aud claim MUST strictly match.
     if allow_legacy:

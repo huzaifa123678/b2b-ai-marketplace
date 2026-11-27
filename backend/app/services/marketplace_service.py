@@ -1,19 +1,26 @@
 """Stage 2 marketplace business logic: categories, products, bulk pricing, inventory, images."""
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from enum import Enum
+import logging
 import math
 import re
-from uuid import UUID
+import threading
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
+from app.core.logging_config import log_structured_event
 from app.core.uploads import (
     delete_stored_image,
+    get_current_upload_lease_lost_event,
+    get_upload_dir,
     validate_and_reencode_product_image,
     write_validated_image_bytes,
 )
@@ -58,6 +65,16 @@ from app.schemas.marketplace import (
 MAX_IMAGES_PER_PRODUCT = 6
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 TWO_PLACES = Decimal("0.01")
+ORPHAN_RECONCILE_LOCK_KEY = "upload:orphan_reconcile"
+marketplace_logger = logging.getLogger("app.security")
+
+
+class TransactionOutcome(str, Enum):
+    """Explicit three-state transaction outcome model for database + file consistency."""
+
+    DEFINITELY_ROLLED_BACK = "definitely_rolled_back"
+    DEFINITELY_COMMITTED = "definitely_committed"
+    UNKNOWN_OR_UNSETTLED = "unknown_or_unsettled"
 
 
 def _quantize_pkr(amount: Decimal) -> Decimal:
@@ -299,7 +316,10 @@ def _get_owned_product_or_error(
         return product
 
     product = db.scalar(
-        select(Product).options(*_product_eager_options()).where(Product.id == product_id)
+        select(Product)
+        .options(*_product_eager_options())
+        .where(Product.id == product_id)
+        .execution_options(populate_existing=True)
     )
     if product is None:
         raise HTTPException(
@@ -936,18 +956,168 @@ def get_supplier_inventory_dashboard(
     )
 
 
-def _image_row_exists_in_fresh_session(image_id: UUID) -> bool | None:
-    """Probe whether an ambiguously committed ProductImage row exists in PostgreSQL.
+def _assert_upload_token_valid_under_lock(
+    worker_session: Session,
+    *,
+    token_jti: str | None,
+    token_exp: float | None,
+) -> None:
+    """Validate token expiry and revocation at the lock-protected authorization decision point."""
+    if token_exp is not None and datetime.now(timezone.utc).timestamp() >= float(token_exp):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired. Please log in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if token_jti:
+        revoked = worker_session.scalar(
+            select(RevokedToken.id).where(RevokedToken.jti == token_jti)
+        )
+        if revoked is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has been revoked. Please log in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
-    Returns True if confirmed committed, False if confirmed absent, or None if the probe fails.
+
+def reconcile_orphaned_upload_files(
+    *,
+    min_age_seconds: int | None = None,
+    batch_size: int = 100,
+    clock_skew_margin_seconds: float = 5.0,
+) -> int:
+    """Safe, bounded, idempotent, multi-worker-safe orphan upload file reconciliation.
+
+    Safety invariants:
+    1. Serialized across workers via non-blocking `pg_try_advisory_xact_lock`.
+    2. Never deletes files younger than `min_age_seconds`.
+    3. Queries `pg_stat_activity` for the oldest open/unsettled transaction in the current database
+       and refuses to delete any file whose mtime is at or after `(oldest_xact_start - clock_skew_margin)`,
+       so files belonging to active or unsettled transactions can NEVER be deleted.
+    4. Queries `product_images` for durable references and deletes ONLY unreferenced files.
+    5. Fails closed (deletes nothing, returns 0) if PostgreSQL or `pg_stat_activity` is unavailable.
     """
-    probe_session = get_worker_session_factory()()
+    if batch_size < 1:
+        return 0
+
+    settings = get_settings()
+    effective_min_age = (
+        int(min_age_seconds)
+        if min_age_seconds is not None
+        else int(getattr(settings, "UPLOAD_ORPHAN_RECONCILE_MIN_AGE_SECONDS", 900))
+    )
+    upload_dir = get_upload_dir()
+
+    worker_session: Session | None = None
     try:
-        return probe_session.scalar(select(ProductImage.id).where(ProductImage.id == image_id)) is not None
-    except Exception:
-        return None
+        worker_session = get_worker_session_factory()()
+        acquired = worker_session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))"),
+            {"k": ORPHAN_RECONCILE_LOCK_KEY},
+        )
+        if not acquired:
+            worker_session.rollback()
+            return 0
+
+        # Query PostgreSQL server time and oldest active/unsettled transaction start time.
+        db_now = worker_session.scalar(text("SELECT now()"))
+        if db_now is None:
+            worker_session.rollback()
+            return 0
+        if db_now.tzinfo is None:
+            db_now = db_now.replace(tzinfo=timezone.utc)
+
+        oldest_active_xact = worker_session.scalar(
+            text(
+                "SELECT MIN(xact_start) FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() "
+                "AND xact_start IS NOT NULL"
+            )
+        )
+        if oldest_active_xact is not None and oldest_active_xact.tzinfo is None:
+            oldest_active_xact = oldest_active_xact.replace(tzinfo=timezone.utc)
+
+        age_cutoff = min(
+            datetime.now(timezone.utc),
+            db_now,
+        ) - timedelta(seconds=effective_min_age)
+        xact_cutoff = (
+            oldest_active_xact - timedelta(seconds=clock_skew_margin_seconds)
+            if oldest_active_xact is not None
+            else None
+        )
+
+        candidates: list[tuple[str, Path]] = []
+        try:
+            entries = sorted(upload_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            worker_session.rollback()
+            return 0
+
+        for entry in entries:
+            if len(candidates) >= batch_size:
+                break
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                resolved = entry.resolve()
+                if resolved.parent != upload_dir:
+                    continue
+                stat_result = resolved.stat()
+            except OSError:
+                continue
+
+            file_mtime = datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc)
+            if file_mtime > age_cutoff:
+                continue
+            if xact_cutoff is not None and file_mtime >= xact_cutoff:
+                # An active or unsettled transaction started before/around this file's creation.
+                continue
+            candidates.append((entry.name, resolved))
+
+        if not candidates:
+            worker_session.commit()
+            return 0
+
+        candidate_names = [name for name, _ in candidates]
+        referenced = set(
+            worker_session.scalars(
+                select(ProductImage.storage_filename).where(
+                    ProductImage.storage_filename.in_(candidate_names)
+                )
+            ).all()
+        )
+
+        deleted_count = 0
+        for name, resolved_path in candidates:
+            if name in referenced:
+                continue
+            try:
+                resolved_path.unlink(missing_ok=True)
+                deleted_count += 1
+            except OSError:
+                continue
+
+        worker_session.commit()
+        return deleted_count
+    except Exception as exc:
+        if worker_session is not None:
+            try:
+                worker_session.rollback()
+            except Exception:
+                pass
+        log_structured_event(
+            marketplace_logger,
+            logging.WARNING,
+            "upload_orphan_reconcile_failed",
+            error_type=type(exc).__name__,
+        )
+        return 0
     finally:
-        probe_session.close()
+        if worker_session is not None:
+            worker_session.close()
 
 
 def _persist_supplier_product_image_sync(
@@ -960,6 +1130,7 @@ def _persist_supplier_product_image_sync(
     original_name: str,
     content_type: str,
     safe_ext: str,
+    lease_lost_event: threading.Event | None = None,
 ) -> ProductImageResponse:
     """Open an independent worker DB session, revalidate token/user/role/ownership under lock, and commit atomically.
 
@@ -968,18 +1139,24 @@ def _persist_supplier_product_image_sync(
       2. `User` (`FOR SHARE OF users`)
       3. `Product` (`FOR UPDATE`, owner-scoped)
 
-    Pre-commit failures clean up uncommitted disk writes; once COMMIT succeeds (or if commit outcome
-    is ambiguous and cannot be proven uncommitted), the stored file is NEVER deleted.
-    """
-    from datetime import datetime, timezone
-    from uuid import uuid4
-    from sqlalchemy import text
+    Persistence authorization decision point:
+      Strictly AFTER acquiring ALL blocking locks (Levels 1, 2, and 3), revalidates token expiry,
+      token revocation, account activity, supplier role, product ownership, and active capacity lease
+      before writing any file or inserting a `ProductImage` row.
 
+    Three-state transaction outcome model:
+      - `DEFINITELY_ROLLED_BACK`: Failure occurred before `commit()` was sent, OR PostgreSQL
+        explicitly rejected the transaction (e.g., `IntegrityError`). Safe to delete staged file.
+      - `DEFINITELY_COMMITTED`: `commit()` returned cleanly. NEVER delete file even if post-commit
+        refresh/serialization fails.
+      - `UNKNOWN_OR_UNSETTLED`: `commit()` raised an ambiguous error (e.g., `OperationalError` /
+        connection loss). NEVER treat an absent row observed by another transaction as proof of
+        rollback; preserve the file for safe, bounded orphan reconciliation.
+    """
     worker_session = get_worker_session_factory()()
     storage_filename: str | None = None
     image_id = uuid4()
-    committed = False
-    commit_attempted = False
+    outcome = TransactionOutcome.DEFINITELY_ROLLED_BACK
     image_row: ProductImage | None = None
 
     try:
@@ -1014,27 +1191,40 @@ def _persist_supplier_product_image_sync(
                 detail="Insufficient permissions to access this resource.",
             )
 
-        # Linearization-point revalidation of token expiration and revocation under lock
-        if token_exp is not None and datetime.now(timezone.utc).timestamp() >= float(token_exp):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token has expired. Please log in again.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        if token_jti:
-            revoked = worker_session.scalar(
-                select(RevokedToken.id).where(RevokedToken.jti == token_jti)
-            )
-            if revoked is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Token has been revoked. Please log in again.",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
+        # Fast-fail token check before contending for the Product row lock
+        _assert_upload_token_valid_under_lock(
+            worker_session,
+            token_jti=token_jti,
+            token_exp=token_exp,
+        )
 
         # Level 3: Owner-scoped Product FOR UPDATE lock
         supplier = _get_supplier_profile_or_404(worker_session, user)
         product = _get_owned_product_or_error(worker_session, product_id, supplier, for_update=True)
+
+        # Persistence authorization decision point — strictly AFTER all blocking locks (1, 2, 3):
+        if lease_lost_event is not None and lease_lost_event.is_set():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Image upload capacity reservation was lost before persistence. Please retry.",
+                headers={"Retry-After": "5"},
+            )
+        if not user.is_active or user.role_name != RoleName.SUPPLIER.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions to access this resource.",
+            )
+        if product.supplier_id != supplier.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not authorized to access or modify another supplier's product.",
+            )
+        _assert_upload_token_valid_under_lock(
+            worker_session,
+            token_jti=token_jti,
+            token_exp=token_exp,
+        )
+
         existing_images = list(
             worker_session.scalars(
                 select(ProductImage)
@@ -1063,28 +1253,37 @@ def _persist_supplier_product_image_sync(
             sort_order=next_order,
         )
         worker_session.add(image_row)
-        commit_attempted = True
+        outcome = TransactionOutcome.UNKNOWN_OR_UNSETTLED
         worker_session.commit()
-        committed = True
+        outcome = TransactionOutcome.DEFINITELY_COMMITTED
     except Exception as exc:
-        if not committed:
+        if outcome is TransactionOutcome.UNKNOWN_OR_UNSETTLED and isinstance(exc, IntegrityError):
+            # PostgreSQL explicitly rejected the transaction due to a constraint violation.
+            outcome = TransactionOutcome.DEFINITELY_ROLLED_BACK
+
+        if outcome is not TransactionOutcome.DEFINITELY_COMMITTED:
             try:
                 worker_session.rollback()
             except Exception:
                 pass
             if storage_filename is not None:
-                if not commit_attempted or isinstance(exc, IntegrityError):
-                    # Definitively uncommitted: safe to clean up staged file
+                if outcome is TransactionOutcome.DEFINITELY_ROLLED_BACK:
                     delete_stored_image(storage_filename)
                 else:
-                    # Ambiguous commit failure (e.g., disconnect during COMMIT): only delete if
-                    # a fresh DB probe confirms the row was NOT committed.
-                    if _image_row_exists_in_fresh_session(image_id) is False:
-                        delete_stored_image(storage_filename)
+                    # Outcome is UNKNOWN_OR_UNSETTLED: preserve the backing file on disk so an
+                    # unsettled or delayed commit can NEVER lose its stored image.
+                    log_structured_event(
+                        marketplace_logger,
+                        logging.WARNING,
+                        "upload_commit_outcome_unknown",
+                        image_id=str(image_id),
+                        storage_filename=storage_filename,
+                        error_type=type(exc).__name__,
+                    )
         worker_session.close()
         raise
 
-    # Post-commit response construction: COMMIT is already durable; NEVER delete storage_filename here.
+    # Post-commit response construction: outcome is DEFINITELY_COMMITTED; NEVER delete storage_filename.
     try:
         assert image_row is not None
         worker_session.refresh(image_row)
@@ -1142,6 +1341,7 @@ async def upload_supplier_product_image(
     reencoded_bytes, original_name, content_type, safe_ext = (
         await validate_and_reencode_product_image(upload)
     )
+    lease_lost_event = get_current_upload_lease_lost_event()
 
     return await run_in_threadpool(
         _persist_supplier_product_image_sync,
@@ -1153,6 +1353,7 @@ async def upload_supplier_product_image(
         original_name=original_name,
         content_type=content_type,
         safe_ext=safe_ext,
+        lease_lost_event=lease_lost_event,
     )
 
 

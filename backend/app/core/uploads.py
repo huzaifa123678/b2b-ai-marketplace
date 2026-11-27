@@ -2,11 +2,14 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from io import BytesIO
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from uuid import uuid4
 import warnings
 
@@ -53,6 +56,35 @@ _BOUNDARY_RE = re.compile(r'(?:^|;)\s*boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNO
 # Per-event-loop bounded upload concurrency semaphore keyed by (loop_id, max_concurrent)
 _concurrency_semaphores: dict[tuple[int, int], asyncio.Semaphore] = {}
 
+# Per-request lease-loss signal for active uploads inside `upload_concurrency_slot()`
+_current_upload_lease_lost: ContextVar[threading.Event | None] = ContextVar(
+    "_current_upload_lease_lost",
+    default=None,
+)
+
+
+def get_current_upload_lease_lost_event() -> threading.Event | None:
+    """Return the active upload's lease-loss event, if executing inside `upload_concurrency_slot()`."""
+    return _current_upload_lease_lost.get()
+
+
+def assert_upload_lease_active() -> None:
+    """Abort protected upload work if the distributed capacity lease was lost."""
+    lease_lost = _current_upload_lease_lost.get()
+    if lease_lost is not None and lease_lost.is_set():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Image upload capacity reservation was lost before completion. Please retry.",
+            headers={"Retry-After": "5"},
+        )
+
+
+def _safe_release_slot(slot_id: str) -> None:
+    try:
+        upload_concurrency_limiter.release(slot_id)
+    except Exception:
+        pass
+
 
 def _get_upload_semaphore() -> asyncio.Semaphore:
     limit = get_settings().UPLOAD_MAX_CONCURRENT_REQUESTS
@@ -69,7 +101,15 @@ def _get_upload_semaphore() -> asyncio.Semaphore:
 
 @asynccontextmanager
 async def upload_concurrency_slot() -> AsyncGenerator[None, None]:
-    """Bound concurrent upload streaming + decoding both per-worker AND deployment-wide (PostgreSQL)."""
+    """Bound concurrent upload streaming + decoding both per-worker AND deployment-wide (PostgreSQL).
+
+    Guarantees:
+    - Local per-worker semaphore is ALWAYS released, even on cancellation or DB errors during release.
+    - Cancellation while `upload_concurrency_limiter.acquire()` is running in a worker thread
+      deterministically reconciles and releases any late successful reservation.
+    - Background lease renewal extends active reservations and signals `lease_lost` if the lease
+      cannot be maintained so stale owners cannot continue protected work.
+    """
     sem = _get_upload_semaphore()
     try:
         await asyncio.wait_for(sem.acquire(), timeout=0.05)
@@ -80,19 +120,99 @@ async def upload_concurrency_slot() -> AsyncGenerator[None, None]:
             headers={"Retry-After": "5"},
         ) from exc
 
-    global_slot_id: str | None = None
+    # Local semaphore is held; outer try/finally guarantees unconditional release.
     try:
-        acquired, global_slot_id = await run_in_threadpool(upload_concurrency_limiter.acquire)
-        if not acquired:
+        cancel_lock = threading.Lock()
+        cancelled_before_handoff = False
+
+        def _acquire_with_cancel_reconciliation() -> tuple[bool, str | None]:
+            acquired, slot_id = upload_concurrency_limiter.acquire()
+            if not acquired or slot_id is None:
+                return False, None
+            with cancel_lock:
+                if cancelled_before_handoff:
+                    _safe_release_slot(slot_id)
+                    return False, None
+                return True, slot_id
+
+        acquire_task = asyncio.ensure_future(run_in_threadpool(_acquire_with_cancel_reconciliation))
+        try:
+            acquired, global_slot_id = await acquire_task
+        except BaseException:
+            with cancel_lock:
+                cancelled_before_handoff = True
+
+            def _reconcile_late_acquire(fut: asyncio.Future[tuple[bool, str | None]]) -> None:
+                if fut.cancelled():
+                    return
+                try:
+                    if fut.exception() is not None:
+                        return
+                    res_acquired, res_slot_id = fut.result()
+                except BaseException:
+                    return
+                if res_acquired and res_slot_id is not None:
+                    threading.Thread(
+                        target=_safe_release_slot,
+                        args=(res_slot_id,),
+                        daemon=True,
+                    ).start()
+
+            acquire_task.add_done_callback(_reconcile_late_acquire)
+            raise
+
+        if not acquired or global_slot_id is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Image upload service is currently busy. Please retry shortly.",
                 headers={"Retry-After": "5"},
             )
-        yield
+
+        lease_lost_event = threading.Event()
+        lease_token = _current_upload_lease_lost.set(lease_lost_event)
+        lease_seconds = upload_concurrency_limiter.get_lease_seconds(global_slot_id)
+        renew_interval = max(min(lease_seconds / 3.0, 30.0), 0.05)
+
+        async def _renew_loop(slot_id: str) -> None:
+            while True:
+                await asyncio.sleep(renew_interval)
+                try:
+                    ok = await run_in_threadpool(upload_concurrency_limiter.renew, slot_id)
+                except Exception:
+                    ok = False
+                if not ok:
+                    lease_lost_event.set()
+                    return
+
+        renew_task = asyncio.create_task(_renew_loop(global_slot_id))
+        try:
+            yield
+        finally:
+            _current_upload_lease_lost.reset(lease_token)
+            renew_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await renew_task
+
+            release_started = threading.Event()
+
+            def _run_release(slot_id: str) -> None:
+                release_started.set()
+                upload_concurrency_limiter.release(slot_id)
+
+            try:
+                await run_in_threadpool(_run_release, global_slot_id)
+            except asyncio.CancelledError:
+                if not release_started.is_set():
+                    threading.Thread(
+                        target=_safe_release_slot,
+                        args=(global_slot_id,),
+                        daemon=True,
+                    ).start()
+                raise
+            except Exception:
+                # Never let a distributed release failure mask the upload outcome or skip sem.release().
+                pass
     finally:
-        if global_slot_id is not None:
-            await run_in_threadpool(upload_concurrency_limiter.release, global_slot_id)
         sem.release()
 
 
@@ -124,29 +244,90 @@ def _extract_multipart_boundary(content_type: str) -> bytes | None:
 
 
 class _StrictCompletionMultiPartParser(MultiPartParser):
-    """Starlette MultiPartParser subclass that records whether python-multipart parsed the RFC 7578 closing boundary."""
+    """Starlette MultiPartParser subclass that:
+    1. Records whether python-multipart parsed the RFC 7578 closing boundary (`on_end`).
+    2. Immediately tracks every allocated UploadFile and SpooledTemporaryFile so partially parsed
+       or unfinished file parts are always closed on error, truncation, timeout, disconnect, or
+       cancellation (never relying solely on a completed FormData return value).
+    """
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.reached_end = False
+        self._tracked_uploads: list[UploadFile] = []
+
+    def on_headers_finished(self) -> None:
+        super().on_headers_finished()
+        if self._current_part.file is not None:
+            self._tracked_uploads.append(self._current_part.file)
 
     def on_end(self) -> None:
         self.reached_end = True
         super().on_end()
 
+    def close_tracked_files_sync(self, *, except_upload: UploadFile | None = None) -> None:
+        """Synchronously close every tracked spool/UploadFile except `except_upload`."""
+        except_file = except_upload.file if except_upload is not None else None
+        for upload in self._tracked_uploads:
+            if upload is except_upload:
+                continue
+            try:
+                if not upload.file.closed:
+                    upload.file.close()
+            except Exception:
+                pass
+        for spool in getattr(self, "_files_to_close_on_error", []):
+            if spool is except_file:
+                continue
+            try:
+                if not spool.closed:
+                    spool.close()
+            except Exception:
+                pass
 
-async def parse_bounded_image_upload(request: Request) -> UploadFile:
+    async def close_tracked_files(self, *, except_upload: UploadFile | None = None) -> None:
+        """Close every tracked UploadFile and SpooledTemporaryFile except `except_upload`."""
+        except_file = except_upload.file if except_upload is not None else None
+        try:
+            for upload in self._tracked_uploads:
+                if upload is except_upload:
+                    continue
+                try:
+                    await upload.close()
+                except BaseException:
+                    try:
+                        if not upload.file.closed:
+                            upload.file.close()
+                    except Exception:
+                        pass
+                    raise
+        finally:
+            for spool in getattr(self, "_files_to_close_on_error", []):
+                if spool is except_file:
+                    continue
+                try:
+                    if not spool.closed:
+                        spool.close()
+                except Exception:
+                    pass
+
+
+async def parse_bounded_image_upload(
+    request: Request,
+    *,
+    deadline: float | None = None,
+) -> UploadFile:
     """Single-pass bounded multipart parser with Content-Length check, streamed byte cap,
-    coroutine-scoped read deadline (`UPLOAD_READ_TIMEOUT_SECONDS`), and parser `on_end` verification.
-
-    Avoids buffering a duplicate full-body copy in memory, converts application read timeouts
-    into HTTP 408 without leaking CancelledError, preserves genuine external cancellation,
-    and guarantees temp-file cleanup on every failure path.
+    unified monotonic read deadline (`UPLOAD_READ_TIMEOUT_SECONDS`), parser `on_end` verification,
+    and guaranteed temporary file closure on every exit path.
     """
     settings = get_settings()
     max_image_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
     max_multipart_bytes = max_image_bytes + MULTIPART_OVERHEAD_BYTES
     read_timeout_seconds = settings.UPLOAD_READ_TIMEOUT_SECONDS
+    effective_deadline = (
+        deadline if deadline is not None else (time.monotonic() + read_timeout_seconds)
+    )
 
     content_type = (request.headers.get("content-type") or "").strip()
     if not content_type.lower().startswith("multipart/form-data"):
@@ -211,56 +392,76 @@ async def parse_bounded_image_upload(request: Request) -> UploadFile:
         max_part_size=max_image_bytes + (64 * 1024),
     )
 
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail="Image upload timed out before completing.",
+        )
+
     form = None
     try:
-        # Apply timeout at the coroutine level around the complete multipart parsing & spooling
-        # operation (never inside an async generator) so expiry always converts to TimeoutError -> 408
-        # while genuine external task cancellation propagates cleanly as CancelledError.
-        async with asyncio.timeout(read_timeout_seconds):
+        # Apply remaining unified deadline around multipart parsing & spooling so expiry converts
+        # to TimeoutError -> HTTP 408 while genuine external cancellation propagates cleanly.
+        async with asyncio.timeout(remaining):
             form = await parser.parse()
     except TimeoutError as exc:
+        parser.close_tracked_files_sync()
         raise HTTPException(
             status_code=status.HTTP_408_REQUEST_TIMEOUT,
             detail="Image upload timed out before completing.",
         ) from exc
     except HTTPException:
+        parser.close_tracked_files_sync()
         raise
     except MultiPartException as exc:
+        parser.close_tracked_files_sync()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Malformed or excessive multipart upload payload.",
         ) from exc
+    except BaseException:
+        parser.close_tracked_files_sync()
+        raise
 
-    async def _close_all_form_uploads(except_item: UploadFile | None = None) -> None:
-        if form is None:
-            return
-        for _key, value in form.multi_items():
-            if value is not except_item and isinstance(value, UploadFile):
-                await value.close()
+    async def _close_all_uploads(except_item: UploadFile | None = None) -> None:
+        try:
+            if form is not None:
+                for _key, value in form.multi_items():
+                    if value is not except_item and isinstance(value, UploadFile):
+                        await value.close()
+            await parser.close_tracked_files(except_upload=except_item)
+        except BaseException:
+            parser.close_tracked_files_sync(except_upload=except_item)
+            raise
 
     if total_received == 0:
-        await _close_all_form_uploads()
+        await _close_all_uploads()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded image file is empty.",
         )
 
     if not parser.reached_end:
-        await _close_all_form_uploads()
+        await _close_all_uploads()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Malformed or incomplete multipart upload payload (missing final boundary).",
         )
 
     upload_item = form.get("file")
-    await _close_all_form_uploads(except_item=upload_item if isinstance(upload_item, UploadFile) else None)
+    keep_item = upload_item if isinstance(upload_item, UploadFile) else None
+    await _close_all_uploads(except_item=keep_item)
 
-    if not isinstance(upload_item, UploadFile):
+    if keep_item is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="A multipart 'file' field containing an image is required.",
         )
-    return upload_item
+
+    # Carry the unified monotonic read deadline onto the UploadFile so spool reading shares it.
+    setattr(keep_item, "_upload_read_deadline", effective_deadline)
+    return keep_item
 
 
 def _decode_and_reencode_image_bytes(
@@ -365,8 +566,15 @@ def _decode_and_reencode_image_bytes(
 
 async def validate_and_reencode_product_image(
     upload: UploadFile,
+    *,
+    deadline: float | None = None,
 ) -> tuple[bytes, str, str, str]:
-    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode."""
+    """Validate MIME, byte size, pixel dimensions, frame count, and fully decode + re-encode.
+
+    Shares the unified absolute monotonic deadline established during multipart parsing when
+    provided via `deadline` or carried on `upload._upload_read_deadline`.
+    """
+    assert_upload_lease_active()
     settings = get_settings()
     max_bytes = settings.MAX_IMAGE_UPLOAD_BYTES
 
@@ -377,10 +585,24 @@ async def validate_and_reencode_product_image(
             detail="Unsupported image type. Allowed formats: JPEG, PNG, WEBP.",
         )
 
-    read_timeout_seconds = settings.UPLOAD_READ_TIMEOUT_SECONDS
+    effective_deadline = (
+        deadline
+        if deadline is not None
+        else getattr(upload, "_upload_read_deadline", None)
+    )
+    if effective_deadline is None:
+        effective_deadline = time.monotonic() + settings.UPLOAD_READ_TIMEOUT_SECONDS
+
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail="Image upload timed out before completing.",
+        )
+
     buffer = bytearray()
     try:
-        async with asyncio.timeout(read_timeout_seconds):
+        async with asyncio.timeout(remaining):
             while True:
                 chunk = await upload.read(CHUNK_SIZE)
                 if not chunk:
@@ -403,6 +625,7 @@ async def validate_and_reencode_product_image(
             detail="Uploaded image file is empty.",
         )
 
+    assert_upload_lease_active()
     raw_bytes = bytes(buffer)
     reencoded_bytes, canonical_mime, safe_ext = await run_in_threadpool(
         _decode_and_reencode_image_bytes,
@@ -410,6 +633,7 @@ async def validate_and_reencode_product_image(
         raw_content_type,
         max_bytes,
     )
+    assert_upload_lease_active()
 
     return (
         reencoded_bytes,

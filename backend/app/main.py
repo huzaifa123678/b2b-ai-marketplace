@@ -19,8 +19,9 @@ from app.core.logging_config import (
     log_structured_event,
     sanitize_access_path,
 )
-from app.core.rate_limit import cleanup_expired_rate_limit_events
+from app.core.rate_limit import cleanup_expired_rate_limit_events, upload_concurrency_limiter
 from app.core.validation import sanitize_validation_errors
+from app.services.marketplace_service import reconcile_orphaned_upload_files
 
 configure_logging()
 logger = logging.getLogger("app")
@@ -29,10 +30,11 @@ settings = get_settings()
 
 
 async def _rate_limit_cleanup_loop(interval_seconds: int) -> None:
-    """Independently scheduled bounded cleanup loop for expired rate-limit rows."""
+    """Independently scheduled bounded cleanup loop for expired rate-limit rows and orphan uploads."""
     while True:
         await asyncio.sleep(interval_seconds)
         await run_in_threadpool(cleanup_expired_rate_limit_events)
+        await run_in_threadpool(reconcile_orphaned_upload_files)
 
 
 @asynccontextmanager
@@ -50,6 +52,7 @@ async def _lifespan(_application: FastAPI) -> AsyncGenerator[None, None]:
             cleanup_task.cancel()
             with suppress(asyncio.CancelledError):
                 await cleanup_task
+        upload_concurrency_limiter.close_liveness_connection(force=False)
 
 
 def create_app() -> FastAPI:

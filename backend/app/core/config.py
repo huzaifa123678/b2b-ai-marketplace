@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     UPLOAD_READ_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.05, le=300.0)
     UPLOAD_MAX_CONCURRENT_REQUESTS: int = Field(default=8, ge=1, le=200)
     UPLOAD_MAX_GLOBAL_CONCURRENT_REQUESTS: int = Field(default=16, ge=1, le=500)
+    UPLOAD_ORPHAN_RECONCILE_MIN_AGE_SECONDS: int = Field(default=900, ge=1, le=86400)
 
     # Login rate limiting (failed/in-flight attempts within a sliding window)
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
