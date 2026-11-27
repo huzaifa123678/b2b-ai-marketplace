@@ -411,6 +411,32 @@ def list_categories(db: Session, *, include_inactive: bool = False) -> list[Cate
     return result
 
 
+def _assert_unique_category_name_at_level(
+    db: Session,
+    *,
+    parent_id: UUID | None,
+    name: str,
+    exclude_category_id: UUID | None = None,
+) -> None:
+    """Serialize category writes per parent level and enforce case-insensitive uniqueness even for root (parent_id IS NULL)."""
+    level_key = f"category:level:{parent_id if parent_id is not None else 'root'}"
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": level_key},
+    )
+    stmt = select(Category.id).where(
+        Category.parent_id.is_(None) if parent_id is None else Category.parent_id == parent_id,
+        func.lower(Category.name) == name.strip().lower(),
+    )
+    if exclude_category_id is not None:
+        stmt = stmt.where(Category.id != exclude_category_id)
+    if db.scalar(stmt) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A category with this name already exists at this level.",
+        )
+
+
 def create_category(db: Session, payload: CategoryCreateRequest) -> CategoryResponse:
     if payload.parent_id is not None:
         parent = db.scalar(select(Category).where(Category.id == payload.parent_id))
@@ -424,6 +450,8 @@ def create_category(db: Session, payload: CategoryCreateRequest) -> CategoryResp
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Subcategories cannot be nested more than two levels deep.",
             )
+
+    _assert_unique_category_name_at_level(db, parent_id=payload.parent_id, name=payload.name)
 
     base_slug = _slugify(payload.name)
     slug = base_slug
@@ -478,6 +506,13 @@ def update_category(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    if "name" in update_data and update_data["name"] is not None:
+        _assert_unique_category_name_at_level(
+            db,
+            parent_id=cat.parent_id,
+            name=update_data["name"],
+            exclude_category_id=cat.id,
+        )
     for field_name, field_value in update_data.items():
         if field_name == "name" and field_value is None:
             continue
@@ -1791,7 +1826,10 @@ def get_admin_catalog_overview(
             Product.is_admin_suspended.is_(False),
         )
     elif status_filter == "inactive":
-        base_stmt = base_stmt.where(Product.is_active.is_(False))
+        base_stmt = base_stmt.where(
+            Product.is_active.is_(False),
+            Product.is_admin_suspended.is_(False),
+        )
     elif status_filter == "suspended":
         base_stmt = base_stmt.where(Product.is_admin_suspended.is_(True))
 

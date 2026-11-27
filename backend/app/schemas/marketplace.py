@@ -255,6 +255,25 @@ class ProductUpdateRequest(BaseModel):
     def clean_sku(cls, value: str | None) -> str | None:
         return normalize_optional_str(value)
 
+    @model_validator(mode="after")
+    def reject_explicit_null_on_non_nullable_fields(self) -> "ProductUpdateRequest":
+        non_nullable = (
+            "name",
+            "description",
+            "category_id",
+            "unit_of_measure",
+            "base_price_pkr",
+            "min_order_quantity",
+            "is_active",
+            "available_quantity",
+            "low_stock_threshold",
+            "pricing_tiers",
+        )
+        for field_name in non_nullable:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null.")
+        return self
+
 
 class ProductSupplierSummary(BaseModel):
     id: UUID

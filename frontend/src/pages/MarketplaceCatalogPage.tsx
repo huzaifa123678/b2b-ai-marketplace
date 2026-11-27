@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ChevronLeft,
@@ -38,6 +38,7 @@ export function MarketplaceCatalogPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -56,6 +57,7 @@ export function MarketplaceCatalogPage() {
   }, []);
 
   const fetchProducts = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -70,15 +72,23 @@ export function MarketplaceCatalogPage() {
         page,
         page_size: 9,
       });
+      if (requestIdRef.current !== requestId) {
+        return;
+      }
       setCatalog(res);
     } catch (err) {
+      if (requestIdRef.current !== requestId) {
+        return;
+      }
       setError(
         err instanceof ApiError
           ? err.message
           : "Failed to load marketplace products."
       );
     } finally {
-      setLoading(false);
+      if (requestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
   }, [q, categoryId, subcategoryId, supplierId, minPrice, maxPrice, sortBy, page]);
 

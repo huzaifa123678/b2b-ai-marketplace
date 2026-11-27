@@ -61,6 +61,17 @@ class SupplierProfileUpdateRequest(BaseModel):
             raise ValueError("Must contain at least 2 non-whitespace characters.")
         return cleaned
 
+    @field_validator("contact_email", mode="before")
+    @classmethod
+    def coerce_empty_contact_email_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            reject_nul_chars(value)
+            cleaned = value.strip()
+            return cleaned if cleaned else None
+        return value
+
     @field_validator("contact_email")
     @classmethod
     def normalize_contact_email(cls, value: EmailStr | None) -> str | None:

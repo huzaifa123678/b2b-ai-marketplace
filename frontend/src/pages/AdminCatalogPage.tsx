@@ -1,11 +1,21 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { FolderTree, Package, Plus, Power, Search } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  FolderTree,
+  Package,
+  Plus,
+  Power,
+  Search,
+} from "lucide-react";
 import { AlertBanner } from "../components/AlertBanner";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
 import { api, ApiError } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { AdminCatalogOverview, Category } from "../types/marketplace";
+
+const ADMIN_PRODUCTS_PAGE_SIZE = 20;
 
 export function AdminCatalogPage() {
   const [activeTab, setActiveTab] = useState<"products" | "categories">(
@@ -15,6 +25,7 @@ export function AdminCatalogPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [q, setQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [page, setPage] = useState(1);
 
   const [newCatName, setNewCatName] = useState("");
   const [newCatParent, setNewCatParent] = useState("");
@@ -23,32 +34,42 @@ export function AdminCatalogPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
 
   const loadAll = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const [prodRes, catRes] = await Promise.all([
         api.getAdminProducts({
-          q: q || undefined,
+          q: q.trim() || undefined,
           status_filter: statusFilter,
-          page: 1,
-          page_size: 30,
+          page,
+          page_size: ADMIN_PRODUCTS_PAGE_SIZE,
         }),
         api.getAdminCategories(),
       ]);
+      if (requestIdRef.current !== requestId) {
+        return;
+      }
       setOverview(prodRes);
       setCategories(catRes);
     } catch (err) {
+      if (requestIdRef.current !== requestId) {
+        return;
+      }
       setError(
         err instanceof ApiError
           ? err.message
           : "Failed to load admin catalog overview."
       );
     } finally {
-      setLoading(false);
+      if (requestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
-  }, [q, statusFilter]);
+  }, [q, statusFilter, page]);
 
   useEffect(() => {
     void loadAll();
@@ -223,7 +244,10 @@ export function AdminCatalogPage() {
                       type="search"
                       aria-label="Search all products"
                       value={q}
-                      onChange={(e) => setQ(e.target.value)}
+                      onChange={(e) => {
+                        setQ(e.target.value);
+                        setPage(1);
+                      }}
                       placeholder="Search product, SKU, supplier..."
                       className="rounded-lg border border-slate-300 py-1.5 pl-9 pr-3 text-sm"
                     />
@@ -231,7 +255,10 @@ export function AdminCatalogPage() {
                   <select
                     aria-label="Admin status filter"
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value)}
+                    onChange={(e) => {
+                      setStatusFilter(e.target.value);
+                      setPage(1);
+                    }}
                     className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
                   >
                     <option value="all">All</option>
@@ -276,6 +303,12 @@ export function AdminCatalogPage() {
                             <p className="text-xs text-slate-500">
                               {product.sku || "No SKU"}
                             </p>
+                            {product.is_admin_suspended &&
+                              product.admin_suspension_reason && (
+                                <p className="mt-0.5 text-xs font-medium text-red-700">
+                                  {product.admin_suspension_reason}
+                                </p>
+                              )}
                           </td>
                           <td className="px-5 py-3.5 text-slate-700">
                             {product.supplier.company_name}
@@ -332,6 +365,40 @@ export function AdminCatalogPage() {
                     )}
                   </tbody>
                 </table>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-5 py-3 text-sm text-slate-600">
+                  <span>
+                    Page {overview.products.page} of{" "}
+                    {overview.products.total_pages} ({overview.products.total}{" "}
+                    products)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={loading || overview.products.page <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        loading ||
+                        overview.products.page >= overview.products.total_pages
+                      }
+                      onClick={() =>
+                        setPage((p) =>
+                          Math.min(overview.products.total_pages, p + 1)
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Next
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="space-y-6 p-5">
