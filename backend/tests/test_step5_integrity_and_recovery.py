@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -800,22 +801,23 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
 
             if restore_major is not None and restore_major > server_major:
                 # When runner has a newer pg_dump/pg_restore client (e.g. PG 17 client against
-                # PG 16 server), render the custom archive via pg_restore and strip PG 17+ GUC
+                # PG 16 server), render the custom archive via pg_restore in raw bytes (avoiding
+                # text universal-newline / splitlines() mangling of \r, \v, \f, \u2028, \u2029
+                # inside category normalization index literals) and strip PG 17+ GUC
                 # `SET transaction_timeout` before replaying with psql ON_ERROR_STOP=1.
                 psql_bin = _find_pg_tool("psql", server_major=server_major)
                 rendered = subprocess.run(
                     [pg_restore_bin, "--no-owner", "--no-privileges", "-f", "-", str(dump_path)],
                     check=True,
                     capture_output=True,
-                    text=True,
                 )
-                filtered_sql = "\n".join(
-                    line
-                    for line in rendered.stdout.splitlines()
-                    if not line.strip().startswith("SET transaction_timeout")
+                filtered_sql_bytes = re.sub(
+                    rb"(?m)^SET transaction_timeout\b[^\r\n]*\r?\n?",
+                    b"",
+                    rendered.stdout,
                 )
                 sql_path = Path(tmpdir) / "step5_filtered_restore.sql"
-                sql_path.write_text(filtered_sql, encoding="utf-8")
+                sql_path.write_bytes(filtered_sql_bytes)
                 res_proc = subprocess.run(
                     [psql_bin, "--dbname", raw_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(sql_path)],
                     capture_output=True,
