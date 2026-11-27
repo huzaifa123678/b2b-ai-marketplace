@@ -51,7 +51,14 @@ def _make_alembic_config(monkeypatch: pytest.MonkeyPatch, db_url: str) -> Config
     return cfg
 
 
-def _find_pg_tool(tool_name: str) -> str:
+def _find_pg_tool(tool_name: str, server_major: int | None = None) -> str:
+    if server_major is not None:
+        linux_exact = Path(f"/usr/lib/postgresql/{server_major}/bin/{tool_name}")
+        if linux_exact.exists():
+            return str(linux_exact)
+        win_exact = Path(f"C:/Program Files/PostgreSQL/{server_major}/bin/{tool_name}.exe")
+        if win_exact.exists():
+            return str(win_exact)
     found = shutil.which(tool_name)
     if found:
         return found
@@ -61,6 +68,16 @@ def _find_pg_tool(tool_name: str) -> str:
         if candidates:
             return str(candidates[0])
     pytest.fail(f"PostgreSQL client tool '{tool_name}' not found on PATH or standard install path")
+
+
+def _pg_tool_major_version(tool_path: str) -> int | None:
+    res = subprocess.run([tool_path, "--version"], capture_output=True, text=True, check=True)
+    # e.g. "pg_restore (PostgreSQL) 17.4 (Ubuntu 17.4-1.pgdg24.04+2)"
+    for token in res.stdout.strip().split():
+        head = token.split(".", 1)[0]
+        if head.isdigit():
+            return int(head)
+    return None
 
 
 def test_db_uniqueness_enforced_across_all_seven_reconciled_columns(db_session: Session) -> None:
@@ -603,16 +620,14 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
     confirms schema restoration, exact row counts across all 16 tables, revision consistency,
     zero ORM metadata drift, and preservation of reservation & uniqueness business invariants.
     """
-    pg_dump_bin = _find_pg_tool("pg_dump")
-    pg_restore_bin = _find_pg_tool("pg_restore")
-
     schema_name = "step5_backup_restore_schema"
     boot_url = _url_with_search_path(TEST_DB_URL, f"{schema_name},public")
     strict_url = _url_with_search_path(TEST_DB_URL, schema_name)
     raw_dsn = TEST_DB_URL.replace("postgresql+psycopg://", "postgresql://")
-
     admin_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
     with admin_engine.begin() as conn:
+        server_version_num = int(conn.execute(text("SHOW server_version_num")).scalar_one())
+        server_major = server_version_num // 10000
         conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
         conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
         conn.execute(
@@ -621,6 +636,10 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
                 "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
             )
         )
+
+    pg_dump_bin = _find_pg_tool("pg_dump", server_major=server_major)
+    pg_restore_bin = _find_pg_tool("pg_restore", server_major=server_major)
+    restore_major = _pg_tool_major_version(pg_restore_bin)
 
     schema_engine = create_engine(strict_url, pool_pre_ping=True, future=True)
     all_tables = (
@@ -779,20 +798,45 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
             with admin_engine.begin() as conn:
                 conn.execute(text(f'DROP SCHEMA "{schema_name}" CASCADE'))
 
-            subprocess.run(
-                [
-                    pg_restore_bin,
-                    "--dbname",
-                    raw_dsn,
-                    "--no-owner",
-                    "--no-privileges",
-                    "--exit-on-error",
-                    str(dump_path),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            if restore_major is not None and restore_major > server_major:
+                # When runner has a newer pg_dump/pg_restore client (e.g. PG 17 client against
+                # PG 16 server), render the custom archive via pg_restore and strip PG 17+ GUC
+                # `SET transaction_timeout` before replaying with psql ON_ERROR_STOP=1.
+                psql_bin = _find_pg_tool("psql", server_major=server_major)
+                rendered = subprocess.run(
+                    [pg_restore_bin, "--no-owner", "--no-privileges", "-f", "-", str(dump_path)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                filtered_sql = "\n".join(
+                    line
+                    for line in rendered.stdout.splitlines()
+                    if not line.strip().startswith("SET transaction_timeout")
+                )
+                sql_path = Path(tmpdir) / "step5_filtered_restore.sql"
+                sql_path.write_text(filtered_sql, encoding="utf-8")
+                res_proc = subprocess.run(
+                    [psql_bin, "--dbname", raw_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(sql_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                assert res_proc.returncode == 0, f"psql restore failed:\n{res_proc.stderr}"
+            else:
+                res_proc = subprocess.run(
+                    [
+                        pg_restore_bin,
+                        "--dbname",
+                        raw_dsn,
+                        "--no-owner",
+                        "--no-privileges",
+                        "--exit-on-error",
+                        str(dump_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                assert res_proc.returncode == 0, f"pg_restore failed:\n{res_proc.stderr}"
 
         restored_engine = create_engine(strict_url, pool_pre_ping=True, future=True)
         try:
