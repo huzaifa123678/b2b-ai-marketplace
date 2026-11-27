@@ -115,7 +115,7 @@ All 8 independent tests were preserved completely unchanged, reproduced **Red** 
 | **TypeScript & Vite Production Build** | `tsc -b && vite build` | **`0` errors** (`1614` modules built) |
 | **Alembic Verification** | `upgrade head` -> `downgrade base` -> `upgrade head` -> `current` on `TEST_DATABASE_URL` | **`0011_step2_security_hardening (head)`** |
 | **Playwright Chrome E2E Suite** | Isolated `TEST_DATABASE_URL`, disposable `UPLOAD_DIR`, Uvicorn `--no-proxy-headers`, Chrome | **`9 passed`** |
-| **GitHub Actions CI** | `backend-and-migrations`, `frontend-tests-and-build`, `e2e-playwright` | *Updated after push below* |
+| **GitHub Actions CI** | Run `46044600961` on `f8ad8e112bf2afa10ebbd8673cbe417d6c45bffe`: `Frontend Vitest & Production Build` (44s), `Backend Migrations & Pytest` (2m34s), `End-to-End Playwright Browser Tests` (1m40s) | **`3/3` jobs passed** |
 
 ---
 
@@ -123,5 +123,5 @@ All 8 independent tests were preserved completely unchanged, reproduced **Red** 
 
 - **Branch:** `hardening-step2-auth-api-security` (NOT merged into `main`)
 - **Starting HEAD:** `b999d02a521fabcf00a4569acf08831026fb2425`
-- **Final Local / Remote HEAD:** *(recorded upon push)*
-- **GitHub Actions CI Status:** *(recorded upon CI completion)*
+- **Verified Implementation Commit:** `f8ad8e112bf2afa10ebbd8673cbe417d6c45bffe`
+- **GitHub Actions CI Run:** `46044600961` — **SUCCESS** (`Frontend Vitest & Production Build` ✓, `Backend Migrations & Pytest` ✓, `End-to-End Playwright Browser Tests` ✓)
