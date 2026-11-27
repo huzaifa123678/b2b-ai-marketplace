@@ -40,6 +40,7 @@ const STATUS_FILTERS: Array<{ label: string; value: OrderStatus | "ALL" }> = [
 ];
 
 const POLL_INTERVAL_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 30_000;
 
 interface ShipmentDraft {
   carrier_name: string;
@@ -88,7 +89,8 @@ export function SupplierOrdersPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const [cancelDrafts, setCancelDrafts] = useState<Record<string, string>>({});
@@ -98,12 +100,16 @@ export function SupplierOrdersPage() {
   const [staleConflictIds, setStaleConflictIds] = useState<Record<string, boolean>>({});
 
   const requestSeqRef = useRef(0);
+  const inFlightSeqRef = useRef<number | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const requestTimeoutRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const statusFilterRef = useRef<OrderStatus | "ALL">(statusFilter);
   const appliedQueryRef = useRef<string>(appliedQuery);
   const pageRef = useRef<number>(page);
   const focusedOrderIdRef = useRef<string>(focusedOrderId);
   const hasActiveDraftRef = useRef(false);
+  const hasActiveMutationRef = useRef(false);
 
   statusFilterRef.current = statusFilter;
   appliedQueryRef.current = appliedQuery;
@@ -113,14 +119,71 @@ export function SupplierOrdersPage() {
     Object.keys(cancelDrafts).length > 0 ||
     Object.keys(shipDrafts).length > 0 ||
     Object.keys(noteDrafts).length > 0;
+  hasActiveMutationRef.current = Object.keys(submittingIds).length > 0;
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRequestTimeout = useCallback(() => {
+    if (requestTimeoutRef.current !== null) {
+      window.clearTimeout(requestTimeoutRef.current);
+      requestTimeoutRef.current = null;
+    }
+  }, []);
+
+  const loadOrdersRef = useRef<
+    | ((
+        selectedStatus: OrderStatus | "ALL",
+        queryText: string,
+        targetPage: number,
+        targetOrderId: string,
+        options?: { silent?: boolean; isPoll?: boolean }
+      ) => Promise<void>)
+    | null
+  >(null);
+
+  const scheduleNextPoll = useCallback(() => {
+    clearPollTimer();
+    if (!mountedRef.current) {
+      return;
+    }
+    pollTimerRef.current = window.setTimeout(() => {
+      pollTimerRef.current = null;
+      if (!mountedRef.current) {
+        return;
+      }
+      if (
+        hasActiveDraftRef.current ||
+        hasActiveMutationRef.current ||
+        inFlightSeqRef.current !== null
+      ) {
+        scheduleNextPoll();
+        return;
+      }
+      void loadOrdersRef.current?.(
+        statusFilterRef.current,
+        appliedQueryRef.current,
+        pageRef.current,
+        focusedOrderIdRef.current,
+        { silent: true, isPoll: true }
+      );
+    }, POLL_INTERVAL_MS);
+  }, [clearPollTimer]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      inFlightSeqRef.current = null;
+      clearPollTimer();
+      clearRequestTimeout();
     };
-  }, []);
+  }, [clearPollTimer, clearRequestTimeout]);
 
   const loadOrders = useCallback(
     async (
@@ -128,20 +191,42 @@ export function SupplierOrdersPage() {
       queryText: string,
       targetPage: number,
       targetOrderId: string,
-      options?: { preserveError?: boolean; silent?: boolean }
+      options?: { silent?: boolean; isPoll?: boolean }
     ) => {
+      if (options?.isPoll && inFlightSeqRef.current !== null) {
+        return;
+      }
+      clearPollTimer();
+      clearRequestTimeout();
       const seq = ++requestSeqRef.current;
+      inFlightSeqRef.current = seq;
       if (!options?.silent) {
         setLoading(true);
+        setReadError(null);
       } else {
         setRefreshing(true);
       }
-      if (!options?.preserveError) {
-        setError(null);
-      }
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        const timerId = window.setTimeout(() => {
+          if (requestTimeoutRef.current === timerId) {
+            requestTimeoutRef.current = null;
+          }
+          reject(
+            new ApiError(
+              "Request timed out while loading received orders. Please retry.",
+              408
+            )
+          );
+        }, REQUEST_TIMEOUT_MS);
+        requestTimeoutRef.current = timerId;
+      });
+
       try {
         if (targetOrderId) {
-          const single = await api.getSupplierOrder(targetOrderId);
+          const singlePromise = api.getSupplierOrder(targetOrderId);
+          void singlePromise.catch(() => undefined);
+          const single = await Promise.race([singlePromise, timeoutPromise]);
           if (!mountedRef.current || seq !== requestSeqRef.current) {
             return;
           }
@@ -149,14 +234,17 @@ export function SupplierOrdersPage() {
           setTotal(1);
           setTotalPages(1);
           setStaleConflictIds({});
+          setReadError(null);
           return;
         }
-        const res = await api.getSupplierOrders({
+        const listPromise = api.getSupplierOrders({
           status: selectedStatus === "ALL" ? undefined : selectedStatus,
           q: queryText.trim() || undefined,
           page: targetPage,
           page_size: 20,
         });
+        void listPromise.catch(() => undefined);
+        const res = await Promise.race([listPromise, timeoutPromise]);
         if (!mountedRef.current || seq !== requestSeqRef.current) {
           return;
         }
@@ -165,6 +253,7 @@ export function SupplierOrdersPage() {
         setTotal(res.total);
         setTotalPages(computedTotalPages);
         setStaleConflictIds({});
+        setReadError(null);
         if (res.items.length === 0 && targetPage > computedTotalPages) {
           pageRef.current = computedTotalPages;
           setPage(computedTotalPages);
@@ -176,42 +265,31 @@ export function SupplierOrdersPage() {
         setOrders([]);
         setTotal(0);
         setTotalPages(1);
-        setError(
+        setReadError(
           err instanceof ApiError
             ? err.message
             : "Failed to load received orders."
         );
       } finally {
-        if (mountedRef.current && seq === requestSeqRef.current) {
-          setLoading(false);
-          setRefreshing(false);
+        if (seq === requestSeqRef.current) {
+          clearRequestTimeout();
+          inFlightSeqRef.current = null;
+          if (mountedRef.current) {
+            setLoading(false);
+            setRefreshing(false);
+            scheduleNextPoll();
+          }
         }
       }
     },
-    []
+    [clearPollTimer, clearRequestTimeout, scheduleNextPoll]
   );
+
+  loadOrdersRef.current = loadOrders;
 
   useEffect(() => {
     void loadOrders(statusFilter, appliedQuery, page, focusedOrderId);
   }, [loadOrders, statusFilter, appliedQuery, page, focusedOrderId]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (!mountedRef.current || hasActiveDraftRef.current) {
-        return;
-      }
-      void loadOrders(
-        statusFilterRef.current,
-        appliedQueryRef.current,
-        pageRef.current,
-        focusedOrderIdRef.current,
-        { silent: true, preserveError: true }
-      );
-    }, POLL_INTERVAL_MS);
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [loadOrders]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,7 +306,7 @@ export function SupplierOrdersPage() {
 
   const handleStartProcessing = async (orderId: string) => {
     setSubmittingIds((prev) => ({ ...prev, [orderId]: true }));
-    setError(null);
+    setMutationError(null);
     setFeedback(null);
     try {
       const updated = await api.processSupplierOrder(orderId, {
@@ -252,18 +330,19 @@ export function SupplierOrdersPage() {
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
+      setMutationError(
         err instanceof ApiError
           ? err.message
           : "Failed to start order processing."
       );
       if (err instanceof ApiError && err.status === 409) {
+        setStaleConflictIds((prev) => ({ ...prev, [orderId]: true }));
         await loadOrders(
           statusFilterRef.current,
           appliedQueryRef.current,
           pageRef.current,
           focusedOrderIdRef.current,
-          { preserveError: true, silent: true }
+          { silent: true }
         );
       }
     } finally {
@@ -283,14 +362,14 @@ export function SupplierOrdersPage() {
     const carrier = draft.carrier_name.trim();
     const tracking = draft.tracking_number.trim();
     if (carrier.length < 2 || tracking.length < 2) {
-      setError(
+      setMutationError(
         "Please enter both a valid carrier name and tracking number (at least 2 characters each)."
       );
       return;
     }
 
     setSubmittingIds((prev) => ({ ...prev, [orderId]: true }));
-    setError(null);
+    setMutationError(null);
     setFeedback(null);
     try {
       const updated = await api.shipSupplierOrder(orderId, {
@@ -316,16 +395,22 @@ export function SupplierOrdersPage() {
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
+      setMutationError(
         err instanceof ApiError ? err.message : "Failed to record shipment."
       );
       if (err instanceof ApiError && err.status === 409) {
+        setStaleConflictIds((prev) => ({ ...prev, [orderId]: true }));
+        setShipDrafts((prev) => {
+          const next = { ...prev };
+          delete next[orderId];
+          return next;
+        });
         await loadOrders(
           statusFilterRef.current,
           appliedQueryRef.current,
           pageRef.current,
           focusedOrderIdRef.current,
-          { preserveError: true, silent: true }
+          { silent: true }
         );
       }
     } finally {
@@ -341,7 +426,7 @@ export function SupplierOrdersPage() {
 
   const handleMarkDelivered = async (orderId: string) => {
     setSubmittingIds((prev) => ({ ...prev, [orderId]: true }));
-    setError(null);
+    setMutationError(null);
     setFeedback(null);
     try {
       const updated = await api.deliverSupplierOrder(orderId, {
@@ -365,18 +450,19 @@ export function SupplierOrdersPage() {
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
+      setMutationError(
         err instanceof ApiError
           ? err.message
           : "Failed to mark order as delivered."
       );
       if (err instanceof ApiError && err.status === 409) {
+        setStaleConflictIds((prev) => ({ ...prev, [orderId]: true }));
         await loadOrders(
           statusFilterRef.current,
           appliedQueryRef.current,
           pageRef.current,
           focusedOrderIdRef.current,
-          { preserveError: true, silent: true }
+          { silent: true }
         );
       }
     } finally {
@@ -393,7 +479,7 @@ export function SupplierOrdersPage() {
   const handleConfirmCancel = async (orderId: string) => {
     const reasonText = (cancelDrafts[orderId] ?? "").trim();
     setSubmittingIds((prev) => ({ ...prev, [orderId]: true }));
-    setError(null);
+    setMutationError(null);
     setFeedback(null);
     try {
       const updated = await api.cancelSupplierOrder(orderId, {
@@ -423,7 +509,7 @@ export function SupplierOrdersPage() {
       if (!mountedRef.current) {
         return;
       }
-      setError(
+      setMutationError(
         err instanceof ApiError ? err.message : "Failed to cancel order."
       );
       if (err instanceof ApiError && err.status === 409) {
@@ -439,7 +525,6 @@ export function SupplierOrdersPage() {
           pageRef.current,
           focusedOrderIdRef.current,
           {
-            preserveError: true,
             silent: true,
           }
         );
@@ -573,15 +658,25 @@ export function SupplierOrdersPage() {
           <AlertBanner variant="success" message={feedback} />
         </div>
       )}
-      {error && (
+      {mutationError && (
+        <div className="mb-4">
+          <AlertBanner variant="error" message={mutationError} />
+        </div>
+      )}
+      {readError && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex-1">
-            <AlertBanner variant="error" message={error} />
+            <AlertBanner variant="error" message={readError} />
           </div>
           <button
             type="button"
             onClick={() =>
-              void loadOrders(statusFilter, appliedQuery, page, focusedOrderId)
+              void loadOrders(
+                statusFilterRef.current,
+                appliedQueryRef.current,
+                pageRef.current,
+                focusedOrderIdRef.current
+              )
             }
             className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
           >
@@ -592,7 +687,7 @@ export function SupplierOrdersPage() {
 
       {loading ? (
         <LoadingSpinner label="Loading received orders..." />
-      ) : error && orders.length === 0 ? null : orders.length === 0 ? (
+      ) : readError && orders.length === 0 ? null : orders.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center">
           <ShoppingBag className="mx-auto h-10 w-10 text-slate-400" />
           <h2 className="mt-3 text-base font-bold text-slate-900">
