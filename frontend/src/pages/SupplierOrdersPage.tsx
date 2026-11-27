@@ -173,11 +173,9 @@ export function SupplierOrdersPage() {
         if (!mountedRef.current || seq !== requestSeqRef.current) {
           return;
         }
-        if (!options?.silent) {
-          setOrders([]);
-          setTotal(0);
-          setTotalPages(1);
-        }
+        setOrders([]);
+        setTotal(0);
+        setTotalPages(1);
         setError(
           err instanceof ApiError
             ? err.message

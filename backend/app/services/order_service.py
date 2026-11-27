@@ -286,6 +286,7 @@ def place_buyer_order(
         select(Product)
         .where(Product.id == owned_product_id)
         .with_for_update(read=True)
+        .execution_options(populate_existing=True)
     )
     if product is None:
         raise HTTPException(
@@ -297,6 +298,7 @@ def place_buyer_order(
         select(Quotation)
         .where(Quotation.id == quotation_id, Quotation.buyer_id == buyer.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if quotation is None:
         raise HTTPException(
@@ -397,6 +399,7 @@ def place_buyer_order(
             select(InventoryRecord)
             .where(InventoryRecord.product_id == product.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if inv is None or inv.available_quantity < ordered_qty:
             avail = inv.available_quantity if inv is not None else 0
@@ -630,6 +633,7 @@ def _lock_supplier_order_for_update(
         select(Order)
         .where(Order.id == order_id, Order.supplier_id == supplier.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if order is None:
         exists_row = db.scalar(select(Order.id).where(Order.id == order_id))
@@ -815,6 +819,7 @@ def _cancel_order_locked(
             select(InventoryRecord)
             .where(InventoryRecord.id == order.inventory_record_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if inv is None:
             db.rollback()
@@ -913,6 +918,7 @@ def cancel_buyer_order(
         select(Order)
         .where(Order.id == order_id, Order.buyer_id == buyer.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if order is None:
         exists_row = db.scalar(select(Order.id).where(Order.id == order_id))
