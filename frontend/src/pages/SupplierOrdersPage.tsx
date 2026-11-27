@@ -26,7 +26,7 @@ import {
   OrderTimeline,
   orderStatusBadgeClass,
 } from "../components/OrderTimeline";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, isAbortError, withRequestSignal } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { OrderDetail, OrderStatus, ReservationStatus } from "../types/order";
 
@@ -101,6 +101,7 @@ export function SupplierOrdersPage() {
 
   const requestSeqRef = useRef(0);
   const inFlightSeqRef = useRef<number | null>(null);
+  const activeControllerRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const requestTimeoutRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -132,6 +133,14 @@ export function SupplierOrdersPage() {
     if (requestTimeoutRef.current !== null) {
       window.clearTimeout(requestTimeoutRef.current);
       requestTimeoutRef.current = null;
+    }
+  }, []);
+
+  const abortActiveRequest = useCallback(() => {
+    if (activeControllerRef.current !== null) {
+      const controller = activeControllerRef.current;
+      activeControllerRef.current = null;
+      controller.abort();
     }
   }, []);
 
@@ -182,8 +191,9 @@ export function SupplierOrdersPage() {
       inFlightSeqRef.current = null;
       clearPollTimer();
       clearRequestTimeout();
+      abortActiveRequest();
     };
-  }, [clearPollTimer, clearRequestTimeout]);
+  }, [abortActiveRequest, clearPollTimer, clearRequestTimeout]);
 
   const loadOrders = useCallback(
     async (
@@ -198,8 +208,13 @@ export function SupplierOrdersPage() {
       }
       clearPollTimer();
       clearRequestTimeout();
+      abortActiveRequest();
       const seq = ++requestSeqRef.current;
+      const controller = new AbortController();
+      activeControllerRef.current = controller;
       inFlightSeqRef.current = seq;
+      let timedOut = false;
+
       if (!options?.silent) {
         setLoading(true);
         setReadError(null);
@@ -212,6 +227,11 @@ export function SupplierOrdersPage() {
           if (requestTimeoutRef.current === timerId) {
             requestTimeoutRef.current = null;
           }
+          timedOut = true;
+          if (activeControllerRef.current === controller) {
+            activeControllerRef.current = null;
+          }
+          controller.abort();
           reject(
             new ApiError(
               "Request timed out while loading received orders. Please retry.",
@@ -224,7 +244,9 @@ export function SupplierOrdersPage() {
 
       try {
         if (targetOrderId) {
-          const singlePromise = api.getSupplierOrder(targetOrderId);
+          const singlePromise = withRequestSignal(controller.signal, () =>
+            api.getSupplierOrder(targetOrderId)
+          );
           void singlePromise.catch(() => undefined);
           const single = await Promise.race([singlePromise, timeoutPromise]);
           if (!mountedRef.current || seq !== requestSeqRef.current) {
@@ -237,12 +259,14 @@ export function SupplierOrdersPage() {
           setReadError(null);
           return;
         }
-        const listPromise = api.getSupplierOrders({
-          status: selectedStatus === "ALL" ? undefined : selectedStatus,
-          q: queryText.trim() || undefined,
-          page: targetPage,
-          page_size: 20,
-        });
+        const listPromise = withRequestSignal(controller.signal, () =>
+          api.getSupplierOrders({
+            status: selectedStatus === "ALL" ? undefined : selectedStatus,
+            q: queryText.trim() || undefined,
+            page: targetPage,
+            page_size: 20,
+          })
+        );
         void listPromise.catch(() => undefined);
         const res = await Promise.race([listPromise, timeoutPromise]);
         if (!mountedRef.current || seq !== requestSeqRef.current) {
@@ -262,15 +286,23 @@ export function SupplierOrdersPage() {
         if (!mountedRef.current || seq !== requestSeqRef.current) {
           return;
         }
+        if (!timedOut && isAbortError(err)) {
+          return;
+        }
         setOrders([]);
         setTotal(0);
         setTotalPages(1);
         setReadError(
-          err instanceof ApiError
-            ? err.message
-            : "Failed to load received orders."
+          timedOut
+            ? "Request timed out while loading received orders. Please retry."
+            : err instanceof ApiError
+              ? err.message
+              : "Failed to load received orders."
         );
       } finally {
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+        }
         if (seq === requestSeqRef.current) {
           clearRequestTimeout();
           inFlightSeqRef.current = null;
@@ -282,7 +314,7 @@ export function SupplierOrdersPage() {
         }
       }
     },
-    [clearPollTimer, clearRequestTimeout, scheduleNextPoll]
+    [abortActiveRequest, clearPollTimer, clearRequestTimeout, scheduleNextPoll]
   );
 
   loadOrdersRef.current = loadOrders;
