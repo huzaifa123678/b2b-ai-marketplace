@@ -6,13 +6,17 @@ const apiBase = process.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api/v1";
 const requireFromWorkspace = createRequire(`${process.cwd()}/package.json`);
 const axe = requireFromWorkspace.resolve("axe-core/axe.min.js");
 
-async function createAccount(request: APIRequestContext, role: "buyer" | "supplier"): Promise<string> {
+async function createAccount(
+  request: APIRequestContext,
+  role: "buyer" | "supplier",
+  companyName = "Step 6 Workplace Quality Fixture",
+): Promise<string> {
   const response = await request.post(`${apiBase}/auth/register/${role}`, {
     data: {
       email: `step6.${role}.${randomUUID()}@example.com`,
       password: "SyntheticStep6Pass123",
       full_name: "Industrial Procurement Team Supervisor",
-      company_name: "Step 6 Workplace Quality Fixture",
+      company_name: companyName,
       city: "Lahore",
       country: "Pakistan",
     },
@@ -114,7 +118,8 @@ async function createProduct(request: APIRequestContext, token: string) {
 
 test("populated buyer catalog, RFQ, comparison and tracking views fit the tested widths", async ({ page, request }) => {
   const buyer = await register(page, request, "buyer");
-  const supplier = await createAccount(request, "supplier");
+  const supplierName = "International Corporation for Industrial Procurement and Distribution Warehouse Fixtures";
+  const supplier = await createAccount(request, "supplier", supplierName);
   const product = await createProduct(request, supplier);
   const create = async (path: string, token: string, data = {}, expectedStatus = 201) => {
     const response = await request.post(`${apiBase}${path}`, {
@@ -141,6 +146,10 @@ test("populated buyer catalog, RFQ, comparison and tracking views fit the tested
   ]) {
     await page.goto(path);
     await expect(page.getByText(result, { exact: !result.startsWith("Supplier Offer Comparison") }).first()).toBeVisible();
+    if (path === "/marketplace") {
+      const supplierFilter = page.getByRole("combobox", { name: "Filter by supplier" });
+      await expect(supplierFilter.getByRole("option", { name: `${supplierName} (1)` })).toBeAttached();
+    }
     for (const width of [360, 390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       await expectDocumentToFit(page, path);
@@ -172,11 +181,13 @@ test("administrator can review the directory, create a category and moderate a p
 
   await page.goto("/admin/catalog");
   await page.getByRole("tab", { name: /^Categories/ }).click();
-  const category = `Step 6 Category ${randomUUID().slice(0, 8)}`;
+  const category = `Step 6 Industrial Procurement and Distribution Warehouse Fixture Category ${randomUUID().slice(0, 8)}`;
   await page.getByRole("textbox", { name: "New category name" }).fill(category);
   await page.getByRole("button", { name: "Add Category" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Category created successfully" })).toBeVisible();
   await expect(page.getByText(category, { exact: true })).toBeVisible();
+  const parentCategory = page.getByRole("combobox", { name: "Parent category" });
+  await expect(parentCategory.getByRole("option", { name: `Subcategory of: ${category}` })).toBeAttached();
   await expectDocumentToFit(page, "administrator category form");
 
   await page.getByRole("tab", { name: /^Products/ }).click();
