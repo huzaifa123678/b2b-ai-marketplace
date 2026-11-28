@@ -1,45 +1,17 @@
-import { useEffect, useState } from "react";
+import { useCallback } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft, BadgeCheck, Globe, MapPin, Package, Store } from "lucide-react";
-import { AlertBanner } from "../components/AlertBanner";
+import { ReadError } from "../components/ReadError";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
-import { api, ApiError, resolveMediaUrl } from "../lib/api";
+import { usePageRead } from "../hooks/usePageRead";
+import { api, resolveMediaUrl } from "../lib/api";
 import { formatPkr } from "../lib/format";
-import type { PublicSupplierStorefront } from "../types/marketplace";
 
 export function SupplierStorefrontPage() {
   const { supplierId } = useParams<{ supplierId: string }>();
-  const [storefront, setStorefront] = useState<PublicSupplierStorefront | null>(
-    null
-  );
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!supplierId) return;
-    let active = true;
-    api
-      .getSupplierStorefront(supplierId)
-      .then((res) => {
-        if (active) setStorefront(res);
-      })
-      .catch((err) => {
-        if (active) {
-          setError(
-            err instanceof ApiError
-              ? err.message
-              : "Failed to load supplier profile."
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [supplierId]);
+  const read = useCallback(() => api.getSupplierStorefront(supplierId ?? ""), [supplierId]);
+  const { data: storefront, loading, error, load } = usePageRead(read, "Failed to load supplier profile.", supplierId);
 
   return (
     <DashboardLayout
@@ -57,7 +29,7 @@ export function SupplierStorefrontPage() {
       </div>
 
       {loading && <LoadingSpinner label="Loading supplier storefront..." />}
-      {error && <AlertBanner variant="error" message={error} />}
+      {error && <ReadError message={error} retry={() => void load()} />}
 
       {storefront && (
         <div className="space-y-6">

@@ -12,4 +12,14 @@
   textarea {
     @apply focus:outline-none focus:ring-2 focus:ring-brand-500/40 focus:border-brand-600;
   }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex="0"]:focus-visible {
+    outline: 2px solid theme("colors.brand.700");
+    outline-offset: 2px;
+  }
 }

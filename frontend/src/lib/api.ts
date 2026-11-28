@@ -90,7 +90,7 @@ let scopedRequestSignal: AbortSignal | undefined;
 
 /**
  * Bind an AbortSignal synchronously for the duration of an API call invocation
- * so order read methods receive cancellation signals without altering existing
+ * so read methods receive cancellation signals without altering existing
  * single-argument call signatures.
  */
 export function withRequestSignal<T>(
@@ -235,7 +235,7 @@ async function apiRequestWithHeaders<T>(
     explicitToken,
     skipUnauthorizedEvent = false,
     headers = {},
-    signal,
+    signal = scopedRequestSignal,
     ...rest
   } = options;
   const finalHeaders: Record<string, string> = {

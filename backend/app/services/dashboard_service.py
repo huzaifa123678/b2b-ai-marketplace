@@ -3,7 +3,7 @@
 Uses grouped SQL aggregations and eager-loaded bounded queries (zero N+1, strict tenant isolation).
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy import case, func, or_, select
@@ -42,6 +42,7 @@ from app.schemas.supplier import (
     SupplierDashboardResponse,
     SupplierProfileResponse,
 )
+from app.services.quotation_service import effective_quotation_status, lapsed_pending_quotation
 
 TWO_PLACES = Decimal("0.01")
 STATUS_DISPLAY_ORDER = (
@@ -120,7 +121,9 @@ def _build_order_analytics(
     month_specs = _last_six_month_keys(now_utc)
     window_start = month_specs[0][2]
 
-    month_bucket_expr = func.date_trunc("month", Order.created_at)
+    # Use a timestamp without time zone in UTC so the bucket key is also UTC
+    # when the database session returns timestamptz values in another zone.
+    month_bucket_expr = func.date_trunc("month", func.timezone("UTC", Order.created_at))
     monthly_rows = db.execute(
         select(
             month_bucket_expr.label("bucket"),
@@ -161,6 +164,7 @@ def build_buyer_dashboard(
     profile_response: BuyerProfileResponse,
     completion_percent: int,
 ) -> BuyerDashboardResponse:
+    today = date.today()
     suppliers_count = int(
         db.scalar(
             select(func.count(SupplierProfile.id))
@@ -249,7 +253,7 @@ def build_buyer_dashboard(
             quoted_quantity=q.quoted_quantity,
             total_price_pkr=_quantize_pkr(q.total_price_pkr),
             delivery_lead_time_days=q.delivery_lead_time_days,
-            status=q.status,
+            status=effective_quotation_status(q, today=today),
             created_at=q.created_at,
         )
         for q in recent_quote_rows
@@ -321,6 +325,7 @@ def build_supplier_dashboard(
     profile_response: SupplierProfileResponse,
     completion_percent: int,
 ) -> SupplierDashboardResponse:
+    today = date.today()
     buyers_count = int(
         db.scalar(
             select(func.count(BuyerProfile.id))
@@ -397,10 +402,14 @@ def build_supplier_dashboard(
     )
 
     # 3) Quotations summary
+    quote_status = case(
+        (lapsed_pending_quotation(today), QuotationStatus.EXPIRED.value),
+        else_=Quotation.status,
+    )
     quote_status_rows = db.execute(
-        select(Quotation.status, func.count(Quotation.id))
+        select(quote_status, func.count(Quotation.id))
         .where(Quotation.supplier_id == profile.id)
-        .group_by(Quotation.status)
+        .group_by(quote_status)
     ).all()
     q_counts = {str(st): int(cnt or 0) for st, cnt in quote_status_rows}
     quotations_submitted_count = sum(q_counts.values())
@@ -533,7 +542,7 @@ def build_supplier_dashboard(
             quoted_quantity=q.quoted_quantity,
             total_price_pkr=_quantize_pkr(q.total_price_pkr),
             delivery_lead_time_days=q.delivery_lead_time_days,
-            status=q.status,
+            status=effective_quotation_status(q, today=today),
             created_at=q.created_at,
         )
         for q in recent_quote_rows

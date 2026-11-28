@@ -5,7 +5,7 @@ export function LoadingSpinner({ label = "Loading..." }: { label?: string }) {
       role="status"
       aria-live="polite"
     >
-      <div className="h-8 w-8 animate-spin rounded-full border-4 border-brand-100 border-t-brand-600" />
+      <div aria-hidden="true" className="h-8 w-8 rounded-full border-4 border-brand-100 border-t-brand-600 motion-safe:animate-spin" />
       <p className="text-sm font-medium text-slate-600">{label}</p>
     </div>
   );

@@ -11,6 +11,7 @@ import {
 import { AlertBanner } from "../components/AlertBanner";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
+import { handleTabKey } from "../components/tabKeyboard";
 import { api, ApiError } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { AdminCatalogOverview, Category } from "../types/marketplace";
@@ -31,6 +32,8 @@ export function AdminCatalogPage() {
   const [newCatName, setNewCatName] = useState("");
   const [newCatParent, setNewCatParent] = useState("");
   const [newCatDesc, setNewCatDesc] = useState("");
+  const [creatingCategory, setCreatingCategory] = useState(false);
+  const categoryWriteRef = useRef(false);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -135,6 +138,9 @@ export function AdminCatalogPage() {
 
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (categoryWriteRef.current) return;
+    categoryWriteRef.current = true;
+    setCreatingCategory(true);
     const mutationId = ++mutationIdRef.current;
     setActionError(null);
     setSuccess(null);
@@ -158,6 +164,9 @@ export function AdminCatalogPage() {
       setActionError(
         err instanceof ApiError ? err.message : "Failed to create category."
       );
+    } finally {
+      categoryWriteRef.current = false;
+      setCreatingCategory(false);
     }
   };
 
@@ -263,10 +272,13 @@ export function AdminCatalogPage() {
 
           <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
-              <div className="flex gap-2" role="tablist">
+              <div className="flex flex-wrap gap-2" role="tablist" aria-label="Catalog view" onKeyDown={handleTabKey}>
                 <button
                   type="button"
                   role="tab"
+                  id="catalog-tab-products"
+                  aria-controls="catalog-panel"
+                  tabIndex={activeTab === "products" ? 0 : -1}
                   aria-selected={activeTab === "products"}
                   onClick={() => setActiveTab("products")}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-semibold ${
@@ -281,6 +293,9 @@ export function AdminCatalogPage() {
                 <button
                   type="button"
                   role="tab"
+                  id="catalog-tab-categories"
+                  aria-controls="catalog-panel"
+                  tabIndex={activeTab === "categories" ? 0 : -1}
                   aria-selected={activeTab === "categories"}
                   onClick={() => setActiveTab("categories")}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-semibold ${
@@ -328,6 +343,7 @@ export function AdminCatalogPage() {
               )}
             </div>
 
+            <div id="catalog-panel" role="tabpanel" aria-labelledby={`catalog-tab-${activeTab}`}>
             {activeTab === "products" ? (
               isCurrentQueryLoaded ? (
               <div className="overflow-x-auto">
@@ -473,6 +489,7 @@ export function AdminCatalogPage() {
                   <input
                     type="text"
                     required
+                    disabled={creatingCategory}
                     aria-label="New category name"
                     value={newCatName}
                     onChange={(e) => setNewCatName(e.target.value)}
@@ -480,6 +497,7 @@ export function AdminCatalogPage() {
                     className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                   />
                   <select
+                    disabled={creatingCategory}
                     aria-label="Parent category"
                     value={newCatParent}
                     onChange={(e) => setNewCatParent(e.target.value)}
@@ -494,6 +512,7 @@ export function AdminCatalogPage() {
                   </select>
                   <input
                     type="text"
+                    disabled={creatingCategory}
                     aria-label="Category description"
                     value={newCatDesc}
                     onChange={(e) => setNewCatDesc(e.target.value)}
@@ -502,7 +521,8 @@ export function AdminCatalogPage() {
                   />
                   <button
                     type="submit"
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-800"
+                    disabled={creatingCategory}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand-700 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-800 disabled:opacity-50"
                   >
                     <Plus className="h-4 w-4" />
                     Add Category
@@ -566,6 +586,7 @@ export function AdminCatalogPage() {
                 Unable to load categories. Use Retry above.
               </div>
             ) : null}
+            </div>
           </div>
         </div>
       )}

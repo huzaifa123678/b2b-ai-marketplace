@@ -38,7 +38,7 @@ export function DashboardLayout({
       <div className="mx-auto flex max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:flex-row lg:px-8">
         <aside className="w-full shrink-0 lg:w-60">
           <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
-            <p className="px-3 pb-2 pt-1 text-xs font-semibold uppercase tracking-wider text-slate-400">
+            <p className="px-3 pb-2 pt-1 text-xs font-semibold uppercase tracking-wider text-slate-600">
               Workspace
             </p>
             <nav className="flex flex-col gap-1" aria-label="Sidebar navigation">
@@ -98,7 +98,7 @@ export function DashboardLayout({
 
         <main className="min-w-0 flex-1">
           <div className="mb-6">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            <h1 className="break-words text-2xl font-bold tracking-tight text-slate-900">
               {title}
             </h1>
             <p className="mt-1 text-sm text-slate-600">{subtitle}</p>

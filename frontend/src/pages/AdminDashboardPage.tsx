@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   Building2,
   ChevronLeft,
@@ -10,9 +10,11 @@ import {
   Store,
   Users,
 } from "lucide-react";
-import { AlertBanner } from "../components/AlertBanner";
+import { ReadError } from "../components/ReadError";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
+import { handleTabKey } from "../components/tabKeyboard";
+import { usePageRead } from "../hooks/usePageRead";
 import { api, ApiError } from "../lib/api";
 import type {
   AdminBuyerRecord,
@@ -32,11 +34,8 @@ interface DirectoryState<T> {
 }
 
 export function AdminDashboardPage() {
-  const [data, setData] = useState<AdminDashboardResponse | null>(null);
   const [activeTab, setActiveTab] = useState<"buyers" | "suppliers">("buyers");
   const [searchQuery, setSearchQuery] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
 
   const [buyersState, setBuyersState] = useState<DirectoryState<AdminBuyerRecord>>({
     items: [],
@@ -112,6 +111,8 @@ export function AdminDashboardPage() {
       buyersRequestRef.current.query = null;
       setBuyersState((prev) => ({
         ...prev,
+        items: [],
+        total: 0,
         page,
         loading: false,
         error:
@@ -165,6 +166,8 @@ export function AdminDashboardPage() {
       suppliersRequestRef.current.query = null;
       setSuppliersState((prev) => ({
         ...prev,
+        items: [],
+        total: 0,
         page,
         loading: false,
         error:
@@ -175,46 +178,27 @@ export function AdminDashboardPage() {
     }
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    api
-      .getAdminDashboard()
-      .then((res) => {
-        if (!active) return;
-        setData(res);
-        setBuyersState({
-          items: res.buyers.slice(0, DIRECTORY_PAGE_SIZE),
-          total: res.metrics.total_buyers,
-          page: 1,
-          loadedSearch: "",
-          loading: false,
-          error: null,
-        });
-        setSuppliersState({
-          items: res.suppliers.slice(0, DIRECTORY_PAGE_SIZE),
-          total: res.metrics.total_suppliers,
-          page: 1,
-          loadedSearch: "",
-          loading: false,
-          error: null,
-        });
-      })
-      .catch((err) => {
-        if (active) {
-          setError(
-            err instanceof ApiError
-              ? err.message
-              : "Failed to load administrator dashboard."
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+  const seedDirectories = useCallback((res: AdminDashboardResponse) => {
+    setBuyersState({
+      items: res.buyers.slice(0, DIRECTORY_PAGE_SIZE),
+      total: res.metrics.total_buyers,
+      page: 1,
+      loadedSearch: "",
+      loading: false,
+      error: null,
+    });
+    setSuppliersState({
+      items: res.suppliers.slice(0, DIRECTORY_PAGE_SIZE),
+      total: res.metrics.total_suppliers,
+      page: 1,
+      loadedSearch: "",
+      loading: false,
+      error: null,
+    });
   }, []);
+  const { data, loading, error, load } = usePageRead(
+    api.getAdminDashboard, "Failed to load administrator dashboard.", undefined, seedDirectories,
+  );
 
   const handleSearchChange = (nextQuery: string) => {
     const normalized = nextQuery.trim();
@@ -295,7 +279,7 @@ export function AdminDashboardPage() {
       subtitle="Platform governance overview and real-time directory of registered buyers and suppliers."
     >
       {loading && <LoadingSpinner label="Loading platform telemetry..." />}
-      {error && <AlertBanner variant="error" message={error} />}
+      {error && <ReadError message={error} retry={() => void load()} />}
 
       {data && (
         <div className="space-y-6">
@@ -360,10 +344,13 @@ export function AdminDashboardPage() {
 
           <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-6 py-4">
-              <div className="flex gap-2" role="tablist">
+              <div className="flex flex-wrap gap-2" role="tablist" aria-label="Registered accounts" onKeyDown={handleTabKey}>
                 <button
                   type="button"
                   role="tab"
+                  id="directory-tab-buyers"
+                  aria-controls="directory-panel"
+                  tabIndex={activeTab === "buyers" ? 0 : -1}
                   aria-selected={activeTab === "buyers"}
                   onClick={() => handleTabChange("buyers")}
                   className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
@@ -372,11 +359,14 @@ export function AdminDashboardPage() {
                       : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                   }`}
                 >
-                  Buyers ({buyersState.total})
+                  Buyers{!buyersState.error && ` (${buyersState.total})`}
                 </button>
                 <button
                   type="button"
                   role="tab"
+                  id="directory-tab-suppliers"
+                  aria-controls="directory-panel"
+                  tabIndex={activeTab === "suppliers" ? 0 : -1}
                   aria-selected={activeTab === "suppliers"}
                   onClick={() => handleTabChange("suppliers")}
                   className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
@@ -385,7 +375,7 @@ export function AdminDashboardPage() {
                       : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                   }`}
                 >
-                  Suppliers ({suppliersState.total})
+                  Suppliers{!suppliersState.error && ` (${suppliersState.total})`}
                 </button>
               </div>
 
@@ -402,9 +392,10 @@ export function AdminDashboardPage() {
               </div>
             </div>
 
+            <div id="directory-panel" role="tabpanel" aria-labelledby={`directory-tab-${activeTab}`}>
             {activeState.error && (
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-200 bg-rose-50 px-6 py-3 text-sm text-rose-800">
-                <span>{activeState.error}</span>
+                <span role="alert">{activeState.error}</span>
                 <button
                   type="button"
                   onClick={handleRetryActiveDirectory}
@@ -416,7 +407,7 @@ export function AdminDashboardPage() {
               </div>
             )}
 
-            <div className="overflow-x-auto">
+            {!activeState.error && <div className="overflow-x-auto">
               {activeState.loading ? (
                 <div className="px-6 py-10">
                   <LoadingSpinner
@@ -550,9 +541,9 @@ export function AdminDashboardPage() {
                   </tbody>
                 </table>
               )}
-            </div>
+            </div>}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-6 py-3 text-sm text-slate-600">
+            {!activeState.error && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-6 py-3 text-sm text-slate-600">
               <span>
                 Showing {rangeStart}–{rangeEnd} of {activeState.total}{" "}
                 {activeTab === "buyers" ? "buyers" : "suppliers"}
@@ -580,6 +571,7 @@ export function AdminDashboardPage() {
                   <ChevronRight className="h-4 w-4" />
                 </button>
               </div>
+            </div>}
             </div>
           </div>
         </div>

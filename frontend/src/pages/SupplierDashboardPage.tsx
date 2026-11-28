@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertTriangle,
@@ -16,7 +15,7 @@ import {
   Store,
   Truck,
 } from "lucide-react";
-import { AlertBanner } from "../components/AlertBanner";
+import { ReadError } from "../components/ReadError";
 import {
   MonthlyOrderTrendsCard,
   OrderStatusDistributionCard,
@@ -27,9 +26,9 @@ import {
   OrderStatusMiniBar,
   orderStatusBadgeClass,
 } from "../components/OrderTimeline";
-import { api, ApiError } from "../lib/api";
+import { usePageRead } from "../hooks/usePageRead";
+import { api } from "../lib/api";
 import { formatPkr } from "../lib/format";
-import type { SupplierDashboardResponse } from "../types/auth";
 
 function quoteBadgeClass(status: string): string {
   switch (status) {
@@ -45,36 +44,9 @@ function quoteBadgeClass(status: string): string {
 }
 
 export function SupplierDashboardPage() {
-  const [data, setData] = useState<SupplierDashboardResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadDashboard = useCallback(async (silent = false) => {
-    if (!silent) {
-      setLoading(true);
-    } else {
-      setRefreshing(true);
-    }
-    setError(null);
-    try {
-      const res = await api.getSupplierDashboard();
-      setData(res);
-    } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to load supplier dashboard."
-      );
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadDashboard(false);
-  }, [loadDashboard]);
+  const { data, loading, refreshing, error, load } = usePageRead(
+    api.getSupplierDashboard, "Failed to load supplier dashboard.",
+  );
 
   const m = data?.metrics;
   const recentProducts = data?.recent_products ?? [];
@@ -92,23 +64,10 @@ export function SupplierDashboardPage() {
     >
       {loading && <LoadingSpinner label="Loading supplier workspace..." />}
 
-      {error && (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex-1">
-            <AlertBanner variant="error" message={error} />
-          </div>
-          <button
-            type="button"
-            onClick={() => void loadDashboard(false)}
-            className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
-          >
-            Retry
-          </button>
-        </div>
-      )}
+      {error && <ReadError message={error} retry={() => void load()} />}
 
       {data && m && (
-        <div className="space-y-6">
+        <div className="space-y-6" aria-busy={refreshing}>
           {/* Top Supplier Action Bar */}
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="flex items-center gap-3">
@@ -177,13 +136,13 @@ export function SupplierDashboardPage() {
               </Link>
               <button
                 type="button"
-                onClick={() => void loadDashboard(true)}
+                onClick={() => void load(true)}
                 disabled={refreshing}
                 aria-label="Refresh supplier dashboard"
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
               >
                 <RefreshCw
-                  className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+                  className={`h-3.5 w-3.5 ${refreshing ? "motion-safe:animate-spin" : ""}`}
                 />
               </button>
             </div>
@@ -384,7 +343,7 @@ export function SupplierDashboardPage() {
               <div className="mt-3 overflow-x-auto">
                 <table className="w-full min-w-[680px] text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase text-slate-400">
+                    <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase text-slate-600">
                       <th className="py-2 pr-3">Order #</th>
                       <th className="py-2 pr-3">Buyer &amp; Product</th>
                       <th className="py-2 pr-3">Fulfillment Stage</th>
@@ -438,12 +397,12 @@ export function SupplierDashboardPage() {
                                 <p className="font-semibold text-slate-800">
                                   {ord.tracking_number}
                                 </p>
-                                <p className="text-[10px] text-slate-400">
+                                <p className="text-[10px] text-slate-600">
                                   {ord.carrier_name}
                                 </p>
                               </div>
                             ) : (
-                              <span className="text-slate-400">Not dispatched</span>
+                              <span className="text-slate-600">Not dispatched</span>
                             )}
                           </td>
                           <td className="py-3 pr-3 text-right font-bold text-slate-900">
@@ -625,7 +584,7 @@ export function SupplierDashboardPage() {
               <div className="mt-3 overflow-x-auto">
                 <table className="w-full min-w-[560px] text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase text-slate-400">
+                    <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase text-slate-600">
                       <th className="py-2 pr-3">Product</th>
                       <th className="py-2 pr-3">SKU</th>
                       <th className="py-2 pr-3 text-right">Base Price</th>
@@ -695,7 +654,7 @@ export function SupplierDashboardPage() {
             </div>
             <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
               <div>
-                <dt className="font-semibold uppercase text-slate-400">
+                <dt className="font-semibold uppercase text-slate-600">
                   Primary Contact
                 </dt>
                 <dd className="mt-1 font-medium text-slate-800">
@@ -703,7 +662,7 @@ export function SupplierDashboardPage() {
                 </dd>
               </div>
               <div>
-                <dt className="font-semibold uppercase text-slate-400">
+                <dt className="font-semibold uppercase text-slate-600">
                   Contact Email
                 </dt>
                 <dd className="mt-1 font-medium text-slate-800">
@@ -711,13 +670,13 @@ export function SupplierDashboardPage() {
                 </dd>
               </div>
               <div>
-                <dt className="font-semibold uppercase text-slate-400">Phone</dt>
+                <dt className="font-semibold uppercase text-slate-600">Phone</dt>
                 <dd className="mt-1 font-medium text-slate-800">
                   {data.profile.phone || "Not added"}
                 </dd>
               </div>
               <div>
-                <dt className="font-semibold uppercase text-slate-400">
+                <dt className="font-semibold uppercase text-slate-600">
                   Location
                 </dt>
                 <dd className="mt-1 font-medium text-slate-800">

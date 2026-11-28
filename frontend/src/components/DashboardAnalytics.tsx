@@ -101,7 +101,7 @@ export function MonthlyOrderTrendsCard({
 
       {totalOrders === 0 ? (
         <div className="py-8 text-center text-xs text-slate-500">
-          No confirmed order trend data yet. Monthly totals will appear here as orders are completed.
+          No order trends yet. Monthly totals appear once orders are placed.
         </div>
       ) : (
         <div className="mt-5 grid grid-cols-6 items-end gap-2 sm:gap-3">

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Building2, LogOut, Menu, UserCircle2, X } from "lucide-react";
 import { getDashboardPathForRole, useAuth } from "../context/AuthContext";
@@ -8,6 +8,8 @@ export function Navbar() {
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const mobileMenuId = useId();
+  const mobileToggle = useRef<HTMLButtonElement>(null);
 
   const handleLogout = async () => {
     setLoggingOut(true);
@@ -21,7 +23,16 @@ export function Navbar() {
   };
 
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+    <header
+      className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && mobileOpen) {
+          event.preventDefault();
+          setMobileOpen(false);
+          mobileToggle.current?.focus();
+        }
+      }}
+    >
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
         <Link
           to="/"
@@ -40,7 +51,7 @@ export function Navbar() {
           </div>
         </Link>
 
-        <nav className="hidden items-center gap-3 md:flex" aria-label="Main navigation">
+        <nav className="hidden items-center gap-3 xl:flex" aria-label="Main navigation">
           {!isAuthenticated ? (
             <>
               <Link
@@ -172,18 +183,24 @@ export function Navbar() {
         </nav>
 
         <button
+          ref={mobileToggle}
           type="button"
-          className="inline-flex items-center justify-center rounded-lg p-2 text-slate-600 hover:bg-slate-100 md:hidden"
+          className="inline-flex items-center justify-center rounded-lg p-2 text-slate-600 hover:bg-slate-100 xl:hidden"
           onClick={() => setMobileOpen((prev) => !prev)}
           aria-label="Toggle navigation menu"
           aria-expanded={mobileOpen}
+          aria-controls={mobileMenuId}
         >
           {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
         </button>
       </div>
 
-      {mobileOpen && (
-        <div className="border-t border-slate-200 bg-white px-4 py-3 md:hidden">
+      <nav
+        id={mobileMenuId}
+        hidden={!mobileOpen}
+        aria-label="Mobile navigation"
+        className="max-h-[calc(100dvh-4rem)] overflow-y-auto border-t border-slate-200 bg-white px-4 py-3 xl:hidden"
+      >
           <div className="flex flex-col gap-2">
             {!isAuthenticated ? (
               <>
@@ -212,8 +229,8 @@ export function Navbar() {
             ) : (
               user && (
                 <>
-                  <div className="flex items-center justify-between px-3 py-1">
-                    <span className="text-sm font-medium text-slate-800">
+                  <div className="flex items-center justify-between gap-2 px-3 py-1">
+                    <span className="min-w-0 break-words text-sm font-medium text-slate-800">
                       {user.full_name}
                     </span>
                     <span className="rounded-full bg-brand-50 px-2.5 py-0.5 text-xs font-semibold text-brand-800">
@@ -329,8 +346,7 @@ export function Navbar() {
               )
             )}
           </div>
-        </div>
-      )}
+      </nav>
     </header>
   );
 }
