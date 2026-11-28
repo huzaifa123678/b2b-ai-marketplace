@@ -17,6 +17,7 @@
 | Medium | After a supplier URL change failed, the old storefront remained visible. Product-detail errors had no in-page Retry. | Storefront and product reads are keyed to the route. A failed load gives Retry, and content only renders for the active route. |
 | Medium | Entering `1.5` in the bulk calculator requested a quote for `1`. | The calculator validates a safe positive integer before requesting pricing. It clears superseded results and aborts the previous calculation. |
 | Medium | The supplier page was 1,168 px wide at 768 px. A populated buyer quotation page became 459 px wide at 360 px. | The fuller role navigation switches to its disclosure below 1,280 px. Long labels in the RFQ filter can shrink inside the viewport. The comparison table scrolls within its own labelled, keyboard-focusable region. |
+| Medium | Linux Chromium measured 361 px of content in the 360 px marketplace and 406 px in the 390 px admin category form. Longer valid option names reproduced widths of 654 px and 730 px locally. | Native selects expanded implicit one-column grids to the intrinsic width of their options. Both forms now define bounded columns and size their controls to those columns. |
 | Medium | Deleting a product image executed without confirmation. Duplicate category submissions sent two requests. | Image deletion now requires native confirmation, disables duplicate deletion, and reports success. The category form prevents a second submission while a write is active and retains the draft on failure. |
 | Low | Escape left mobile navigation focus inactive, and admin tabs lacked arrow-key navigation. | The mobile disclosure owns its controlled navigation region and restores trigger focus. Admin tabs support roving focus, left/right arrows, Home and End, and a labelled active panel. |
 | Low | axe found five low-contrast text labels on the buyer dashboard. The monthly empty-state copy said the chart was populated after completion. | Dashboard label contrast was increased within the existing palette. The trend copy now matches the non-cancelled order definition. Loading indicators respect reduced motion. |
@@ -45,9 +46,9 @@ The amount labelled order value is the total of non-cancelled orders. The test f
 
 | Vite production asset | Baseline | Step 6 | Change |
 | --- | ---: | ---: | ---: |
-| Initial JavaScript, raw | 476.30 kB | 386.99 kB | −18.8% |
-| Initial JavaScript, gzip | 114.41 kB | 97.75 kB | −14.6% |
-| Entry CSS, gzip | 5.77 kB | 5.92 kB | +0.15 kB |
+| Initial JavaScript, raw | 476.30 kB | 387.09 kB | −18.7% |
+| Initial JavaScript, gzip | 114.41 kB | 97.78 kB | −14.5% |
+| Entry CSS, gzip | 5.77 kB | 5.93 kB | +0.16 kB |
 
 Five heavier protected screens now load only when their matching route is rendered. The generated HTML references one JavaScript entry and one stylesheet. The entry improvement applies to initial load. Transfer size over every workflow and perceived latency require different measurements.
 
@@ -59,6 +60,7 @@ The baseline StrictMode regression observed two dashboard requests. The revised 
 - `6c13e13fc5a603a7a29b54f5f9f290379f330de5` reproduced the duplicate category submit, missing admin tab keyboard behavior, and unconfirmed image deletion.
 - `95e148a92d522fb722298c113b2c66c1654ed14f` recorded the populated quotation reflow failure and the incorrect trend wording from the visual check. The admin workflow in that browser extension was already passing.
 - Green `ca09623fa5a59fc641dbe6a27c6e1633073315e1` implements the fixes. The Red assertions and the baseline regression files are intact.
+- The first publication run passed backend and frontend checks, then found two Linux Chromium layout failures. `a1f6450f478f75dd30728530c641ff659b4e662e` recorded long-label fixtures that reproduced both failures locally. `dedb9e3b2f5022cbb7a3ed66b7b2dc962b2ae888` corrected the layout. Both strengthened browser cases passed unchanged. [First publication CI](https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/46152337349)
 
 ## Verification and publication
 
@@ -71,7 +73,7 @@ The baseline StrictMode regression observed two dashboard requests. The revised 
 - Backend reporting and tests in `backend/app/services/dashboard_service.py`, `backend/app/services/quotation_service.py`, and `backend/tests/test_step6_dashboard_accuracy.py`.
 - Frontend route loading and network lifecycle in `frontend/src/App.tsx`, `frontend/src/index.css`, `frontend/src/lib/api.ts`, and `frontend/src/hooks/usePageRead.ts`.
 - Shared UI in `frontend/src/components/DashboardAnalytics.tsx`, `DashboardLayout.tsx`, `LoadingSpinner.tsx`, `Navbar.tsx`, `ReadError.tsx`, and `tabKeyboard.ts`.
-- Screens in `frontend/src/pages/AdminCatalogPage.tsx`, `AdminDashboardPage.tsx`, `BuyerDashboardPage.tsx`, `BuyerQuotationsPage.tsx`, `ProductDetailPage.tsx`, `SupplierDashboardPage.tsx`, `SupplierProductFormPage.tsx`, and `SupplierStorefrontPage.tsx`.
+- Screens in `frontend/src/pages/AdminCatalogPage.tsx`, `AdminDashboardPage.tsx`, `BuyerDashboardPage.tsx`, `BuyerQuotationsPage.tsx`, `MarketplaceCatalogPage.tsx`, `ProductDetailPage.tsx`, `SupplierDashboardPage.tsx`, `SupplierProductFormPage.tsx`, and `SupplierStorefrontPage.tsx`.
 - Regression suites in `frontend/src/__tests__/Step6FormSafety.test.tsx`, `frontend/src/__tests__/Step6WorkspaceReliability.test.tsx`, and `tests/e2e/step6_workspace_quality.spec.ts`, with the axe test dependency in `tests/e2e/package.json` and its lockfile.
 
 Step 6 is awaiting independent non-author review. Legacy pages retain their individual request patterns where the audit did not establish a concrete failure. Recoverable page-read failures on the changed non-polling screens use explicit Retry. Deployment should keep dynamically loaded assets available for clients still using the preceding HTML entry.
