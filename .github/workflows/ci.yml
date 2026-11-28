@@ -15,7 +15,8 @@ permissions:
 jobs:
   backend-and-migrations:
     name: Backend Migrations & Pytest
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 supplies the PostgreSQL 16 clients used by the server service below.
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
