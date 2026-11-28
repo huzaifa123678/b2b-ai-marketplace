@@ -51,7 +51,8 @@ The original archive-before-lock invitation-loss defect passed independent verif
 - Red `8837da48a5e4582b4a04e31ba003f0c70e3bdc55` reproduced five failures on disposable PostgreSQL 18. The three independent checks covered partial and composite retained indexes and concurrent schema modification. The two new checks covered missing history and backup credential exposure.
 - Green `1f2b04f0ac265d88b7bed2afbac7787aa6908d94` preserved the three independent tests byte-for-byte and kept both new Red assertions. Additional tests cover foreign-key dependency refusal, forward index recreation, and atomic rollback with duplicates.
 - The first Green CI run failed before backend tests because `ubuntu-latest` resolved to a release without `postgresql-client-16`. Commit `aa02d4066b658ea609bc96d9ee6d731b6e1acbf2` pins the backend job to Ubuntu 24.04, which provides the matching client. [Initial Green CI](https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/46148834721)
-- Publication is the commit introducing this report. Resolve its exact SHA with `git log --diff-filter=A -1 --format=%H -- docs/hardening/STEP5_FIX_ROUND1_REPORT.md`. Compare with `git ls-remote origin refs/heads/hardening-step5-database` at publication, then query Actions with `gh run list --commit <publication-sha>`. The handoff records the verified publication SHA and its exact CI run. [Branch CI](https://github.com/huzaifa123678/b2b-ai-marketplace/actions/workflows/ci.yml?query=branch%3Ahardening-step5-database)
+- The next CI run passed the PostgreSQL 16 migration round-trip and recovery tests. Two inherited access-log tests failed before their assertions because Uvicorn 0.55 expects `raw_path` in the request scope. The fixture now supplies the raw bytes a real request carries, with the same encoded query payloads and security assertions. [CI with the fixture failure](https://github.com/huzaifa123678/b2b-ai-marketplace/actions/runs/46149135235)
+- Resolve the publication SHA with `git log -1 --format=%H -- docs/hardening/STEP5_FIX_ROUND1_REPORT.md`. Compare with `git ls-remote origin refs/heads/hardening-step5-database` at publication, then query Actions with `gh run list --commit <publication-sha>`. The handoff records the verified publication SHA and its exact CI run. [Branch CI](https://github.com/huzaifa123678/b2b-ai-marketplace/actions/workflows/ci.yml?query=branch%3Ahardening-step5-database)
 
 ## Local verification
 
@@ -71,6 +72,7 @@ The original archive-before-lock invitation-loss defect passed independent verif
 - `backend/tests/test_step5_independent_review.py`
 - `backend/tests/test_step5_fix_round1.py`
 - `backend/tests/test_step5_integrity_and_recovery.py`
+- `backend/tests/test_stage2_independent_access_security.py` (Uvicorn scope fixture)
 - `.github/workflows/ci.yml`
 - `docs/hardening/STEP5_FIX_ROUND1_REPORT.md`
 
