@@ -484,7 +484,7 @@ export function AdminCatalogPage() {
               <div className="space-y-6 p-5">
                 <form
                   onSubmit={handleCreateCategory}
-                  className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-4"
+                  className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-4"
                 >
                   <input
                     type="text"
@@ -494,14 +494,14 @@ export function AdminCatalogPage() {
                     value={newCatName}
                     onChange={(e) => setNewCatName(e.target.value)}
                     placeholder="Category or subcategory name"
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                   />
                   <select
                     disabled={creatingCategory}
                     aria-label="Parent category"
                     value={newCatParent}
                     onChange={(e) => setNewCatParent(e.target.value)}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                   >
                     <option value="">Top-Level Category</option>
                     {categories.map((cat) => (
@@ -517,7 +517,7 @@ export function AdminCatalogPage() {
                     value={newCatDesc}
                     onChange={(e) => setNewCatDesc(e.target.value)}
                     placeholder="Optional description"
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                   />
                   <button
                     type="submit"

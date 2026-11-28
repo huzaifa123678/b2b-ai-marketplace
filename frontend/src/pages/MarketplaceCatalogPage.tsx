@@ -174,7 +174,7 @@ export function MarketplaceCatalogPage() {
             </button>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="relative sm:col-span-2">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
               <input
@@ -198,7 +198,7 @@ export function MarketplaceCatalogPage() {
                 setSubcategoryId("");
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="">All Categories</option>
               {categories.map((cat) => (
@@ -216,7 +216,7 @@ export function MarketplaceCatalogPage() {
                 setSubcategoryId(e.target.value);
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400"
             >
               <option value="">All Subcategories</option>
               {subcategories.map((sub) => (
@@ -233,7 +233,7 @@ export function MarketplaceCatalogPage() {
                 setSupplierId(e.target.value);
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="">All Suppliers</option>
               {suppliers.map((sup) => (
@@ -254,7 +254,7 @@ export function MarketplaceCatalogPage() {
                 setPage(1);
               }}
               placeholder="Min Price (PKR)"
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
 
             <input
@@ -268,7 +268,7 @@ export function MarketplaceCatalogPage() {
                 setPage(1);
               }}
               placeholder="Max Price (PKR)"
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
 
             <select
@@ -278,7 +278,7 @@ export function MarketplaceCatalogPage() {
                 setSortBy(e.target.value);
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="newest">Newest Listed</option>
               <option value="price_asc">Price: Low to High</option>
