@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { AuthProvider } from "../context/AuthContext";
+import { MonthlyOrderTrendsCard } from "../components/DashboardAnalytics";
 import { api, ApiError } from "../lib/api";
 import { AdminCatalogPage } from "../pages/AdminCatalogPage";
 import { SupplierProductFormPage } from "../pages/SupplierProductFormPage";
@@ -79,4 +80,9 @@ it("requires confirmation before deleting a product image", async () => {
   expect(remove).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: /Delete/ }));
   expect(remove).toHaveBeenCalledWith("product", "image");
+});
+
+it("describes monthly trends as including placed orders before delivery", () => {
+  render(<MonthlyOrderTrendsCard trends={[]} />);
+  expect(screen.getByText(/monthly totals appear once orders are placed/i)).toBeVisible();
 });
