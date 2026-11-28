@@ -1,7 +1,8 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { LoadingSpinner } from "./components/LoadingSpinner";
 import { ProtectedRoute } from "./components/ProtectedRoute";
+import { createLazyRoute, RouteErrorBoundary } from "./components/RouteErrorBoundary";
 import { AuthProvider } from "./context/AuthContext";
 import { AdminDashboardPage } from "./pages/AdminDashboardPage";
 import { BuyerDashboardPage } from "./pages/BuyerDashboardPage";
@@ -22,11 +23,11 @@ import { SupplierStorefrontPage } from "./pages/SupplierStorefrontPage";
 import { UnauthorizedPage } from "./pages/UnauthorizedPage";
 
 // Workflow screens load only after their route and role guard are selected.
-const AdminCatalogPage = lazy(() => import("./pages/AdminCatalogPage").then((module) => ({ default: module.AdminCatalogPage })));
-const BuyerOrdersPage = lazy(() => import("./pages/BuyerOrdersPage").then((module) => ({ default: module.BuyerOrdersPage })));
-const BuyerQuotationsPage = lazy(() => import("./pages/BuyerQuotationsPage").then((module) => ({ default: module.BuyerQuotationsPage })));
-const SupplierOrdersPage = lazy(() => import("./pages/SupplierOrdersPage").then((module) => ({ default: module.SupplierOrdersPage })));
-const SupplierProductFormPage = lazy(() => import("./pages/SupplierProductFormPage").then((module) => ({ default: module.SupplierProductFormPage })));
+const AdminCatalogPage = createLazyRoute(() => import("./pages/AdminCatalogPage").then((module) => ({ default: module.AdminCatalogPage })));
+const BuyerOrdersPage = createLazyRoute(() => import("./pages/BuyerOrdersPage").then((module) => ({ default: module.BuyerOrdersPage })));
+const BuyerQuotationsPage = createLazyRoute(() => import("./pages/BuyerQuotationsPage").then((module) => ({ default: module.BuyerQuotationsPage })));
+const SupplierOrdersPage = createLazyRoute(() => import("./pages/SupplierOrdersPage").then((module) => ({ default: module.SupplierOrdersPage })));
+const SupplierProductFormPage = createLazyRoute(() => import("./pages/SupplierProductFormPage").then((module) => ({ default: module.SupplierProductFormPage })));
 
 export function AppRoutes() {
   const routes = (
@@ -208,9 +209,11 @@ export function AppRoutes() {
     </Routes>
   );
   return (
-    <Suspense fallback={<LoadingSpinner label="Loading workspace..." />}>
-      {routes}
-    </Suspense>
+    <RouteErrorBoundary>
+      <Suspense fallback={<LoadingSpinner label="Loading workspace..." />}>
+        {routes}
+      </Suspense>
+    </RouteErrorBoundary>
   );
 }
 
