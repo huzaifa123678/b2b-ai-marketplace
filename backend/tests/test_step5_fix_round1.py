@@ -6,11 +6,62 @@ from urllib.parse import quote
 from alembic import command
 import pytest
 from sqlalchemy import make_url, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from tests import test_step5_integrity_and_recovery as recovery
 from tests.conftest import TEST_DB_URL
 from tests.test_stage3a_rfq import _create_product, _register_buyer, _register_supplier
 from tests.test_stage3c_orders import _create_accepted_quotation
+from tests.test_step5_independent_review import schema_at_0013
+
+
+def test_0014_refuses_to_drop_a_constraint_backing_a_foreign_key(schema_at_0013):
+    isolated, config = schema_at_0013
+    with isolated.begin() as connection:
+        connection.execute(text("DROP INDEX ix_users_email"))
+        connection.execute(text("CREATE TABLE user_email_fk (email VARCHAR(255) REFERENCES users(email))"))
+        connection.execute(text("CREATE UNIQUE INDEX ix_users_email ON users(email)"))
+
+    with pytest.raises(DBAPIError, match="uq_users_email.*dependencies differ"):
+        command.upgrade(config, "0014_step5_db_schema_hardening")
+
+    with isolated.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0013_step3_category_collation"
+        assert connection.scalar(text(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid='user_email_fk'::regclass AND contype='f'"
+        )) == 1
+
+
+@pytest.mark.parametrize("duplicates", [False, True], ids=["repair", "atomic-conflict"])
+def test_0015_reconciles_missing_legacy_indexes_without_mutating_rows(schema_at_0013, duplicates):
+    isolated, config = schema_at_0013
+    command.upgrade(config, "0014_step5_db_schema_hardening")
+    seed = text(
+        "INSERT INTO users (id, email, password_hash, full_name, role_id, is_active) "
+        "SELECT gen_random_uuid(), 'legacy-index@example.com', 'fixture', 'Fixture', id, false "
+        "FROM roles WHERE name = 'BUYER'"
+    )
+    with isolated.begin() as connection:
+        connection.execute(text("DROP INDEX ix_roles_name"))
+        connection.execute(text("DROP INDEX ix_users_email"))
+        connection.execute(seed)
+        if duplicates:
+            connection.execute(seed)
+
+    if duplicates:
+        with pytest.raises(IntegrityError, match="ix_users_email"):
+            command.upgrade(config, "head")
+        with isolated.connect() as connection:
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0014_step5_db_schema_hardening"
+            assert connection.scalar(text("SELECT to_regclass('ix_roles_name')")) is None
+            assert connection.scalar(text("SELECT count(*) FROM users WHERE email='legacy-index@example.com'")) == 2
+    else:
+        command.upgrade(config, "head")
+        with isolated.connect() as connection:
+            assert connection.scalar(text("SELECT to_regclass('ix_roles_name')")) is not None
+            assert connection.scalar(text("SELECT count(*) FROM users WHERE email='legacy-index@example.com'")) == 1
+            with pytest.raises(IntegrityError, match="ix_users_email"):
+                connection.execute(seed)
 
 
 def test_legacy_0014_repairs_missing_history_and_preserves_original_events(

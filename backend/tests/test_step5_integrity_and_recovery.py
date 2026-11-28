@@ -5,12 +5,12 @@ and `pg_dump` / `pg_restore` backup-and-recovery verification suite.
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from alembic import command
@@ -18,6 +18,8 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from fastapi.testclient import TestClient
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -79,6 +81,42 @@ def _pg_tool_major_version(tool_path: str) -> int | None:
         if head.isdigit():
             return int(head)
     return None
+
+
+def _run_pg_backup_tool(tool: str, db_url: str, *args: str) -> None:
+    try:
+        connection = conninfo_to_dict(db_url.replace("postgresql+psycopg://", "postgresql://", 1))
+    except ProgrammingError:
+        raise RuntimeError("Invalid PostgreSQL backup connection settings") from None
+    child_env = os.environ.copy()
+    password = connection.pop("password", None)
+    if "sslpassword" in connection:
+        raise RuntimeError("Use a PostgreSQL service definition for encrypted client key credentials")
+    if password is not None:
+        child_env["PGPASSWORD"] = password
+    secret = child_env.get("PGPASSWORD")
+
+    try:
+        subprocess.run(
+            [tool, "--dbname", make_conninfo(**connection), *args],
+            env=child_env, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    except subprocess.CalledProcessError as failure:
+        diagnostic = (failure.stderr or failure.stdout or "No diagnostic output").strip()
+        if secret:
+            for value in (secret, quote(secret, safe=""), quote_plus(secret, safe="")):
+                diagnostic = diagnostic.replace(value, "[redacted]")
+        raise RuntimeError(f"{Path(tool).stem} exited with status {failure.returncode}: {diagnostic}") from None
+
+
+def _category_index_definitions(connection) -> list:
+    return connection.execute(text(
+        "SELECT index_class.relname, pg_get_indexdef(index_class.oid) FROM pg_index i "
+        "JOIN pg_class index_class ON index_class.oid = i.indexrelid "
+        "WHERE i.indrelid = 'categories'::regclass AND index_class.relname IN "
+        "('uq_categories_root_normalized_name', 'uq_categories_child_parent_normalized_name') "
+        "ORDER BY index_class.relname"
+    )).all()
 
 
 def test_db_uniqueness_enforced_across_all_seven_reconciled_columns(db_session: Session) -> None:
@@ -624,7 +662,6 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
     schema_name = "step5_backup_restore_schema"
     boot_url = _url_with_search_path(TEST_DB_URL, f"{schema_name},public")
     strict_url = _url_with_search_path(TEST_DB_URL, schema_name)
-    raw_dsn = TEST_DB_URL.replace("postgresql+psycopg://", "postgresql://")
     admin_engine = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
     with admin_engine.begin() as conn:
         server_version_num = int(conn.execute(text("SHOW server_version_num")).scalar_one())
@@ -637,10 +674,6 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
                 "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
             )
         )
-
-    pg_dump_bin = _find_pg_tool("pg_dump", server_major=server_major)
-    pg_restore_bin = _find_pg_tool("pg_restore", server_major=server_major)
-    restore_major = _pg_tool_major_version(pg_restore_bin)
 
     schema_engine = create_engine(strict_url, pool_pre_ping=True, future=True)
     all_tables = (
@@ -664,6 +697,11 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
     )
 
     try:
+        pg_dump_bin = _find_pg_tool("pg_dump", server_major=server_major)
+        pg_restore_bin = _find_pg_tool("pg_restore", server_major=server_major)
+        for tool in (pg_dump_bin, pg_restore_bin):
+            major = _pg_tool_major_version(tool)
+            assert major == server_major, f"{Path(tool).stem} major {major} must match server major {server_major}"
         boot_cfg = _make_alembic_config(monkeypatch, boot_url)
         command.upgrade(boot_cfg, "head")
 
@@ -771,27 +809,16 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
                 tbl: conn.execute(text(f'SELECT count(*) FROM "{tbl}"')).scalar_one()
                 for tbl in all_tables
             }
+            category_indexes = _category_index_definitions(conn)
+            assert len(category_indexes) == 2
 
         schema_engine.dispose()
 
         with tempfile.TemporaryDirectory(prefix="b2b_step5_backup_") as tmpdir:
             dump_path = Path(tmpdir) / "step5_backup.dump"
-            subprocess.run(
-                [
-                    pg_dump_bin,
-                    "--dbname",
-                    raw_dsn,
-                    "--schema",
-                    schema_name,
-                    "--format=custom",
-                    "--no-owner",
-                    "--no-privileges",
-                    "--file",
-                    str(dump_path),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
+            _run_pg_backup_tool(
+                pg_dump_bin, TEST_DB_URL, "--schema", schema_name, "--format=custom",
+                "--no-owner", "--no-privileges", "--file", str(dump_path),
             )
             assert dump_path.exists() and dump_path.stat().st_size > 0
 
@@ -799,46 +826,9 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
             with admin_engine.begin() as conn:
                 conn.execute(text(f'DROP SCHEMA "{schema_name}" CASCADE'))
 
-            if restore_major is not None and restore_major > server_major:
-                # When runner has a newer pg_dump/pg_restore client (e.g. PG 17 client against
-                # PG 16 server), render the custom archive via pg_restore in raw bytes (avoiding
-                # text universal-newline / splitlines() mangling of \r, \v, \f, \u2028, \u2029
-                # inside category normalization index literals) and strip PG 17+ GUC
-                # `SET transaction_timeout` before replaying with psql ON_ERROR_STOP=1.
-                psql_bin = _find_pg_tool("psql", server_major=server_major)
-                rendered = subprocess.run(
-                    [pg_restore_bin, "--no-owner", "--no-privileges", "-f", "-", str(dump_path)],
-                    check=True,
-                    capture_output=True,
-                )
-                filtered_sql_bytes = re.sub(
-                    rb"(?m)^SET transaction_timeout\b[^\r\n]*\r?\n?",
-                    b"",
-                    rendered.stdout,
-                )
-                sql_path = Path(tmpdir) / "step5_filtered_restore.sql"
-                sql_path.write_bytes(filtered_sql_bytes)
-                res_proc = subprocess.run(
-                    [psql_bin, "--dbname", raw_dsn, "-v", "ON_ERROR_STOP=1", "-f", str(sql_path)],
-                    capture_output=True,
-                    text=True,
-                )
-                assert res_proc.returncode == 0, f"psql restore failed:\n{res_proc.stderr}"
-            else:
-                res_proc = subprocess.run(
-                    [
-                        pg_restore_bin,
-                        "--dbname",
-                        raw_dsn,
-                        "--no-owner",
-                        "--no-privileges",
-                        "--exit-on-error",
-                        str(dump_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                assert res_proc.returncode == 0, f"pg_restore failed:\n{res_proc.stderr}"
+            _run_pg_backup_tool(
+                pg_restore_bin, TEST_DB_URL, "--no-owner", "--no-privileges", "--exit-on-error", str(dump_path),
+            )
 
         restored_engine = create_engine(strict_url, pool_pre_ping=True, future=True)
         try:
@@ -848,6 +838,7 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
                     for tbl in all_tables
                 }
                 assert after_counts == before_counts
+                assert _category_index_definitions(conn) == category_indexes
 
                 # Migration revision consistency
                 rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -875,6 +866,14 @@ def test_postgresql_pg_dump_and_pg_restore_preserves_schema_counts_revision_and_
                 assert active_sum == 15
 
                 # Uniqueness & GiST exclusion constraints remain active after restore
+                with pytest.raises(IntegrityError) as duplicate_category:
+                    with conn.begin_nested():
+                        conn.execute(text(
+                            "INSERT INTO categories (id, slug, name) "
+                            "SELECT gen_random_uuid(), 'restore-test-duplicate', chr(8232) || name || chr(160) "
+                            "FROM categories WHERE id = :category_id"
+                        ), {"category_id": cat_id})
+                assert duplicate_category.value.orig.diag.constraint_name == "uq_categories_root_normalized_name"
                 with pytest.raises(IntegrityError):
                     with conn.begin_nested():
                         conn.execute(

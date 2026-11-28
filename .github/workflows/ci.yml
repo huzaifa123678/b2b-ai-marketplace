@@ -70,6 +70,13 @@ jobs:
           conn.close()
           "
 
+      - name: Ensure PostgreSQL 16 backup clients are available
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ] || [ ! -x /usr/lib/postgresql/16/bin/pg_restore ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client-16
+          fi
+
       - name: Verify Alembic migrations round-trip on CI PostgreSQL
         working-directory: backend
         env:
