@@ -521,8 +521,8 @@ class DistributedUploadConcurrencyLimiter:
     Combines durable `rate_limit_events` rows (`scope='upload_slot'`, `is_in_flight=True`) with
     per-worker autocommit PostgreSQL session-level advisory locks (`upload_slot_owner:{reservation_id}`)
     and periodic lease renewal:
-    - Active uploads NEVER lose their capacity reservation while the owning worker is alive, even
-      if the upload runs longer than the initial lease window or background cleanup runs.
+    - Pending and active reservations retain their advisory locks while the owning PostgreSQL
+      session is healthy, even if an upload outlasts its lease or background cleanup runs.
     - The liveness connection uses `AUTOCOMMIT` (no open database transactions, zero snapshot pinning).
     - If a worker crashes or drops its DB connection, PostgreSQL automatically releases the session
       advisory lock so expired reservations are safely and non-blockingly reclaimed via
@@ -539,32 +539,48 @@ class DistributedUploadConcurrencyLimiter:
     def __init__(self) -> None:
         self._liveness_lock = threading.Lock()
         self._liveness_conn: Connection | None = None
-        self._active_reservations: dict[str, float] = {}
+        # Every entry belongs to the current PostgreSQL session. None means the
+        # lock is held while the reservation is being acquired or released.
+        self._owned_reservations: dict[str, float | None] = {}
 
     def _owner_lock_key(self, reservation_id: str) -> str:
         return f"{self.OWNER_LOCK_PREFIX}{reservation_id}"
 
-    def _ensure_liveness_conn_locked(self, bind) -> Connection:
-        """Return a live autocommit PostgreSQL connection (caller must hold `_liveness_lock`)."""
-        if self._liveness_conn is not None and not self._liveness_conn.closed:
+    def _live_liveness_conn_locked(self) -> Connection | None:
+        """Probe the current session without letting SQLAlchemy reconnect an invalidated handle."""
+        conn = self._liveness_conn
+        if conn is None:
+            return None
+        if not conn.closed and not conn.invalidated:
             try:
-                self._liveness_conn.execute(text("SELECT 1"))
-                return self._liveness_conn
+                conn.execute(text("SELECT 1"))
+                return conn
             except SQLAlchemyError:
-                self._drop_liveness_conn_locked()
+                pass
+        self._drop_liveness_conn_locked()
+        return None
+
+    def _ensure_liveness_conn_locked(self, bind) -> Connection:
+        conn = self._live_liveness_conn_locked()
+        if conn is not None:
+            return conn
         raw_conn = bind.connect()
-        self._liveness_conn = raw_conn.execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            self._liveness_conn = raw_conn.execution_options(isolation_level="AUTOCOMMIT")
+        except Exception:
+            raw_conn.close()
+            raise
         return self._liveness_conn
 
-    def _drop_liveness_conn_locked(self, *, invalidate: bool = True) -> None:
+    def _drop_liveness_conn_locked(self) -> None:
         conn = self._liveness_conn
         self._liveness_conn = None
+        self._owned_reservations.clear()
         if conn is not None:
-            if invalidate:
-                try:
-                    conn.invalidate()
-                except Exception:
-                    pass
+            try:
+                conn.invalidate()
+            except Exception:
+                pass
             try:
                 conn.close()
             except Exception:
@@ -575,28 +591,40 @@ class DistributedUploadConcurrencyLimiter:
 
         When `force=True` (default), invalidates the underlying DBAPI socket so PostgreSQL
         immediately drops any session-level advisory locks instead of returning the connection
-        to the SQLAlchemy pool. When `force=False`, closes only if no reservations are active.
+        to the SQLAlchemy pool. When `force=False`, closes only if no owner locks are held.
         """
         with self._liveness_lock:
-            if not force and self._active_reservations:
+            if not force and self._owned_reservations:
                 return
-            self._active_reservations.clear()
-            self._drop_liveness_conn_locked(invalidate=True)
+            self._drop_liveness_conn_locked()
 
     def _acquire_owner_liveness_lock(self, bind, reservation_id: str) -> bool:
         with self._liveness_lock:
             conn = self._ensure_liveness_conn_locked(bind)
-            acquired = conn.scalar(
-                text("SELECT pg_try_advisory_lock(hashtextextended(:owner_key, 0))"),
-                {"owner_key": self._owner_lock_key(reservation_id)},
-            )
+            try:
+                acquired = conn.scalar(
+                    text("SELECT pg_try_advisory_lock(hashtextextended(:owner_key, 0))"),
+                    {"owner_key": self._owner_lock_key(reservation_id)},
+                )
+            except SQLAlchemyError:
+                # The server may have taken the lock before the client saw the error.
+                self._drop_liveness_conn_locked()
+                raise
+            if acquired:
+                self._owned_reservations[reservation_id] = None
+            elif not self._owned_reservations:
+                self._drop_liveness_conn_locked()
             return bool(acquired)
 
     def _release_owner_liveness_lock(self, reservation_id: str) -> None:
         with self._liveness_lock:
-            self._active_reservations.pop(reservation_id, None)
+            if reservation_id not in self._owned_reservations:
+                return
+            del self._owned_reservations[reservation_id]
             conn = self._liveness_conn
-            if conn is not None and not conn.closed:
+            if conn is None or conn.closed or conn.invalidated or not self._owned_reservations:
+                self._drop_liveness_conn_locked()
+            else:
                 try:
                     conn.execute(
                         text("SELECT pg_advisory_unlock(hashtextextended(:owner_key, 0))"),
@@ -604,13 +632,12 @@ class DistributedUploadConcurrencyLimiter:
                     )
                 except SQLAlchemyError:
                     self._drop_liveness_conn_locked()
-            if not self._active_reservations:
-                self._drop_liveness_conn_locked()
 
     def get_lease_seconds(self, reservation_id: str) -> float:
         with self._liveness_lock:
-            if reservation_id in self._active_reservations:
-                return self._active_reservations[reservation_id]
+            lease_seconds = self._owned_reservations.get(reservation_id)
+            if lease_seconds is not None:
+                return lease_seconds
         settings = get_settings()
         read_timeout = float(getattr(settings, "UPLOAD_READ_TIMEOUT_SECONDS", 30.0))
         return max(read_timeout + 60.0, 120.0)
@@ -633,6 +660,7 @@ class DistributedUploadConcurrencyLimiter:
 
         reservation_id = uuid4().hex
         owner_locked = False
+        handed_off = False
         try:
             with _rate_limit_session() as db:
                 bind = db.get_bind()
@@ -668,8 +696,6 @@ class DistributedUploadConcurrencyLimiter:
                 )
                 if active_count >= limit:
                     db.commit()
-                    self._release_owner_liveness_lock(reservation_id)
-                    owner_locked = False
                     return False, None
 
                 db.add(
@@ -683,14 +709,19 @@ class DistributedUploadConcurrencyLimiter:
                     )
                 )
                 db.commit()
-                with self._liveness_lock:
-                    self._active_reservations[reservation_id] = float(lease_seconds)
-                return True, reservation_id
+
+            with self._liveness_lock:
+                if reservation_id not in self._owned_reservations or self._live_liveness_conn_locked() is None:
+                    return False, None
+                self._owned_reservations[reservation_id] = float(lease_seconds)
+                handed_off = True
+            return True, reservation_id
         except SQLAlchemyError as exc:
-            if owner_locked:
-                self._release_owner_liveness_lock(reservation_id)
             _handle_store_failure("acquire_upload_slot", self.SCOPE, exc)
             return True, f"failopen-{uuid4().hex}"
+        finally:
+            if owner_locked and not handed_off:
+                self._release_owner_liveness_lock(reservation_id)
 
     def renew(
         self,
@@ -708,20 +739,12 @@ class DistributedUploadConcurrencyLimiter:
             return True
 
         with self._liveness_lock:
-            if reservation_id not in self._active_reservations:
+            active_lease = self._owned_reservations.get(reservation_id)
+            if active_lease is None:
                 return False
-            effective_lease = (
-                float(lease_seconds)
-                if lease_seconds is not None
-                else self._active_reservations[reservation_id]
-            )
-            conn = self._liveness_conn
-            if conn is None or conn.closed:
-                return False
-            try:
-                conn.execute(text("SELECT 1"))
-            except SQLAlchemyError:
-                self._drop_liveness_conn_locked()
+            effective_lease = float(lease_seconds) if lease_seconds is not None else active_lease
+            conn = self._live_liveness_conn_locked()
+            if conn is None:
                 return False
 
         try:
@@ -737,7 +760,14 @@ class DistributedUploadConcurrencyLimiter:
                     .values(expires_at=now_utc + timedelta(seconds=effective_lease))
                 )
                 db.commit()
-                return int(result.rowcount or 0) == 1
+            if result.rowcount != 1:
+                return False
+            with self._liveness_lock:
+                return (
+                    self._liveness_conn is conn
+                    and self._owned_reservations.get(reservation_id) is not None
+                    and self._live_liveness_conn_locked() is conn
+                )
         except SQLAlchemyError as exc:
             log_structured_event(
                 rate_limit_logger,
@@ -751,11 +781,16 @@ class DistributedUploadConcurrencyLimiter:
     def release(self, reservation_id: str | None) -> None:
         if not reservation_id or reservation_id.startswith("failopen-"):
             return
+        with self._liveness_lock:
+            if self._owned_reservations.get(reservation_id) is None:
+                return
+            self._owned_reservations[reservation_id] = None
         try:
             with _rate_limit_session() as db:
                 db.execute(
                     delete(RateLimitEvent).where(
                         RateLimitEvent.scope == self.SCOPE,
+                        RateLimitEvent.bucket_key == self.BUCKET_KEY,
                         RateLimitEvent.reservation_id == reservation_id,
                     )
                 )
