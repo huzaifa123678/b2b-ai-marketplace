@@ -546,7 +546,7 @@ class DistributedUploadConcurrencyLimiter:
     def _owner_lock_key(self, reservation_id: str) -> str:
         return f"{self.OWNER_LOCK_PREFIX}{reservation_id}"
 
-    def _live_liveness_conn_locked(self) -> Connection | None:
+    def _probe_liveness_conn_locked(self) -> Connection | None:
         """Probe the current session without letting SQLAlchemy reconnect an invalidated handle."""
         conn = self._liveness_conn
         if conn is None:
@@ -561,7 +561,7 @@ class DistributedUploadConcurrencyLimiter:
         return None
 
     def _ensure_liveness_conn_locked(self, bind) -> Connection:
-        conn = self._live_liveness_conn_locked()
+        conn = self._probe_liveness_conn_locked()
         if conn is not None:
             return conn
         raw_conn = bind.connect()
@@ -624,14 +624,14 @@ class DistributedUploadConcurrencyLimiter:
             conn = self._liveness_conn
             if conn is None or conn.closed or conn.invalidated or not self._owned_reservations:
                 self._drop_liveness_conn_locked()
-            else:
-                try:
-                    conn.execute(
-                        text("SELECT pg_advisory_unlock(hashtextextended(:owner_key, 0))"),
-                        {"owner_key": self._owner_lock_key(reservation_id)},
-                    )
-                except SQLAlchemyError:
-                    self._drop_liveness_conn_locked()
+                return
+            try:
+                conn.execute(
+                    text("SELECT pg_advisory_unlock(hashtextextended(:owner_key, 0))"),
+                    {"owner_key": self._owner_lock_key(reservation_id)},
+                )
+            except SQLAlchemyError:
+                self._drop_liveness_conn_locked()
 
     def get_lease_seconds(self, reservation_id: str) -> float:
         with self._liveness_lock:
@@ -711,7 +711,10 @@ class DistributedUploadConcurrencyLimiter:
                 db.commit()
 
             with self._liveness_lock:
-                if reservation_id not in self._owned_reservations or self._live_liveness_conn_locked() is None:
+                if (
+                    reservation_id not in self._owned_reservations
+                    or self._probe_liveness_conn_locked() is None
+                ):
                     return False, None
                 self._owned_reservations[reservation_id] = float(lease_seconds)
                 handed_off = True
@@ -743,7 +746,7 @@ class DistributedUploadConcurrencyLimiter:
             if active_lease is None:
                 return False
             effective_lease = float(lease_seconds) if lease_seconds is not None else active_lease
-            conn = self._live_liveness_conn_locked()
+            conn = self._probe_liveness_conn_locked()
             if conn is None:
                 return False
 
@@ -766,7 +769,7 @@ class DistributedUploadConcurrencyLimiter:
                 return (
                     self._liveness_conn is conn
                     and self._owned_reservations.get(reservation_id) is not None
-                    and self._live_liveness_conn_locked() is conn
+                    and self._probe_liveness_conn_locked() is conn
                 )
         except SQLAlchemyError as exc:
             log_structured_event(
