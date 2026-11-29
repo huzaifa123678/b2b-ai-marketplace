@@ -13,7 +13,7 @@ export function ProtectedRoute({
   allowedRoles,
   children,
 }: ProtectedRouteProps) {
-  const { user, loading, isAuthenticated } = useAuth();
+  const { user, loading, isAuthenticated, sessionKey } = useAuth();
   const location = useLocation();
 
   if (loading) {
@@ -32,5 +32,5 @@ export function ProtectedRoute({
     return <Navigate to="/unauthorized" replace />;
   }
 
-  return <>{children}</>;
+  return <React.Fragment key={sessionKey}>{children}</React.Fragment>;
 }

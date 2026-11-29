@@ -321,6 +321,7 @@ def invite_suppliers_to_rfq(
         select(RFQ)
         .where(RFQ.id == rfq_id, RFQ.buyer_id == buyer.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if rfq is None:
         exists_row = db.scalar(select(RFQ.id).where(RFQ.id == rfq_id))
@@ -430,6 +431,7 @@ def cancel_buyer_rfq(
         select(RFQ)
         .where(RFQ.id == rfq_id, RFQ.buyer_id == buyer.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if rfq is None:
         exists_row = db.scalar(select(RFQ.id).where(RFQ.id == rfq_id))
@@ -549,6 +551,7 @@ def decline_supplier_rfq(
         select(RFQ)
         .where(RFQ.id == rfq_id, RFQ.supplier_id == supplier.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if rfq is None:
         exists_row = db.scalar(select(RFQ.id).where(RFQ.id == rfq_id))

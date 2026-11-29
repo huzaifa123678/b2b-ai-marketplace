@@ -2,17 +2,44 @@
 
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Index, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
+
+# The trim set is independent of locale. PostgreSQL applies the database collation
+# to lowercase comparison keys, including the keys in the indexes below.
+CATEGORY_TRIM_CHARS = (
+    " \t\n\r\v\f\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+CATEGORY_NORMALIZED_NAME_SQL = f"lower(btrim(name::text, '{CATEGORY_TRIM_CHARS}'::text))"
+
+
+def strip_category_name(name: str) -> str:
+    """Trim leading/trailing ASCII and Unicode whitespace using the shared DB normalization set."""
+    return name.strip(CATEGORY_TRIM_CHARS)
 
 
 class Category(Base, TimestampMixin):
     __tablename__ = "categories"
     __table_args__ = (
         UniqueConstraint("parent_id", "name", name="uq_categories_parent_name"),
+        Index(
+            "uq_categories_root_normalized_name",
+            text(CATEGORY_NORMALIZED_NAME_SQL),
+            unique=True,
+            postgresql_where=text("parent_id IS NULL"),
+        ),
+        Index(
+            "uq_categories_child_parent_normalized_name",
+            "parent_id",
+            text(CATEGORY_NORMALIZED_NAME_SQL),
+            unique=True,
+            postgresql_where=text("parent_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)

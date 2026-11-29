@@ -1,14 +1,17 @@
 """Marketplace catalog browsing, search, bulk pricing, storefronts, and safe image serving."""
 
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.uploads import resolve_stored_image_path
+from app.core.validation import reject_nul_chars_optional
 from app.db.session import get_db
 from app.models import User
 from app.schemas.marketplace import (
@@ -26,14 +29,24 @@ router = APIRouter(prefix="/marketplace", tags=["Marketplace"])
 
 @router.get("/products", response_model=PaginatedProductsResponse)
 def list_marketplace_products(
-    q: str | None = Query(default=None, max_length=150),
+    q: Annotated[str | None, Query(max_length=150), AfterValidator(reject_nul_chars_optional)] = None,
     category_id: UUID | None = Query(default=None),
     subcategory_id: UUID | None = Query(default=None),
     supplier_id: UUID | None = Query(default=None),
-    min_price: Decimal | None = Query(default=None, ge=Decimal("0")),
-    max_price: Decimal | None = Query(default=None, ge=Decimal("0")),
+    min_price: Decimal | None = Query(
+        default=None,
+        ge=Decimal("0"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    ),
+    max_price: Decimal | None = Query(
+        default=None,
+        ge=Decimal("0"),
+        le=Decimal("9999999999.99"),
+        allow_inf_nan=False,
+    ),
     sort_by: str = Query(default="newest", pattern="^(newest|price_asc|price_desc|name_asc)$"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=12, ge=1, le=50),
     _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
+from app.core.validation import reject_nul_chars
+from app.models.category import strip_category_name
 from app.schemas.auth import normalize_optional_str
 
 # Strict integer types reject JSON booleans (true/false) and fractional floats
@@ -53,7 +55,8 @@ class CategoryCreateRequest(BaseModel):
     @field_validator("name")
     @classmethod
     def clean_name(cls, value: str) -> str:
-        cleaned = value.strip()
+        reject_nul_chars(value)
+        cleaned = strip_category_name(value)
         if len(cleaned) < 2:
             raise ValueError("Category name must be at least 2 characters.")
         return cleaned
@@ -76,7 +79,8 @@ class CategoryUpdateRequest(BaseModel):
     def clean_name(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
+        reject_nul_chars(value)
+        cleaned = strip_category_name(value)
         if len(cleaned) < 2:
             raise ValueError("Category name must be at least 2 characters.")
         return cleaned
@@ -85,6 +89,13 @@ class CategoryUpdateRequest(BaseModel):
     @classmethod
     def clean_description(cls, value: str | None) -> str | None:
         return normalize_optional_str(value)
+
+    @model_validator(mode="after")
+    def reject_explicit_null_on_required_fields(self) -> "CategoryUpdateRequest":
+        for field_name in ("name", "is_active"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null.")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +209,7 @@ class ProductCreateRequest(BaseModel):
     @field_validator("name", "description", "unit_of_measure")
     @classmethod
     def clean_required(cls, value: str) -> str:
+        reject_nul_chars(value)
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Field cannot be blank.")
@@ -240,6 +252,7 @@ class ProductUpdateRequest(BaseModel):
     def clean_optional_non_blank(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        reject_nul_chars(value)
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Field cannot be blank.")
@@ -249,6 +262,25 @@ class ProductUpdateRequest(BaseModel):
     @classmethod
     def clean_sku(cls, value: str | None) -> str | None:
         return normalize_optional_str(value)
+
+    @model_validator(mode="after")
+    def reject_explicit_null_on_non_nullable_fields(self) -> "ProductUpdateRequest":
+        non_nullable = (
+            "name",
+            "description",
+            "category_id",
+            "unit_of_measure",
+            "base_price_pkr",
+            "min_order_quantity",
+            "is_active",
+            "available_quantity",
+            "low_stock_threshold",
+            "pricing_tiers",
+        )
+        for field_name in non_nullable:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null.")
+        return self
 
 
 class ProductSupplierSummary(BaseModel):

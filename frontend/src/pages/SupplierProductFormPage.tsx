@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -39,6 +39,8 @@ export function SupplierProductFormPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [deletingImage, setDeletingImage] = useState(false);
+  const deletingImageRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -314,15 +316,22 @@ export function SupplierProductFormPage() {
   };
 
   const handleDeleteImage = async (imageId: string) => {
-    if (!activeProductId) return;
+    if (!activeProductId || deletingImageRef.current || !window.confirm("Delete this product image?")) return;
+    deletingImageRef.current = true;
+    setDeletingImage(true);
     setError(null);
+    setSuccess(null);
     try {
       await api.deleteProductImage(activeProductId, imageId);
       setImages((prev) => prev.filter((img) => img.id !== imageId));
+      setSuccess("Product image deleted.");
     } catch (err) {
       setError(
         err instanceof ApiError ? err.message : "Unable to remove image."
       );
+    } finally {
+      deletingImageRef.current = false;
+      setDeletingImage(false);
     }
   };
 
@@ -720,8 +729,10 @@ export function SupplierProductFormPage() {
                       </span>
                       <button
                         type="button"
+                        disabled={deletingImage}
+                        aria-label={`Delete image ${img.original_filename}`}
                         onClick={() => handleDeleteImage(img.id)}
-                        className="text-red-600 hover:underline"
+                        className="rounded px-1 py-1 text-red-700 hover:underline disabled:opacity-50"
                       >
                         Delete
                       </button>

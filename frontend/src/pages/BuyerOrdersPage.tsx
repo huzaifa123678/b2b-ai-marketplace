@@ -4,38 +4,48 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  History,
+  Mail,
   MapPin,
   Package,
+  Phone,
+  RefreshCw,
+  Search,
   ShieldCheck,
   ShoppingBag,
   Store,
+  Truck,
   XCircle,
 } from "lucide-react";
 import { AlertBanner } from "../components/AlertBanner";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
-import { api, ApiError } from "../lib/api";
+import {
+  formatShortTimestamp,
+  OrderTimeline,
+  orderStatusBadgeClass,
+} from "../components/OrderTimeline";
+import { api, ApiError, isAbortError, withRequestSignal } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { OrderDetail, OrderStatus, ReservationStatus } from "../types/order";
 
 const STATUS_FILTERS: Array<{ label: string; value: OrderStatus | "ALL" }> = [
   { label: "All Orders", value: "ALL" },
   { label: "Confirmed", value: "CONFIRMED" },
+  { label: "Processing", value: "PROCESSING" },
+  { label: "Shipped", value: "SHIPPED" },
+  { label: "Delivered", value: "DELIVERED" },
   { label: "Cancelled", value: "CANCELLED" },
 ];
 
-function orderStatusBadgeClass(status: OrderStatus): string {
-  switch (status) {
-    case "CONFIRMED":
-      return "bg-emerald-100 text-emerald-800";
-    case "CANCELLED":
-      return "bg-rose-100 text-rose-800";
-    default:
-      return "bg-slate-100 text-slate-700";
-  }
-}
+const POLL_INTERVAL_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 30_000;
 
-function reservationBadge(status: ReservationStatus, qty: number, uom: string): {
+function reservationBadge(
+  status: ReservationStatus,
+  qty: number,
+  uom: string
+): {
   label: string;
   className: string;
 } {
@@ -64,12 +74,16 @@ export function BuyerOrdersPage() {
   const focusedOrderId = paramOrderId || searchParams.get("order_id") || "";
 
   const [statusFilter, setStatusFilter] = useState<OrderStatus | "ALL">("ALL");
+  const [searchInput, setSearchInput] = useState("");
+  const [appliedQuery, setAppliedQuery] = useState("");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [orders, setOrders] = useState<OrderDetail[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const [cancelDrafts, setCancelDrafts] = useState<Record<string, string>>({});
@@ -77,39 +91,152 @@ export function BuyerOrdersPage() {
   const [staleConflictIds, setStaleConflictIds] = useState<Record<string, boolean>>({});
 
   const requestSeqRef = useRef(0);
+  const inFlightSeqRef = useRef<number | null>(null);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const requestTimeoutRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const statusFilterRef = useRef<OrderStatus | "ALL">(statusFilter);
+  const appliedQueryRef = useRef<string>(appliedQuery);
   const pageRef = useRef<number>(page);
   const focusedOrderIdRef = useRef<string>(focusedOrderId);
+  const hasActiveDraftRef = useRef(false);
+  const hasActiveMutationRef = useRef(false);
+
   statusFilterRef.current = statusFilter;
+  appliedQueryRef.current = appliedQuery;
   pageRef.current = page;
   focusedOrderIdRef.current = focusedOrderId;
+  hasActiveDraftRef.current = Object.keys(cancelDrafts).length > 0;
+  hasActiveMutationRef.current = Object.keys(submittingIds).length > 0;
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRequestTimeout = useCallback(() => {
+    if (requestTimeoutRef.current !== null) {
+      window.clearTimeout(requestTimeoutRef.current);
+      requestTimeoutRef.current = null;
+    }
+  }, []);
+
+  const abortActiveRequest = useCallback(() => {
+    if (activeControllerRef.current !== null) {
+      const controller = activeControllerRef.current;
+      activeControllerRef.current = null;
+      controller.abort();
+    }
+  }, []);
+
+  const loadOrdersRef = useRef<
+    | ((
+        selectedStatus: OrderStatus | "ALL",
+        queryText: string,
+        targetPage: number,
+        targetOrderId: string,
+        options?: { silent?: boolean; isPoll?: boolean }
+      ) => Promise<void>)
+    | null
+  >(null);
+
+  const scheduleNextPoll = useCallback(() => {
+    clearPollTimer();
+    if (!mountedRef.current) {
+      return;
+    }
+    pollTimerRef.current = window.setTimeout(() => {
+      pollTimerRef.current = null;
+      if (!mountedRef.current) {
+        return;
+      }
+      if (
+        hasActiveDraftRef.current ||
+        hasActiveMutationRef.current ||
+        inFlightSeqRef.current !== null
+      ) {
+        scheduleNextPoll();
+        return;
+      }
+      void loadOrdersRef.current?.(
+        statusFilterRef.current,
+        appliedQueryRef.current,
+        pageRef.current,
+        focusedOrderIdRef.current,
+        { silent: true, isPoll: true }
+      );
+    }, POLL_INTERVAL_MS);
+  }, [clearPollTimer]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      inFlightSeqRef.current = null;
+      clearPollTimer();
+      clearRequestTimeout();
+      abortActiveRequest();
     };
-  }, []);
+  }, [abortActiveRequest, clearPollTimer, clearRequestTimeout]);
 
   const loadOrders = useCallback(
     async (
       selectedStatus: OrderStatus | "ALL",
+      queryText: string,
       targetPage: number,
       targetOrderId: string,
-      options?: { preserveError?: boolean; silent?: boolean }
+      options?: { silent?: boolean; isPoll?: boolean }
     ) => {
+      if (options?.isPoll && inFlightSeqRef.current !== null) {
+        return;
+      }
+      clearPollTimer();
+      clearRequestTimeout();
+      abortActiveRequest();
       const seq = ++requestSeqRef.current;
+      const controller = new AbortController();
+      activeControllerRef.current = controller;
+      inFlightSeqRef.current = seq;
+      let timedOut = false;
+
       if (!options?.silent) {
         setLoading(true);
+        setReadError(null);
+      } else {
+        setRefreshing(true);
       }
-      if (!options?.preserveError) {
-        setError(null);
-      }
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        const timerId = window.setTimeout(() => {
+          if (requestTimeoutRef.current === timerId) {
+            requestTimeoutRef.current = null;
+          }
+          timedOut = true;
+          if (activeControllerRef.current === controller) {
+            activeControllerRef.current = null;
+          }
+          controller.abort();
+          reject(
+            new ApiError(
+              "Request timed out while loading buyer orders. Please retry.",
+              408
+            )
+          );
+        }, REQUEST_TIMEOUT_MS);
+        requestTimeoutRef.current = timerId;
+      });
+
       try {
         if (targetOrderId) {
-          const single = await api.getBuyerOrder(targetOrderId);
+          const singlePromise = withRequestSignal(controller.signal, () =>
+            api.getBuyerOrder(targetOrderId)
+          );
+          void singlePromise.catch(() => undefined);
+          const single = await Promise.race([singlePromise, timeoutPromise]);
           if (!mountedRef.current || seq !== requestSeqRef.current) {
             return;
           }
@@ -117,13 +244,19 @@ export function BuyerOrdersPage() {
           setTotal(1);
           setTotalPages(1);
           setStaleConflictIds({});
+          setReadError(null);
           return;
         }
-        const res = await api.getBuyerOrders({
-          status: selectedStatus === "ALL" ? undefined : selectedStatus,
-          page: targetPage,
-          page_size: 20,
-        });
+        const listPromise = withRequestSignal(controller.signal, () =>
+          api.getBuyerOrders({
+            status: selectedStatus === "ALL" ? undefined : selectedStatus,
+            q: queryText.trim() || undefined,
+            page: targetPage,
+            page_size: 20,
+          })
+        );
+        void listPromise.catch(() => undefined);
+        const res = await Promise.race([listPromise, timeoutPromise]);
         if (!mountedRef.current || seq !== requestSeqRef.current) {
           return;
         }
@@ -132,6 +265,7 @@ export function BuyerOrdersPage() {
         setTotal(res.total);
         setTotalPages(computedTotalPages);
         setStaleConflictIds({});
+        setReadError(null);
         if (res.items.length === 0 && targetPage > computedTotalPages) {
           pageRef.current = computedTotalPages;
           setPage(computedTotalPages);
@@ -140,31 +274,60 @@ export function BuyerOrdersPage() {
         if (!mountedRef.current || seq !== requestSeqRef.current) {
           return;
         }
+        if (!timedOut && isAbortError(err)) {
+          return;
+        }
         setOrders([]);
         setTotal(0);
         setTotalPages(1);
-        setError(
-          err instanceof ApiError
-            ? err.message
-            : "Failed to load buyer orders."
+        setReadError(
+          timedOut
+            ? "Request timed out while loading buyer orders. Please retry."
+            : err instanceof ApiError
+              ? err.message
+              : "Failed to load buyer orders."
         );
       } finally {
-        if (mountedRef.current && seq === requestSeqRef.current) {
-          setLoading(false);
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+        }
+        if (seq === requestSeqRef.current) {
+          clearRequestTimeout();
+          inFlightSeqRef.current = null;
+          if (mountedRef.current) {
+            setLoading(false);
+            setRefreshing(false);
+            scheduleNextPoll();
+          }
         }
       }
     },
-    []
+    [abortActiveRequest, clearPollTimer, clearRequestTimeout, scheduleNextPoll]
   );
 
+  loadOrdersRef.current = loadOrders;
+
   useEffect(() => {
-    void loadOrders(statusFilter, page, focusedOrderId);
-  }, [loadOrders, statusFilter, page, focusedOrderId]);
+    void loadOrders(statusFilter, appliedQuery, page, focusedOrderId);
+  }, [loadOrders, statusFilter, appliedQuery, page, focusedOrderId]);
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = searchInput.trim();
+    appliedQueryRef.current = cleaned;
+    pageRef.current = 1;
+    setAppliedQuery(cleaned);
+    setPage(1);
+    if (focusedOrderId) {
+      focusedOrderIdRef.current = "";
+      navigate("/buyer/orders");
+    }
+  };
 
   const handleConfirmCancel = async (orderId: string) => {
     const reasonText = (cancelDrafts[orderId] ?? "").trim();
     setSubmittingIds((prev) => ({ ...prev, [orderId]: true }));
-    setError(null);
+    setMutationError(null);
     setFeedback(null);
     try {
       const updated = await api.cancelBuyerOrder(orderId, {
@@ -185,6 +348,7 @@ export function BuyerOrdersPage() {
       });
       await loadOrders(
         statusFilterRef.current,
+        appliedQueryRef.current,
         pageRef.current,
         focusedOrderIdRef.current,
         { silent: true }
@@ -193,7 +357,7 @@ export function BuyerOrdersPage() {
       if (!mountedRef.current) {
         return;
       }
-      setError(
+      setMutationError(
         err instanceof ApiError ? err.message : "Failed to cancel order."
       );
       if (err instanceof ApiError && err.status === 409) {
@@ -205,10 +369,10 @@ export function BuyerOrdersPage() {
         });
         await loadOrders(
           statusFilterRef.current,
+          appliedQueryRef.current,
           pageRef.current,
           focusedOrderIdRef.current,
           {
-            preserveError: true,
             silent: true,
           }
         );
@@ -226,56 +390,115 @@ export function BuyerOrdersPage() {
 
   return (
     <DashboardLayout
-      title="My Bulk Orders"
-      subtitle="Track confirmed procurement orders, frozen PKR commercial terms, and inventory reservations."
+      title="My Bulk Orders & Shipment Tracking"
+      subtitle="Track live fulfillment milestones, courier tracking numbers, frozen PKR commercial terms, and inventory reservations."
     >
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <div
-          className="flex flex-wrap gap-2"
-          role="group"
-          aria-label="Filter buyer orders by status"
-        >
-          {STATUS_FILTERS.map((opt) => (
+      <div className="mb-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            className="flex flex-wrap gap-2"
+            role="group"
+            aria-label="Filter buyer orders by status"
+          >
+            {STATUS_FILTERS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => {
+                  statusFilterRef.current = opt.value;
+                  pageRef.current = 1;
+                  setStatusFilter(opt.value);
+                  setPage(1);
+                  if (focusedOrderId) {
+                    focusedOrderIdRef.current = "";
+                    navigate("/buyer/orders");
+                  }
+                }}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  statusFilter === opt.value
+                    ? "bg-brand-700 text-white shadow-sm"
+                    : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {focusedOrderId && (
+              <Link
+                to="/buyer/orders"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-brand-200 bg-brand-50 px-3.5 py-2 text-xs font-semibold text-brand-800 hover:bg-brand-100"
+              >
+                Show All Orders
+              </Link>
+            )}
             <button
-              key={opt.value}
               type="button"
-              onClick={() => {
-                statusFilterRef.current = opt.value;
-                pageRef.current = 1;
-                setStatusFilter(opt.value);
-                setPage(1);
-                if (focusedOrderId) {
-                  focusedOrderIdRef.current = "";
-                  navigate("/buyer/orders");
-                }
-              }}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                statusFilter === opt.value
-                  ? "bg-brand-700 text-white shadow-sm"
-                  : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-              }`}
+              onClick={() =>
+                void loadOrders(
+                  statusFilterRef.current,
+                  appliedQueryRef.current,
+                  pageRef.current,
+                  focusedOrderIdRef.current,
+                  { silent: true }
+                )
+              }
+              disabled={refreshing}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
-              {opt.label}
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+              />
+              Refresh
             </button>
-          ))}
+            <Link
+              to="/buyer/quotations"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+            >
+              View Quotations
+            </Link>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {focusedOrderId && (
-            <Link
-              to="/buyer/orders"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-brand-200 bg-brand-50 px-3.5 py-2 text-xs font-semibold text-brand-800 hover:bg-brand-100"
-            >
-              Show All Orders
-            </Link>
-          )}
-          <Link
-            to="/buyer/quotations"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+        <form
+          onSubmit={handleSearchSubmit}
+          className="flex flex-wrap items-center gap-2"
+        >
+          <div className="relative min-w-[240px] flex-1 sm:max-w-md">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search by order number, product, or SKU..."
+              aria-label="Search buyer orders"
+              className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 focus:border-brand-600 focus:outline-none focus:ring-1 focus:ring-brand-600"
+            />
+          </div>
+          <button
+            type="submit"
+            className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
           >
-            View Quotations
-          </Link>
-        </div>
+            Search
+          </button>
+          {appliedQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchInput("");
+                appliedQueryRef.current = "";
+                setAppliedQuery("");
+                pageRef.current = 1;
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            >
+              Clear
+            </button>
+          )}
+        </form>
       </div>
 
       {feedback && (
@@ -283,24 +506,45 @@ export function BuyerOrdersPage() {
           <AlertBanner variant="success" message={feedback} />
         </div>
       )}
-      {error && (
+      {mutationError && (
         <div className="mb-4">
-          <AlertBanner variant="error" message={error} />
+          <AlertBanner variant="error" message={mutationError} />
+        </div>
+      )}
+      {readError && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex-1">
+            <AlertBanner variant="error" message={readError} />
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              void loadOrders(
+                statusFilterRef.current,
+                appliedQueryRef.current,
+                pageRef.current,
+                focusedOrderIdRef.current
+              )
+            }
+            className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+          >
+            Retry
+          </button>
         </div>
       )}
 
       {loading ? (
         <LoadingSpinner label="Loading your bulk orders..." />
-      ) : error && orders.length === 0 ? null : orders.length === 0 ? (
+      ) : readError && orders.length === 0 ? null : orders.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center">
           <ShoppingBag className="mx-auto h-10 w-10 text-slate-400" />
           <h2 className="mt-3 text-base font-bold text-slate-900">
             No orders found
           </h2>
           <p className="mt-1 text-sm text-slate-500">
-            {statusFilter === "ALL"
-              ? "Accept a supplier quotation and place a bulk order to reserve inventory and track it here."
-              : "No orders match the selected status filter."}
+            {statusFilter === "ALL" && !appliedQuery
+              ? "Accept a supplier quotation and place a bulk order to reserve inventory and track fulfillment here."
+              : "No orders match the current status filter or search term."}
           </p>
           <Link
             to="/buyer/quotations"
@@ -310,7 +554,7 @@ export function BuyerOrdersPage() {
           </Link>
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-5">
           <p className="text-xs font-medium text-slate-500">
             Showing {orders.length} of {total} order(s)
           </p>
@@ -327,6 +571,7 @@ export function BuyerOrdersPage() {
             );
             const isSubmitting = Boolean(submittingIds[order.id]);
             const isConflictStale = Boolean(staleConflictIds[order.id]);
+            const history = order.status_history ?? [];
 
             return (
               <article
@@ -337,9 +582,12 @@ export function BuyerOrdersPage() {
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs font-bold text-brand-800">
+                      <Link
+                        to={`/buyer/orders/${order.id}`}
+                        className="font-mono text-xs font-bold text-brand-800 hover:underline"
+                      >
                         {order.order_number}
-                      </span>
+                      </Link>
                       <span
                         className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${orderStatusBadgeClass(
                           order.status
@@ -354,109 +602,257 @@ export function BuyerOrdersPage() {
                         {resBadge.label}
                       </span>
                     </div>
-                    <h3 className="mt-1.5 flex items-center gap-1.5 text-base font-bold text-slate-900">
-                      <Package className="h-4 w-4 text-brand-700" />
+                    <h2 className="mt-1.5 text-base font-bold text-slate-900">
                       {order.product_name_snapshot}
-                      {order.product_sku_snapshot && (
-                        <span className="font-mono text-xs font-normal text-slate-400">
-                          ({order.product_sku_snapshot})
-                        </span>
-                      )}
-                    </h3>
+                    </h2>
                     <p className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                      <span className="inline-flex items-center gap-1">
+                      <span className="inline-flex items-center gap-1 font-medium text-slate-700">
                         <Store className="h-3.5 w-3.5" />
-                        Supplier:{" "}
-                        <strong className="text-slate-700">
-                          {order.supplier_company_name}
-                        </strong>
+                        {order.supplier_company_name}
                         {order.supplier_city ? ` (${order.supplier_city})` : ""}
                       </span>
                       <span>&bull;</span>
-                      <span className="font-mono">
-                        Quotation: {order.quotation_number}
-                      </span>
+                      <span className="font-mono">{order.quotation_number}</span>
                       <span>&bull;</span>
-                      <span className="font-mono">RFQ: {order.rfq_number}</span>
+                      <span className="font-mono">{order.rfq_number}</span>
                     </p>
                   </div>
 
                   <div className="text-right">
-                    <p className="text-lg font-extrabold text-slate-900">
+                    <p className="text-lg font-extrabold text-brand-800">
                       {formatPkr(order.total_price_pkr)}
                     </p>
-                    <p className="text-xs font-medium text-slate-600">
-                      {order.ordered_quantity} {order.unit_of_measure_snapshot}(s)
-                      &times; {formatPkr(order.unit_price_pkr)}
+                    <p className="text-xs text-slate-500">
+                      {order.ordered_quantity} {order.unit_of_measure_snapshot}
+                      (s) &times; {formatPkr(order.unit_price_pkr)}
                     </p>
                   </div>
                 </div>
 
-                <div className="mt-3 space-y-2 text-xs text-slate-600">
-                  <div className="flex flex-wrap gap-4">
-                    <span className="inline-flex items-center gap-1">
+                {/* Stage 3D Visual Order Fulfillment Timeline */}
+                <div className="mt-4">
+                  <OrderTimeline
+                    status={order.status}
+                    confirmedAt={order.confirmed_at}
+                    processingAt={order.processing_at}
+                    shippedAt={order.shipped_at}
+                    deliveredAt={order.delivered_at}
+                    cancelledAt={order.cancelled_at}
+                    cancelledByRole={order.cancelled_by_role}
+                    cancellationReason={order.cancellation_reason}
+                  />
+                </div>
+
+                {/* Shipment Tracking Info Panel */}
+                {(order.carrier_name ||
+                  order.tracking_number ||
+                  order.shipped_at ||
+                  order.delivered_at) && (
+                  <div
+                    className="mt-4 rounded-xl border border-amber-200 bg-amber-50/70 p-4"
+                    data-testid={`buyer-shipment-panel-${order.order_number}`}
+                  >
+                    <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-amber-900">
+                      <Truck className="h-4 w-4 text-amber-700" />
+                      Shipment &amp; Logistics Details
+                    </div>
+                    <dl className="mt-2.5 grid gap-3 text-xs sm:grid-cols-3">
+                      <div>
+                        <dt className="text-slate-500">Carrier / Courier</dt>
+                        <dd className="mt-0.5 font-semibold text-slate-900">
+                          {order.carrier_name || "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Tracking Number</dt>
+                        <dd className="mt-0.5 font-mono font-bold text-slate-900">
+                          {order.tracking_number || "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">
+                          {order.delivered_at ? "Delivered At" : "Dispatched At"}
+                        </dt>
+                        <dd className="mt-0.5 font-medium text-slate-800">
+                          {formatShortTimestamp(
+                            order.delivered_at || order.shipped_at
+                          ) || "—"}
+                        </dd>
+                      </div>
+                    </dl>
+                    {order.shipment_notes && (
+                      <p className="mt-2 border-t border-amber-200/70 pt-2 text-xs text-amber-950">
+                        <span className="font-semibold">Dispatch Notes: </span>
+                        {order.shipment_notes}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="mt-4 grid gap-3 text-xs text-slate-600 sm:grid-cols-3">
+                  <div className="rounded-lg bg-slate-50 p-3">
+                    <p className="font-semibold text-slate-700">
+                      Delivery Terms
+                    </p>
+                    <p className="mt-1 inline-flex items-center gap-1">
                       <Clock className="h-3.5 w-3.5 text-slate-400" />
-                      Lead Time: {order.delivery_lead_time_days} day(s)
-                    </span>
-                    {(order.delivery_city || order.delivery_address) && (
-                      <span className="inline-flex items-center gap-1">
+                      Lead time: {order.delivery_lead_time_days} day(s)
+                    </p>
+                    {order.delivery_city && (
+                      <p className="mt-0.5 inline-flex items-center gap-1">
                         <MapPin className="h-3.5 w-3.5 text-slate-400" />
-                        Delivery:{" "}
-                        {[order.delivery_city, order.delivery_address]
-                          .filter(Boolean)
-                          .join(" — ")}
-                      </span>
+                        {order.delivery_city}
+                      </p>
+                    )}
+                    {order.delivery_address && (
+                      <p className="mt-0.5 text-slate-500">
+                        {order.delivery_address}
+                      </p>
                     )}
                   </div>
 
-                  {order.buyer_notes && (
-                    <div className="rounded-lg bg-slate-50 px-3 py-2 text-slate-700">
-                      <span className="font-semibold">Order Notes:</span>{" "}
-                      {order.buyer_notes}
-                    </div>
-                  )}
+                  <div className="rounded-lg bg-slate-50 p-3">
+                    <p className="font-semibold text-slate-700">
+                      Supplier Contact &amp; SKU
+                    </p>
+                    {order.supplier_phone && (
+                      <p className="mt-1 inline-flex items-center gap-1 text-slate-600">
+                        <Phone className="h-3 w-3 text-slate-400" />
+                        {order.supplier_phone}
+                      </p>
+                    )}
+                    {order.supplier_contact_email && (
+                      <p className="mt-0.5 inline-flex items-center gap-1 text-slate-600">
+                        <Mail className="h-3 w-3 text-slate-400" />
+                        {order.supplier_contact_email}
+                      </p>
+                    )}
+                    {order.product_sku_snapshot && (
+                      <p className="mt-1 font-mono text-[11px] text-slate-500">
+                        SKU: {order.product_sku_snapshot}
+                      </p>
+                    )}
+                    {!order.supplier_phone &&
+                      !order.supplier_contact_email &&
+                      !order.product_sku_snapshot && (
+                        <p className="mt-1 text-slate-400">
+                          Contact via platform RFQ/orders
+                        </p>
+                      )}
+                  </div>
 
-                  {order.status === "CANCELLED" && (
-                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900">
-                      <span className="font-semibold">
-                        Cancelled by {order.cancelled_by_role || "USER"}
-                      </span>
-                      {order.cancellation_reason
-                        ? `: ${order.cancellation_reason}`
-                        : "."}
-                    </div>
-                  )}
+                  <div className="rounded-lg bg-slate-50 p-3">
+                    <p className="font-semibold text-slate-700">
+                      Order &amp; Stock Audit
+                    </p>
+                    <p className="mt-1 inline-flex items-center gap-1">
+                      <Package className="h-3.5 w-3.5 text-slate-400" />
+                      Confirmed:{" "}
+                      {new Date(order.confirmed_at).toLocaleDateString()}
+                    </p>
+                    {order.buyer_notes && (
+                      <p className="mt-1 text-slate-600">
+                        Note: {order.buyer_notes}
+                      </p>
+                    )}
+                    {order.status === "CANCELLED" && (
+                      <p className="mt-1 font-medium text-rose-700">
+                        Cancelled by {order.cancelled_by_role || "system"}
+                        {order.cancellation_reason
+                          ? `: ${order.cancellation_reason}`
+                          : ""}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
-                {order.status === "CONFIRMED" && (
+                {/* Immutable Audit History */}
+                {history.length > 0 && (
+                  <div className="mt-4 rounded-lg border border-slate-200/80 bg-white p-3.5">
+                    <p className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                      <History className="h-3.5 w-3.5 text-brand-600" />
+                      Fulfillment Activity Log ({history.length})
+                    </p>
+                    <ol className="mt-2.5 space-y-2 border-l-2 border-slate-200 pl-3 text-xs">
+                      {history.map((ev) => (
+                        <li key={ev.id} className="relative">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-slate-800">
+                              {ev.from_status
+                                ? `${ev.from_status} → ${ev.to_status}`
+                                : `Order ${ev.to_status}`}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                              {ev.actor_role}
+                            </span>
+                            <span className="text-[11px] text-slate-400">
+                              {formatShortTimestamp(ev.created_at)}
+                            </span>
+                          </div>
+                          {(ev.carrier_name || ev.tracking_number) && (
+                            <p className="mt-0.5 font-mono text-[11px] text-amber-800">
+                              {ev.carrier_name} &bull; {ev.tracking_number}
+                            </p>
+                          )}
+                          {ev.note && (
+                            <p className="mt-0.5 text-slate-600">{ev.note}</p>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+
+                {order.status === "CONFIRMED" && !isConflictStale && (
                   <div className="mt-4 border-t border-slate-100 pt-3">
-                    {hasDraft ? (
-                      <div className="space-y-2">
-                        <label
-                          htmlFor={`buyer-order-cancel-reason-${order.id}`}
-                          className="block text-xs font-semibold text-slate-700"
+                    {!hasDraft ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs text-slate-500">
+                          You can cancel this order before the supplier starts
+                          processing.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCancelDrafts((prev) => ({
+                              ...prev,
+                              [order.id]: "",
+                            }))
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
                         >
-                          Cancellation Reason (Optional)
+                          <XCircle className="h-3.5 w-3.5" />
+                          Cancel Order
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-3">
+                        <label
+                          htmlFor={`buyer-cancel-reason-${order.id}`}
+                          className="block text-xs font-semibold text-rose-900"
+                        >
+                          Cancellation reason (optional)
                         </label>
                         <input
-                          id={`buyer-order-cancel-reason-${order.id}`}
+                          id={`buyer-cancel-reason-${order.id}`}
                           type="text"
-                          value={cancelDrafts[order.id]}
+                          value={cancelDrafts[order.id] ?? ""}
                           onChange={(e) =>
                             setCancelDrafts((prev) => ({
                               ...prev,
                               [order.id]: e.target.value,
                             }))
                           }
-                          placeholder="e.g., Project schedule updated"
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          maxLength={1000}
+                          placeholder="e.g., Delivery schedule changed"
+                          className="mt-1.5 w-full rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs text-slate-900"
                         />
-                        <div className="flex flex-wrap gap-2">
+                        <div className="mt-2.5 flex flex-wrap gap-2">
                           <button
                             type="button"
                             disabled={isSubmitting}
                             onClick={() => void handleConfirmCancel(order.id)}
-                            className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
                           >
                             {isSubmitting
                               ? "Cancelling..."
@@ -464,6 +860,7 @@ export function BuyerOrdersPage() {
                           </button>
                           <button
                             type="button"
+                            disabled={isSubmitting}
                             onClick={() =>
                               setCancelDrafts((prev) => {
                                 const next = { ...prev };
@@ -471,27 +868,12 @@ export function BuyerOrdersPage() {
                                 return next;
                               })
                             }
-                            className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                           >
-                            Back
+                            Keep Order
                           </button>
                         </div>
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={isSubmitting || isConflictStale}
-                        onClick={() =>
-                          setCancelDrafts((prev) => ({
-                            ...prev,
-                            [order.id]: "",
-                          }))
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                        Cancel Order
-                      </button>
                     )}
                   </div>
                 )}
@@ -500,21 +882,14 @@ export function BuyerOrdersPage() {
           })}
 
           {totalPages > 1 && (
-            <nav
-              aria-label="Buyer order pagination"
-              className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm"
-            >
+            <div className="flex items-center justify-between pt-2">
               <button
                 type="button"
                 disabled={page <= 1}
-                onClick={() => {
-                  const nextPage = Math.max(1, page - 1);
-                  pageRef.current = nextPage;
-                  setPage(nextPage);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-40"
               >
-                <ChevronLeft className="h-3.5 w-3.5" />
+                <ChevronLeft className="h-4 w-4" />
                 Previous
               </button>
               <span className="text-xs font-medium text-slate-600">
@@ -523,17 +898,13 @@ export function BuyerOrdersPage() {
               <button
                 type="button"
                 disabled={page >= totalPages}
-                onClick={() => {
-                  const nextPage = Math.min(totalPages, page + 1);
-                  pageRef.current = nextPage;
-                  setPage(nextPage);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-40"
               >
                 Next
-                <ChevronRight className="h-3.5 w-3.5" />
+                <ChevronRight className="h-4 w-4" />
               </button>
-            </nav>
+            </div>
           )}
         </div>
       )}

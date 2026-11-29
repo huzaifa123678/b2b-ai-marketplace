@@ -453,12 +453,12 @@ export function BuyerQuotationsPage() {
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {(rfqOptions.length > 0 || rfqFilter) && (
-            <div className="flex items-center gap-2">
+            <div className="flex w-full min-w-0 max-w-full items-center gap-2 sm:w-auto">
               <label
                 htmlFor="buyer-quotation-rfq-filter"
-                className="text-xs font-semibold text-slate-600"
+                className="shrink-0 text-xs font-semibold text-slate-600"
               >
                 Compare by RFQ
               </label>
@@ -466,7 +466,7 @@ export function BuyerQuotationsPage() {
                 id="buyer-quotation-rfq-filter"
                 value={rfqFilter}
                 onChange={(e) => handleRfqFilterChange(e.target.value)}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800"
+                className="min-w-0 flex-1 truncate rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 sm:max-w-xs"
               >
                 <option value="">All RFQs</option>
                 {rfqOptions.map(([id, label]) => (
@@ -540,7 +540,7 @@ export function BuyerQuotationsPage() {
                 </button>
               )}
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Supplier offer comparison table">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
                 <thead className="bg-slate-50 font-semibold uppercase tracking-wide text-slate-500">
                   <tr>

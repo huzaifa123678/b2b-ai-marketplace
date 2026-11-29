@@ -25,6 +25,7 @@ def test_access_formatter_does_not_log_encoded_credentials(case: str, capsys) ->
     marker = "SyntheticAccessCredential"
     scope = {
         "path": "/api/v1/health",
+        "raw_path": b"/api/v1/health",
         "query_string": _make_query(case, marker).encode("ascii"),
     }
     output = StringIO()

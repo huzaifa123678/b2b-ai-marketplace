@@ -29,6 +29,7 @@ tests/e2e/test-results/
 
 # Logs, uploads & OS
 backend/storage/
+.dev-pids/
 *.log
 .DS_Store
 Thumbs.db

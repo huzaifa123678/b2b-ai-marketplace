@@ -1,14 +1,26 @@
 """Supplier dashboard, profile, product catalog, bulk pricing, inventory, and image endpoints."""
 
+import logging
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import get_current_user, require_roles
+from app.api.deps import get_current_user, get_token_payload, require_roles
+from app.core import rate_limit
 from app.core.exact_json import ExactDecimalAPIRoute
-from app.core.uploads import resolve_stored_image_path
+from app.core.logging_config import log_structured_event
+from app.core.rate_limit import get_client_ip, upload_rate_limiter
+from app.core.uploads import (
+    parse_bounded_image_upload,
+    resolve_stored_image_path,
+    upload_concurrency_slot,
+)
+from app.core.validation import reject_nul_chars_optional
 from app.db.session import get_db
 from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.marketplace import (
@@ -23,7 +35,10 @@ from app.schemas.marketplace import (
 )
 from app.schemas.order import (
     OrderCancelRequest,
+    OrderDeliverRequest,
     OrderDetailResponse,
+    OrderProcessingRequest,
+    OrderShipRequest,
     PaginatedOrderResponse,
 )
 from app.schemas.quotation import (
@@ -50,6 +65,7 @@ from app.services import (
 )
 
 router = APIRouter(prefix="/supplier", tags=["Supplier"], route_class=ExactDecimalAPIRoute)
+supplier_logger = logging.getLogger("app")
 
 
 @router.get("/dashboard", response_model=SupplierDashboardResponse)
@@ -94,10 +110,10 @@ def get_supplier_profile_by_id(
 
 @router.get("/products", response_model=PaginatedProductsResponse)
 def list_own_products(
-    q: str | None = Query(default=None, max_length=150),
+    q: Annotated[str | None, Query(max_length=150), AfterValidator(reject_nul_chars_optional)] = None,
     status_filter: str = Query(default="all", pattern="^(all|active|inactive)$"),
     stock_status: str = Query(default="all", pattern="^(all|in_stock|low_stock|out_of_stock)$"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
     db: Session = Depends(get_db),
@@ -197,14 +213,86 @@ def supplier_inventory_dashboard(
     "/products/{product_id}/images",
     response_model=ProductImageResponse,
     status_code=status.HTTP_201_CREATED,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    }
+                }
+            },
+        }
+    },
 )
 async def upload_product_image(
+    request: Request,
     product_id: UUID,
-    file: UploadFile = File(...),
+    token_payload: dict[str, Any] = Depends(get_token_payload),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
     db: Session = Depends(get_db),
 ) -> ProductImageResponse:
-    return await marketplace_service.upload_supplier_product_image(db, current_user, product_id, file)
+    """Enforce auth, release auth DB tx, run off-loop rate limit + bounded streaming, and revalidate under lock before commit."""
+    client_ip = get_client_ip(request)
+    settings = rate_limit.get_settings()
+    user_max = settings.UPLOAD_RATE_LIMIT_MAX_ATTEMPTS
+    ip_max = getattr(settings, "UPLOAD_RATE_LIMIT_IP_MAX_ATTEMPTS", max(user_max * 2, user_max))
+    window_seconds = settings.UPLOAD_RATE_LIMIT_WINDOW_SECONDS
+
+    # Capture scalar auth context and immediately release the authentication DB transaction
+    # BEFORE any potentially blocking rate-limit check, semaphore wait, streaming, or decoding.
+    user_id = current_user.id
+    user_role = current_user.role_name
+    token_jti = str(token_payload["jti"])
+    token_exp = float(token_payload["exp"])
+    db.rollback()
+
+    allowed, retry_after = await run_in_threadpool(
+        upload_rate_limiter.consume_multi,
+        [
+            (f"user:{user_id}", user_max, window_seconds),
+            (f"ip:{client_ip}", ip_max, window_seconds),
+        ],
+    )
+    if not allowed:
+        log_structured_event(
+            supplier_logger,
+            logging.WARNING,
+            "supplier_upload_rate_limited",
+            user_id=str(user_id),
+            role=user_role,
+            client_ip=client_ip,
+            outcome="blocked",
+            reason="too_many_upload_attempts",
+            retry_after_seconds=retry_after,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many image upload attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    async with upload_concurrency_slot():
+        # Verify ownership in an independent short-lived worker DB session (closed before I/O)
+        await marketplace_service.precheck_supplier_product_upload_access(user_id, product_id)
+
+        # parse_bounded_image_upload establishes one unified monotonic deadline and attaches it
+        # onto the returned UploadFile so validate_and_reencode_product_image shares the budget.
+        upload = await parse_bounded_image_upload(request)
+        try:
+            return await marketplace_service.upload_supplier_product_image(
+                user_id,
+                product_id,
+                upload,
+                token_jti=token_jti,
+                token_exp=token_exp,
+                skip_precheck=True,
+            )
+        finally:
+            await upload.close()
 
 
 @router.get("/products/{product_id}/images/{image_id}/content")
@@ -331,13 +419,14 @@ def get_own_quotation(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3C: Supplier Bulk Order Endpoints
+# Stage 3C & 3D: Supplier Bulk Order & Fulfillment Tracking Endpoints
 # ---------------------------------------------------------------------------
 
 
 @router.get("/orders", response_model=PaginatedOrderResponse)
 def list_received_orders(
     order_status: OrderStatus | None = Query(default=None, alias="status"),
+    q: Annotated[str | None, Query(max_length=120), AfterValidator(reject_nul_chars_optional)] = None,
     page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
@@ -347,6 +436,7 @@ def list_received_orders(
         db,
         current_user,
         status_filter=order_status.value if order_status is not None else None,
+        q=q,
         page=page,
         page_size=page_size,
     )
@@ -359,6 +449,36 @@ def get_received_order(
     db: Session = Depends(get_db),
 ) -> OrderDetailResponse:
     return order_service.get_supplier_order(db, current_user, order_id)
+
+
+@router.post("/orders/{order_id}/process", response_model=OrderDetailResponse)
+def start_received_order_processing(
+    order_id: UUID,
+    payload: OrderProcessingRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.start_supplier_order_processing(db, current_user, order_id, payload)
+
+
+@router.post("/orders/{order_id}/ship", response_model=OrderDetailResponse)
+def ship_received_order(
+    order_id: UUID,
+    payload: OrderShipRequest,
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.ship_supplier_order(db, current_user, order_id, payload)
+
+
+@router.post("/orders/{order_id}/deliver", response_model=OrderDetailResponse)
+def deliver_received_order(
+    order_id: UUID,
+    payload: OrderDeliverRequest | None = Body(default=None),
+    current_user: User = Depends(require_roles(RoleName.SUPPLIER)),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    return order_service.deliver_supplier_order(db, current_user, order_id, payload)
 
 
 @router.post("/orders/{order_id}/cancel", response_model=OrderDetailResponse)

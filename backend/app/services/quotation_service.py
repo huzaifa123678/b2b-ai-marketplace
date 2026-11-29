@@ -62,16 +62,27 @@ def _get_integrity_constraint_name(exc: IntegrityError) -> str:
     return str(orig or exc)
 
 
-def _is_quotation_expired(quotation: Quotation) -> bool:
+def _is_quotation_expired(quotation: Quotation, *, today: date | None = None) -> bool:
     if quotation.status == QuotationStatus.EXPIRED.value:
         return True
     if (
         quotation.status == QuotationStatus.PENDING.value
         and quotation.valid_until is not None
-        and quotation.valid_until < date.today()
+        and quotation.valid_until < (today or date.today())
     ):
         return True
     return False
+
+
+def effective_quotation_status(quotation: Quotation, *, today: date) -> str:
+    return QuotationStatus.EXPIRED.value if _is_quotation_expired(quotation, today=today) else quotation.status
+
+
+def lapsed_pending_quotation(today: date):
+    return and_(
+        Quotation.status == QuotationStatus.PENDING.value,
+        Quotation.valid_until < today,
+    )
 
 
 def reconcile_expired_quotations_for_rfq(
@@ -83,9 +94,7 @@ def reconcile_expired_quotations_for_rfq(
     """Persistently transition lapsed PENDING quotations for a locked RFQ to EXPIRED."""
     stmt = update(Quotation).where(
         Quotation.rfq_id == rfq_id,
-        Quotation.status == QuotationStatus.PENDING.value,
-        Quotation.valid_until.is_not(None),
-        Quotation.valid_until < date.today(),
+        lapsed_pending_quotation(date.today()),
     )
     if exclude_quotation_id is not None:
         stmt = stmt.where(Quotation.id != exclude_quotation_id)
@@ -197,11 +206,7 @@ def _apply_effective_status_filter(stmt, status_filter: str | None):
         return stmt.where(
             or_(
                 Quotation.status == QuotationStatus.EXPIRED.value,
-                and_(
-                    Quotation.status == QuotationStatus.PENDING.value,
-                    Quotation.valid_until.is_not(None),
-                    Quotation.valid_until < today,
-                ),
+                lapsed_pending_quotation(today),
             )
         )
     if status_filter == QuotationStatus.PENDING.value:
@@ -564,6 +569,17 @@ def accept_buyer_quotation(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This quotation has expired and cannot be accepted.",
+        )
+
+    supplier_is_active = db.scalar(
+        select(User.is_active)
+        .join(SupplierProfile, SupplierProfile.user_id == User.id)
+        .where(SupplierProfile.id == quotation.supplier_id)
+    )
+    if not supplier_is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot accept quotation because the supplier account is currently inactive.",
         )
 
     now_utc = datetime.now(timezone.utc)

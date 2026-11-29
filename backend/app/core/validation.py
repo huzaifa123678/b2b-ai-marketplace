@@ -74,6 +74,8 @@ ALLOWED_LOC_SEGMENTS: set[str] = {
     "stock_status",
     "page",
     "page_size",
+    "limit",
+    "offset",
     "file",
     # Stage 3A RFQ fields
     "rfq_id",
@@ -92,11 +94,35 @@ ALLOWED_LOC_SEGMENTS: set[str] = {
     "supplier_notes",
     "invited_supplier_ids",
     "supplier_ids",
-    # Stage 3C Order fields
+    # Stage 3C / 3D Order & Fulfillment Tracking fields
     "order_id",
     "buyer_notes",
     "idempotency-key",
+    "Idempotency-Key",
+    "carrier_name",
+    "tracking_number",
+    "shipment_notes",
+    "note",
 }
+
+
+def reject_nul_chars(value: str) -> str:
+    """Reject embedded NUL bytes (\\x00) that cause PostgreSQL UTF-8 DataError crashes."""
+    if "\x00" in value:
+        raise ValueError("Text fields cannot contain NUL characters.")
+    return value
+
+
+def reject_nul_chars_optional(value: str | None) -> str | None:
+    """Reject embedded NUL bytes in optional query/body string parameters."""
+    if value is None:
+        return None
+    return reject_nul_chars(value)
+
+
+def escape_like_pattern(raw: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards (\\, %, _) so user searches match literally."""
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 SAFE_SENSITIVE_ERROR_TYPES = {
     "missing": "Field required",

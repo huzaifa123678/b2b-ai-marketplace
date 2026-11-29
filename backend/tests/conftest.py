@@ -6,24 +6,27 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
-from app.core.rate_limit import login_rate_limiter
-from app.db.session import get_db
+from app.core.rate_limit import reset_all_rate_limiters, set_rate_limit_session_factory
+from app.db.session import get_db, set_worker_session_factory
 from app.main import app
 from app.models import (
     BuyerProfile,
     Category,
     InventoryRecord,
     Order,
+    OrderStatusEvent,
     Product,
     ProductImage,
     ProductPricingTier,
     Quotation,
+    RateLimitEvent,
     RevokedToken,
     RFQ,
     RFQInvitedSupplier,
@@ -33,6 +36,7 @@ from app.models import (
 
 settings = get_settings()
 TEST_DB_URL = settings.TEST_DATABASE_URL
+ALEMBIC_HEAD = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic")).get_current_head()
 if not TEST_DB_URL:
     raise RuntimeError("TEST_DATABASE_URL must be configured in .env before running pytest.")
 if TEST_DB_URL == settings.DATABASE_URL:
@@ -99,11 +103,54 @@ def apply_test_migrations() -> Generator[None, None, None]:
         else:
             os.environ["DATABASE_URL"] = original_db_url
 
+    # Wire PostgreSQL shared rate-limit store & worker DB sessions strictly to isolated TEST_DATABASE_URL
+    set_rate_limit_session_factory(TestingSessionLocal)
+    set_worker_session_factory(TestingSessionLocal)
+    reset_all_rate_limiters()
+
     yield
     test_engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _reset_shared_rate_limits() -> Generator[None, None, None]:
+    """Ensure every test starts and ends with clean PostgreSQL rate-limit buckets."""
+    set_rate_limit_session_factory(TestingSessionLocal)
+    set_worker_session_factory(TestingSessionLocal)
+    reset_all_rate_limiters()
+    yield
+    set_rate_limit_session_factory(TestingSessionLocal)
+    set_worker_session_factory(TestingSessionLocal)
+    reset_all_rate_limiters()
+
+
+def _ensure_head_schema(db: Session) -> None:
+    from sqlalchemy import text
+
+    try:
+        current_rev = db.scalar(text("SELECT version_num FROM alembic_version"))
+    except Exception:
+        db.rollback()
+        current_rev = None
+    if current_rev != ALEMBIC_HEAD:
+        db.rollback()
+        backend_dir = Path(__file__).resolve().parents[1]
+        alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+        alembic_cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        original_db_url = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = TEST_DB_URL
+        try:
+            command.upgrade(alembic_cfg, "head")
+        finally:
+            if original_db_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = original_db_url
+
+
 def _cleanup_test_tables(db: Session) -> None:
+    _ensure_head_schema(db)
+    db.execute(delete(OrderStatusEvent))
     db.execute(delete(Order))
     db.execute(delete(Quotation))
     db.execute(delete(RFQInvitedSupplier))
@@ -125,6 +172,7 @@ def _cleanup_test_tables(db: Session) -> None:
             Category.slug.not_in(SEEDED_CATEGORY_SLUGS),
         )
     )
+    db.execute(delete(RateLimitEvent))
     db.execute(delete(RevokedToken))
     db.execute(delete(BuyerProfile))
     db.execute(delete(SupplierProfile))
@@ -135,13 +183,13 @@ def _cleanup_test_tables(db: Session) -> None:
 @pytest.fixture()
 def db_session() -> Generator[Session, None, None]:
     """Provide a clean database session per test while keeping seeded roles and categories intact."""
-    login_rate_limiter.reset()
+    reset_all_rate_limiters()
     db = TestingSessionLocal()
     try:
         _cleanup_test_tables(db)
         yield db
     finally:
-        login_rate_limiter.reset()
+        reset_all_rate_limiters()
         db.rollback()
         _cleanup_test_tables(db)
         db.close()

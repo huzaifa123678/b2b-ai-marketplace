@@ -1,13 +1,16 @@
 """Administrator dashboard, user directories, and Stage 2 product/category controls."""
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.responses import FileResponse
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.core.uploads import resolve_stored_image_path
+from app.core.validation import reject_nul_chars_optional
 from app.db.session import get_db
 from app.models import OrderStatus, QuotationStatus, RFQStatus, RoleName, User
 from app.schemas.admin import (
@@ -47,20 +50,30 @@ def admin_dashboard(
 
 @router.get("/buyers", response_model=list[AdminBuyerRecord])
 def admin_list_buyers(
-    search: str | None = Query(default=None, max_length=100),
+    response: Response,
+    search: Annotated[str | None, Query(max_length=100), AfterValidator(reject_nul_chars_optional)] = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=100_000),
     _admin: User = Depends(require_roles(RoleName.ADMIN)),
     db: Session = Depends(get_db),
 ) -> list[AdminBuyerRecord]:
-    return admin_service.list_buyers(db, search=search)
+    records, total = admin_service.list_buyers_bounded(db, search=search, limit=limit, offset=offset)
+    response.headers["X-Total-Count"] = str(total)
+    return records
 
 
 @router.get("/suppliers", response_model=list[AdminSupplierRecord])
 def admin_list_suppliers(
-    search: str | None = Query(default=None, max_length=100),
+    response: Response,
+    search: Annotated[str | None, Query(max_length=100), AfterValidator(reject_nul_chars_optional)] = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=100_000),
     _admin: User = Depends(require_roles(RoleName.ADMIN)),
     db: Session = Depends(get_db),
 ) -> list[AdminSupplierRecord]:
-    return admin_service.list_suppliers(db, search=search)
+    records, total = admin_service.list_suppliers_bounded(db, search=search, limit=limit, offset=offset)
+    response.headers["X-Total-Count"] = str(total)
+    return records
 
 
 # ---------------------------------------------------------------------------
@@ -70,11 +83,11 @@ def admin_list_suppliers(
 
 @router.get("/products", response_model=AdminCatalogOverviewResponse)
 def admin_list_products(
-    q: str | None = Query(default=None, max_length=150),
+    q: Annotated[str | None, Query(max_length=150), AfterValidator(reject_nul_chars_optional)] = None,
     category_id: UUID | None = Query(default=None),
     supplier_id: UUID | None = Query(default=None),
     status_filter: str = Query(default="all", pattern="^(all|active|inactive|suspended)$"),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=20, ge=1, le=50),
     _admin: User = Depends(require_roles(RoleName.ADMIN)),
     db: Session = Depends(get_db),

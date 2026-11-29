@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.main import app
 from app.services import order_service
-from tests.conftest import TestingSessionLocal
+from tests.conftest import ALEMBIC_HEAD, TestingSessionLocal
 from tests.test_stage3a_rfq import _create_product, _register_buyer, _register_supplier
 from tests.test_stage3b_quotations import _create_open_rfq
 from tests.test_stage3b_fix_round1_independent import migration_config  # noqa: F401
@@ -180,7 +180,7 @@ def test_downgrade_late_ddl_failure_rolls_back_inventory_restoration(
             assert error.orig.sqlstate == "2BP01"
         else:
             raise AssertionError("Expected PostgreSQL to refuse DROP with a dependent view")
-        assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0009_stage3c_orders"
+        assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == ALEMBIC_HEAD
         assert db_session.scalar(text("SELECT to_regclass('ix_orders_quotation_id')")) is not None
         assert client.get(f"/api/v1/buyer/orders/{order.json()['id']}", headers=buyer).status_code == 200
         inventory = client.get(f"/api/v1/supplier/products/{product_id}", headers=supplier).json()["inventory"]
@@ -206,7 +206,7 @@ def test_migration_cannot_silently_forget_order_and_idempotency_history(
         try:
             command.downgrade(migration_config, "0008_stage3b_multi_supplier")
         except DBAPIError:
-            assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == "0009_stage3c_orders"
+            assert db_session.scalar(text("SELECT version_num FROM alembic_version")) == ALEMBIC_HEAD
     finally:
         db_session.rollback()
         command.upgrade(migration_config, "head")
@@ -228,7 +228,7 @@ def test_offline_downgrade_rejects_inconsistent_reservations_atomically(
     db_session.commit()
     output = StringIO()
     migration_config.output_buffer = output
-    command.downgrade(migration_config, "0009_stage3c_orders:0008_stage3b_multi_supplier", sql=True)
+    command.downgrade(migration_config, f"{ALEMBIC_HEAD}:0008_stage3b_multi_supplier", sql=True)
     raw = TestingSessionLocal.kw["bind"].raw_connection()
     try:
         raw.autocommit = True
@@ -245,7 +245,7 @@ def test_offline_downgrade_rejects_inconsistent_reservations_atomically(
     finally:
         raw.close()
         command.upgrade(migration_config, "head")
-    assert (revision, stock) == ("0009_stage3c_orders", (75, 1))
+    assert (revision, stock) == (ALEMBIC_HEAD, (75, 1))
 
 
 def test_cancellation_does_not_mark_a_short_reservation_as_fully_released(

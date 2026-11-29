@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
+  ChevronLeft,
+  ChevronRight,
   Edit3,
   Layers,
   Package,
@@ -16,60 +18,101 @@ import { api, ApiError } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type { PaginatedProductsResponse } from "../types/marketplace";
 
+const SUPPLIER_PRODUCTS_PAGE_SIZE = 20;
+
 export function SupplierProductsPage() {
   const [data, setData] = useState<PaginatedProductsResponse | null>(null);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [stockFilter, setStockFilter] = useState("all");
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
+  const mutationIdRef = useRef(0);
+
+  const activeQueryKey = `${q.trim()}::${statusFilter}::${stockFilter}::${page}`;
+  const activeQueryKeyRef = useRef(activeQueryKey);
+  activeQueryKeyRef.current = activeQueryKey;
 
   const loadProducts = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
+    const requestedKey = `${q.trim()}::${statusFilter}::${stockFilter}::${page}`;
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     try {
       const res = await api.getSupplierProducts({
-        q: q || undefined,
+        q: q.trim() || undefined,
         status_filter: statusFilter,
         stock_status: stockFilter,
-        page: 1,
-        page_size: 30,
+        page,
+        page_size: SUPPLIER_PRODUCTS_PAGE_SIZE,
       });
+      if (requestIdRef.current !== requestId || activeQueryKeyRef.current !== requestedKey) {
+        return;
+      }
+      const clampedPage = Math.max(1, res.total_pages);
+      if (clampedPage < page) {
+        setPage(clampedPage);
+        return;
+      }
       setData(res);
+      setLoadedQueryKey(requestedKey);
     } catch (err) {
-      setError(
+      if (requestIdRef.current !== requestId || activeQueryKeyRef.current !== requestedKey) {
+        return;
+      }
+      setData(null);
+      setLoadedQueryKey(null);
+      setLoadError(
         err instanceof ApiError
           ? err.message
           : "Failed to load your products."
       );
     } finally {
-      setLoading(false);
+      if (requestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
-  }, [q, statusFilter, stockFilter]);
+  }, [q, statusFilter, stockFilter, page]);
+  const reloadCurrentQuery = useRef(loadProducts);
+  reloadCurrentQuery.current = loadProducts;
 
   useEffect(() => {
     void loadProducts();
   }, [loadProducts]);
 
   const toggleProductActive = async (productId: string, currentlyActive: boolean) => {
+    const mutationId = ++mutationIdRef.current;
+    const startedQueryKey = activeQueryKeyRef.current;
     setActionBusyId(productId);
-    setError(null);
+    setActionError(null);
     try {
       if (currentlyActive) {
         await api.deactivateSupplierProduct(productId);
       } else {
         await api.updateSupplierProduct(productId, { is_active: true });
       }
-      await loadProducts();
+      await reloadCurrentQuery.current();
     } catch (err) {
-      setError(
+      if (
+        mutationIdRef.current !== mutationId ||
+        activeQueryKeyRef.current !== startedQueryKey
+      ) {
+        return;
+      }
+      setActionError(
         err instanceof ApiError
           ? err.message
           : "Unable to update product status."
       );
     } finally {
-      setActionBusyId(null);
+      if (mutationIdRef.current === mutationId) {
+        setActionBusyId(null);
+      }
     }
   };
 
@@ -87,7 +130,10 @@ export function SupplierProductsPage() {
                 type="search"
                 aria-label="Search my products"
                 value={q}
-                onChange={(e) => setQ(e.target.value)}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setPage(1);
+                }}
                 placeholder="Search name or SKU..."
                 className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm"
               />
@@ -96,7 +142,10 @@ export function SupplierProductsPage() {
             <select
               aria-label="Filter by listing status"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
               className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="all">All Statuses</option>
@@ -107,7 +156,10 @@ export function SupplierProductsPage() {
             <select
               aria-label="Filter by stock level"
               value={stockFilter}
-              onChange={(e) => setStockFilter(e.target.value)}
+              onChange={(e) => {
+                setStockFilter(e.target.value);
+                setPage(1);
+              }}
               className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="all">All Stock Levels</option>
@@ -126,10 +178,24 @@ export function SupplierProductsPage() {
           </Link>
         </div>
 
-        {error && <AlertBanner variant="error" message={error} />}
+        {loadError && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex-1">
+              <AlertBanner variant="error" message={loadError} />
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadProducts()}
+              className="rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        {actionError && <AlertBanner variant="error" message={actionError} />}
         {loading && <LoadingSpinner label="Loading your catalog..." />}
 
-        {!loading && data && (
+        {!loading && !loadError && data && loadedQueryKey === activeQueryKey && (
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
@@ -279,6 +345,33 @@ export function SupplierProductsPage() {
                   )}
                 </tbody>
               </table>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-5 py-3 text-sm text-slate-600">
+              <span>
+                Page {data.page} of {data.total_pages} ({data.total} products)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loading || data.page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={loading || data.page >= data.total_pages}
+                  onClick={() =>
+                    setPage((p) => Math.min(data.total_pages, p + 1))
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Next
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
         )}

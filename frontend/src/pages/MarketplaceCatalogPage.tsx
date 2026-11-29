@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ChevronLeft,
@@ -26,6 +26,7 @@ export function MarketplaceCatalogPage() {
   const [catalog, setCatalog] = useState<PaginatedProductsResponse | null>(
     null
   );
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
 
   const [q, setQ] = useState("");
   const [categoryId, setCategoryId] = useState("");
@@ -38,6 +39,18 @@ export function MarketplaceCatalogPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
+
+  const activeQueryKey = JSON.stringify({
+    q,
+    categoryId,
+    subcategoryId,
+    supplierId,
+    minPrice,
+    maxPrice,
+    sortBy,
+    page,
+  });
 
   useEffect(() => {
     let active = true;
@@ -56,6 +69,17 @@ export function MarketplaceCatalogPage() {
   }, []);
 
   const fetchProducts = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
+    const requestedKey = JSON.stringify({
+      q,
+      categoryId,
+      subcategoryId,
+      supplierId,
+      minPrice,
+      maxPrice,
+      sortBy,
+      page,
+    });
     setLoading(true);
     setError(null);
     try {
@@ -70,15 +94,32 @@ export function MarketplaceCatalogPage() {
         page,
         page_size: 9,
       });
+      if (requestIdRef.current !== requestId) {
+        return;
+      }
+      const clampedPage = Math.max(1, res.total_pages);
+      if (clampedPage < page) {
+        // Strictly decreasing clamp recovers out-of-range pages without infinite loops
+        setPage(clampedPage);
+        return;
+      }
       setCatalog(res);
+      setLoadedQueryKey(requestedKey);
     } catch (err) {
+      if (requestIdRef.current !== requestId) {
+        return;
+      }
+      setCatalog(null);
+      setLoadedQueryKey(null);
       setError(
         err instanceof ApiError
           ? err.message
           : "Failed to load marketplace products."
       );
     } finally {
-      setLoading(false);
+      if (requestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
   }, [q, categoryId, subcategoryId, supplierId, minPrice, maxPrice, sortBy, page]);
 
@@ -91,8 +132,11 @@ export function MarketplaceCatalogPage() {
 
   const handleFilterSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    setPage(1);
-    void fetchProducts();
+    if (page !== 1) {
+      setPage(1);
+    } else {
+      void fetchProducts();
+    }
   };
 
   const resetFilters = () => {
@@ -130,7 +174,7 @@ export function MarketplaceCatalogPage() {
             </button>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="relative sm:col-span-2">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
               <input
@@ -154,7 +198,7 @@ export function MarketplaceCatalogPage() {
                 setSubcategoryId("");
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="">All Categories</option>
               {categories.map((cat) => (
@@ -172,7 +216,7 @@ export function MarketplaceCatalogPage() {
                 setSubcategoryId(e.target.value);
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400"
             >
               <option value="">All Subcategories</option>
               {subcategories.map((sub) => (
@@ -189,7 +233,7 @@ export function MarketplaceCatalogPage() {
                 setSupplierId(e.target.value);
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="">All Suppliers</option>
               {suppliers.map((sup) => (
@@ -210,7 +254,7 @@ export function MarketplaceCatalogPage() {
                 setPage(1);
               }}
               placeholder="Min Price (PKR)"
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
 
             <input
@@ -224,7 +268,7 @@ export function MarketplaceCatalogPage() {
                 setPage(1);
               }}
               placeholder="Max Price (PKR)"
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
 
             <select
@@ -234,7 +278,7 @@ export function MarketplaceCatalogPage() {
                 setSortBy(e.target.value);
                 setPage(1);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
               <option value="newest">Newest Listed</option>
               <option value="price_asc">Price: Low to High</option>
@@ -244,10 +288,23 @@ export function MarketplaceCatalogPage() {
           </div>
         </form>
 
-        {error && <AlertBanner variant="error" message={error} />}
+        {error && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex-1">
+              <AlertBanner variant="error" message={error} />
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchProducts()}
+              className="rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {loading && <LoadingSpinner label="Loading available products..." />}
 
-        {!loading && catalog && (
+        {!loading && !error && catalog && loadedQueryKey === activeQueryKey && (
           <>
             <div className="flex items-center justify-between text-sm text-slate-600">
               <span>

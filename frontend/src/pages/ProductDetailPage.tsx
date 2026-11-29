@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -13,8 +13,10 @@ import {
 import { AlertBanner } from "../components/AlertBanner";
 import { DashboardLayout } from "../components/DashboardLayout";
 import { LoadingSpinner } from "../components/LoadingSpinner";
+import { ReadError } from "../components/ReadError";
+import { usePageRead } from "../hooks/usePageRead";
 import { useAuth } from "../context/AuthContext";
-import { api, ApiError, resolveMediaUrl } from "../lib/api";
+import { api, ApiError, resolveMediaUrl, withRequestSignal } from "../lib/api";
 import { formatPkr } from "../lib/format";
 import type {
   PriceCalculationResponse,
@@ -27,7 +29,6 @@ export function ProductDetailPage() {
   const { productId } = useParams<{ productId: string }>();
   const { user } = useAuth();
 
-  const [product, setProduct] = useState<ProductDetail | null>(null);
   const [selectedImageIdx, setSelectedImageIdx] = useState(0);
   const [quantityInput, setQuantityInput] = useState("1");
   const [quote, setQuote] = useState<PriceCalculationResponse | null>(null);
@@ -50,61 +51,42 @@ export function ProductDetailPage() {
   const [rfqError, setRfqError] = useState<string | null>(null);
   const [createdRfq, setCreatedRfq] = useState<RFQDetail | null>(null);
 
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!productId) return;
-    let active = true;
-    setLoading(true);
-    setError(null);
-    api
-      .getMarketplaceProduct(productId)
-      .then((res) => {
-        if (!active) return;
-        setProduct(res);
-        setSelectedImageIdx(0);
-        setQuantityInput(String(res.min_order_quantity));
-        setRfqQuantity(String(res.min_order_quantity));
-      })
-      .catch((err) => {
-        if (active) {
-          setError(
-            err instanceof ApiError
-              ? err.message
-              : "Unable to load product details."
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [productId]);
+  const read = useCallback(() => api.getMarketplaceProduct(productId ?? ""), [productId]);
+  const initializeProduct = useCallback((result: ProductDetail) => {
+    setSelectedImageIdx(0);
+    setQuantityInput(String(result.min_order_quantity));
+    setRfqQuantity(String(result.min_order_quantity));
+    setQuote(null);
+    setQuoteError(null);
+    setCreatedRfq(null);
+    setRfqError(null);
+    setSelectedInvitedSupplierIds([]);
+  }, []);
+  const { data: product, loading, error, load } = usePageRead(
+    read, "Unable to load product details.", productId, initializeProduct,
+  );
 
   useEffect(() => {
     if (!product) return;
-    const qty = Number.parseInt(quantityInput, 10);
-    if (!Number.isInteger(qty) || qty < 1) {
-      setQuote(null);
+    const qty = Number(quantityInput);
+    setQuote(null);
+    if (!Number.isSafeInteger(qty) || qty < 1) {
       setQuoteError("Please enter a valid positive whole number quantity.");
+      setCalculating(false);
       return;
     }
 
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setCalculating(true);
     setQuoteError(null);
 
-    api
-      .calculateBulkPrice(product.id, qty)
+    withRequestSignal(signal, () => api.calculateBulkPrice(product.id, qty))
       .then((res) => {
-        if (active) setQuote(res);
+        if (!signal.aborted) setQuote(res);
       })
       .catch((err) => {
-        if (active) {
-          setQuote(null);
+        if (!signal.aborted) {
           setQuoteError(
             err instanceof ApiError
               ? err.message
@@ -113,12 +95,10 @@ export function ProductDetailPage() {
         }
       })
       .finally(() => {
-        if (active) setCalculating(false);
+        if (!signal.aborted) setCalculating(false);
       });
 
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, [product, quantityInput]);
 
   useEffect(() => {
@@ -241,7 +221,7 @@ export function ProductDetailPage() {
       </div>
 
       {loading && <LoadingSpinner label="Loading product details..." />}
-      {error && <AlertBanner variant="error" message={error} />}
+      {error && <ReadError message={error} retry={() => void load()} />}
 
       {product && (
         <div className="grid gap-6 lg:grid-cols-12">

@@ -31,7 +31,10 @@ import type {
 import type {
   OrderCancelPayload,
   OrderCreatePayload,
+  OrderDeliverPayload,
   OrderDetail,
+  OrderProcessingPayload,
+  OrderShipPayload,
   PaginatedOrderResponse,
 } from "../types/order";
 import type {
@@ -62,7 +65,9 @@ export function resolveMediaUrl(relativeOrAbsoluteUrl: string): string {
   }
 }
 
-const TOKEN_STORAGE_KEY = "nexusb2b_access_token";
+export const UNAUTHORIZED_EVENT = "nexusb2b:unauthorized";
+
+export const TOKEN_STORAGE_KEY = "nexusb2b_access_token";
 
 export class ApiError extends Error {
   status: number;
@@ -71,6 +76,33 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
     this.status = status;
+  }
+}
+
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+let scopedRequestSignal: AbortSignal | undefined;
+
+/**
+ * Bind an AbortSignal synchronously for the duration of an API call invocation
+ * so read methods receive cancellation signals without altering existing
+ * single-argument call signatures.
+ */
+export function withRequestSignal<T>(
+  signal: AbortSignal,
+  fn: () => Promise<T>
+): Promise<T> {
+  const previous = scopedRequestSignal;
+  scopedRequestSignal = signal;
+  try {
+    return fn();
+  } finally {
+    scopedRequestSignal = previous;
   }
 }
 
@@ -92,6 +124,68 @@ export function setStoredToken(token: string | null): void {
   } catch {
     // Ignore storage errors in restricted environments
   }
+}
+
+/**
+ * Invalidate the active session ONLY if the 401 response belongs to the currently stored token.
+ * Prevents a delayed 401 from an older session from logging out a newer valid session.
+ */
+export function invalidateSessionIfTokenMatches(
+  requestToken: string | null
+): void {
+  if (!requestToken) {
+    return;
+  }
+  const currentToken = getStoredToken();
+  if (currentToken !== requestToken) {
+    return;
+  }
+  setStoredToken(null);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent<{ token: string }>(UNAUTHORIZED_EVENT, {
+        detail: { token: requestToken },
+      })
+    );
+  }
+}
+
+/**
+ * Shared security-aware binary fetch for protected image/file endpoints.
+ * Enforces identical Bearer attachment and race-safe HTTP 401 session invalidation
+ * without clearing sessions on HTTP 403, 404, or ordinary network failures.
+ */
+export async function fetchAuthenticatedBlob(
+  path: string,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const requestToken = getStoredToken();
+  const headers: Record<string, string> = {};
+  if (requestToken) {
+    headers.Authorization = `Bearer ${requestToken}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, { headers, signal });
+  } catch {
+    throw new ApiError(
+      "Unable to reach the server. Please verify the backend API is running.",
+      0
+    );
+  }
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      invalidateSessionIfTokenMatches(requestToken);
+    }
+    throw new ApiError(
+      `Resource request failed with status ${response.status}`,
+      response.status
+    );
+  }
+
+  return response.blob();
 }
 
 function extractErrorMessage(body: unknown, fallback: string): string {
@@ -119,20 +213,46 @@ function extractErrorMessage(body: unknown, fallback: string): string {
   return fallback;
 }
 
-async function apiRequest<T>(
+interface ApiRequestOptions extends RequestInit {
+  auth?: boolean;
+  isFormData?: boolean;
+  explicitToken?: string | null;
+  skipUnauthorizedEvent?: boolean;
+}
+
+export interface PaginatedDirectoryResponse<T> {
+  items: T[];
+  total: number;
+}
+
+async function apiRequestWithHeaders<T>(
   path: string,
-  options: RequestInit & { auth?: boolean; isFormData?: boolean } = {}
-): Promise<T> {
-  const { auth = false, isFormData = false, headers = {}, ...rest } = options;
+  options: ApiRequestOptions = {}
+): Promise<{ data: T; headers: Headers }> {
+  const {
+    auth = false,
+    isFormData = false,
+    explicitToken,
+    skipUnauthorizedEvent = false,
+    headers = {},
+    signal = scopedRequestSignal,
+    ...rest
+  } = options;
   const finalHeaders: Record<string, string> = {
     ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(headers as Record<string, string>),
   };
 
+  if (signal?.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+
+  let requestToken: string | null = null;
   if (auth) {
-    const token = getStoredToken();
-    if (token) {
-      finalHeaders.Authorization = `Bearer ${token}`;
+    requestToken =
+      explicitToken !== undefined ? explicitToken : getStoredToken();
+    if (requestToken) {
+      finalHeaders.Authorization = `Bearer ${requestToken}`;
     }
   }
 
@@ -140,23 +260,81 @@ async function apiRequest<T>(
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...rest,
+      signal,
       headers: finalHeaders,
     });
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) {
+      throw err instanceof Error
+        ? err
+        : new DOMException("The operation was aborted.", "AbortError");
+    }
     throw new ApiError(
       "Unable to reach the server. Please verify the backend API is running.",
       0
     );
   }
 
+  if (signal?.aborted) {
+    void response.body?.cancel?.().catch(() => undefined);
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+
+  // Handle HTTP 401 IMMEDIATELY from response status before reading/parsing the body
+  // so slow, malformed, or hanging error bodies never delay session invalidation.
+  if (auth && response.status === 401 && !skipUnauthorizedEvent) {
+    invalidateSessionIfTokenMatches(requestToken);
+  }
+
   if (response.status === 204) {
-    return undefined as T;
+    return { data: undefined as T, headers: response.headers };
   }
 
   let data: unknown = null;
   const contentType = response.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
-    data = await response.json();
+    if (signal?.aborted) {
+      void response.body?.cancel?.().catch(() => undefined);
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    try {
+      if (signal) {
+        data = await new Promise<unknown>((resolve, reject) => {
+          const onAbort = () => {
+            void response.body?.cancel?.().catch(() => undefined);
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          response.json().then(
+            (parsed) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(parsed);
+            },
+            (parseErr) => {
+              signal.removeEventListener("abort", onAbort);
+              if (signal.aborted) {
+                onAbort();
+              } else {
+                reject(parseErr);
+              }
+            }
+          );
+        });
+      } else {
+        data = await response.json();
+      }
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) {
+        throw err instanceof Error
+          ? err
+          : new DOMException("The operation was aborted.", "AbortError");
+      }
+      data = null;
+    }
   }
 
   if (!response.ok) {
@@ -167,7 +345,15 @@ async function apiRequest<T>(
     throw new ApiError(message, response.status);
   }
 
-  return data as T;
+  return { data: data as T, headers: response.headers };
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const { data } = await apiRequestWithHeaders<T>(path, options);
+  return data;
 }
 
 function toQueryString(params: Record<string, string | number | undefined | null>): string {
@@ -203,10 +389,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  logout: () =>
+  logout: (explicitToken?: string) =>
     apiRequest<{ message: string }>("/auth/logout", {
       method: "POST",
       auth: true,
+      explicitToken,
+      skipUnauthorizedEvent: true,
     }),
 
   getMe: () =>
@@ -399,11 +587,39 @@ export const api = {
       auth: true,
     }),
 
+  getAdminBuyersPage: async (params?: {
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<PaginatedDirectoryResponse<AdminBuyerRecord>> => {
+    const { data, headers } = await apiRequestWithHeaders<AdminBuyerRecord[]>(
+      `/admin/buyers${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    );
+    const headerTotal = Number(headers.get("X-Total-Count"));
+    const total = Number.isFinite(headerTotal) && headerTotal >= 0 ? headerTotal : data.length;
+    return { items: data, total };
+  },
+
   getAdminSuppliers: (search?: string) =>
     apiRequest<AdminSupplierRecord[]>(
       `/admin/suppliers${toQueryString({ search })}`,
       { method: "GET", auth: true }
     ),
+
+  getAdminSuppliersPage: async (params?: {
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<PaginatedDirectoryResponse<AdminSupplierRecord>> => {
+    const { data, headers } = await apiRequestWithHeaders<AdminSupplierRecord[]>(
+      `/admin/suppliers${toQueryString(params || {})}`,
+      { method: "GET", auth: true }
+    );
+    const headerTotal = Number(headers.get("X-Total-Count"));
+    const total = Number.isFinite(headerTotal) && headerTotal >= 0 ? headerTotal : data.length;
+    return { items: data, total };
+  },
 
   getAdminProducts: (params?: {
     q?: string;
@@ -614,20 +830,29 @@ export const api = {
       body: JSON.stringify(payload || {}),
     }),
 
-  getBuyerOrders: (params?: {
-    status?: string;
-    page?: number;
-    page_size?: number;
-  }) =>
+  getBuyerOrders: (
+    params?: {
+      status?: string;
+      q?: string;
+      page?: number;
+      page_size?: number;
+    },
+    requestOptions?: { signal?: AbortSignal }
+  ) =>
     apiRequest<PaginatedOrderResponse>(
       `/buyer/orders${toQueryString(params || {})}`,
-      { method: "GET", auth: true }
+      {
+        method: "GET",
+        auth: true,
+        signal: requestOptions?.signal ?? scopedRequestSignal,
+      }
     ),
 
-  getBuyerOrder: (orderId: string) =>
+  getBuyerOrder: (orderId: string, requestOptions?: { signal?: AbortSignal }) =>
     apiRequest<OrderDetail>(`/buyer/orders/${orderId}`, {
       method: "GET",
       auth: true,
+      signal: requestOptions?.signal ?? scopedRequestSignal,
     }),
 
   cancelBuyerOrder: (orderId: string, payload?: OrderCancelPayload) =>
@@ -637,20 +862,53 @@ export const api = {
       body: JSON.stringify(payload || {}),
     }),
 
-  getSupplierOrders: (params?: {
-    status?: string;
-    page?: number;
-    page_size?: number;
-  }) =>
+  getSupplierOrders: (
+    params?: {
+      status?: string;
+      q?: string;
+      page?: number;
+      page_size?: number;
+    },
+    requestOptions?: { signal?: AbortSignal }
+  ) =>
     apiRequest<PaginatedOrderResponse>(
       `/supplier/orders${toQueryString(params || {})}`,
-      { method: "GET", auth: true }
+      {
+        method: "GET",
+        auth: true,
+        signal: requestOptions?.signal ?? scopedRequestSignal,
+      }
     ),
 
-  getSupplierOrder: (orderId: string) =>
+  getSupplierOrder: (
+    orderId: string,
+    requestOptions?: { signal?: AbortSignal }
+  ) =>
     apiRequest<OrderDetail>(`/supplier/orders/${orderId}`, {
       method: "GET",
       auth: true,
+      signal: requestOptions?.signal ?? scopedRequestSignal,
+    }),
+
+  processSupplierOrder: (orderId: string, payload?: OrderProcessingPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/process`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
+    }),
+
+  shipSupplierOrder: (orderId: string, payload: OrderShipPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/ship`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  deliverSupplierOrder: (orderId: string, payload?: OrderDeliverPayload) =>
+    apiRequest<OrderDetail>(`/supplier/orders/${orderId}/deliver`, {
+      method: "POST",
+      auth: true,
+      body: JSON.stringify(payload || {}),
     }),
 
   cancelSupplierOrder: (orderId: string, payload?: OrderCancelPayload) =>

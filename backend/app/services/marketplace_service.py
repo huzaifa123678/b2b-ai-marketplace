@@ -1,30 +1,43 @@
 """Stage 2 marketplace business logic: categories, products, bulk pricing, inventory, images."""
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from enum import Enum
+import logging
 import math
 import re
-from uuid import UUID
+import threading
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import Text, cast, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
+from app.core.logging_config import log_structured_event
 from app.core.uploads import (
     delete_stored_image,
+    get_current_upload_lease_lost_event,
+    get_upload_dir,
     validate_and_reencode_product_image,
     write_validated_image_bytes,
 )
+from app.core.validation import escape_like_pattern
+from app.db.session import get_worker_session_factory
 from app.models import (
     Category,
     InventoryRecord,
     Product,
     ProductImage,
     ProductPricingTier,
+    RevokedToken,
+    RoleName,
     SupplierProfile,
     User,
 )
+from app.models.category import CATEGORY_TRIM_CHARS
 from app.schemas.marketplace import (
     AdminCatalogMetrics,
     AdminCatalogOverviewResponse,
@@ -53,6 +66,16 @@ from app.schemas.marketplace import (
 MAX_IMAGES_PER_PRODUCT = 6
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 TWO_PLACES = Decimal("0.01")
+ORPHAN_RECONCILE_LOCK_KEY = "upload:orphan_reconcile"
+marketplace_logger = logging.getLogger("app.security")
+
+
+class TransactionOutcome(str, Enum):
+    """Explicit three-state transaction outcome model for database + file consistency."""
+
+    DEFINITELY_ROLLED_BACK = "definitely_rolled_back"
+    DEFINITELY_COMMITTED = "definitely_committed"
+    UNKNOWN_OR_UNSETTLED = "unknown_or_unsettled"
 
 
 def _quantize_pkr(amount: Decimal) -> Decimal:
@@ -83,9 +106,10 @@ def _buyer_visible_products_query():
     A product is available to buyers if and only if:
     1. Supplier published it (`is_active == True`),
     2. Platform admin has NOT suspended it (`is_admin_suspended == False`),
-    3. Available inventory satisfies minimum order quantity (`available_quantity >= min_order_quantity` and `> 0`),
-    4. Its parent category is active (`ParentCategory.is_active == True`), and
-    5. If assigned a subcategory, that subcategory is also active (`SubCategory.is_active == True`).
+    3. Owning supplier account is active (`User.is_active == True`),
+    4. Available inventory satisfies minimum order quantity (`available_quantity >= min_order_quantity` and `> 0`),
+    5. Its parent category is active (`ParentCategory.is_active == True`), and
+    6. If assigned a subcategory, that subcategory is also active (`SubCategory.is_active == True`).
     """
     parent_cat = aliased(Category)
     sub_cat = aliased(Category)
@@ -93,11 +117,13 @@ def _buyer_visible_products_query():
         select(Product)
         .join(InventoryRecord, InventoryRecord.product_id == Product.id)
         .join(SupplierProfile, SupplierProfile.id == Product.supplier_id)
+        .join(User, User.id == SupplierProfile.user_id)
         .join(parent_cat, parent_cat.id == Product.category_id)
         .outerjoin(sub_cat, sub_cat.id == Product.subcategory_id)
         .where(
             Product.is_active.is_(True),
             Product.is_admin_suspended.is_(False),
+            User.is_active.is_(True),
             InventoryRecord.available_quantity > 0,
             InventoryRecord.available_quantity >= Product.min_order_quantity,
             parent_cat.is_active.is_(True),
@@ -108,6 +134,8 @@ def _buyer_visible_products_query():
 
 def _is_product_buyer_visible(product: Product) -> bool:
     if not product.is_active or product.is_admin_suspended:
+        return False
+    if product.supplier is None or product.supplier.user is None or not product.supplier.user.is_active:
         return False
     if product.inventory is None:
         return False
@@ -242,7 +270,7 @@ def _serialize_product(product: Product) -> ProductDetailResponse:
 
 def _product_eager_options():
     return (
-        joinedload(Product.supplier),
+        joinedload(Product.supplier).joinedload(SupplierProfile.user),
         joinedload(Product.category),
         joinedload(Product.subcategory),
         joinedload(Product.inventory),
@@ -269,11 +297,31 @@ def _get_owned_product_or_error(
     for_update: bool = False,
 ) -> Product:
     if for_update:
-        product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
-    else:
+        # Owner-scoped FOR UPDATE prevents unauthorized rival suppliers from acquiring/waiting on victim row locks
         product = db.scalar(
-            select(Product).options(*_product_eager_options()).where(Product.id == product_id)
+            select(Product)
+            .where(Product.id == product_id, Product.supplier_id == supplier.id)
+            .with_for_update()
         )
+        if product is None:
+            exists_row = db.scalar(select(Product.id).where(Product.id == product_id))
+            if exists_row is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to access or modify another supplier's product.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Product not found.",
+            )
+        return product
+
+    product = db.scalar(
+        select(Product)
+        .options(*_product_eager_options())
+        .where(Product.id == product_id)
+        .execution_options(populate_existing=True)
+    )
     if product is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -364,7 +412,78 @@ def list_categories(db: Session, *, include_inactive: bool = False) -> list[Cate
     return result
 
 
+_CATEGORY_NAME_CONSTRAINTS = (
+    "uq_categories_root_normalized_name",
+    "uq_categories_child_parent_normalized_name",
+    "uq_categories_parent_name",
+)
+_CATEGORY_SLUG_MAX_RETRIES = 32
+
+
+def _integrity_constraint_name(exc: IntegrityError) -> str:
+    orig = exc.orig
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if constraint:
+        return str(constraint).lower()
+    return str(orig or exc).lower()
+
+
+def _is_category_slug_conflict(exc: IntegrityError) -> bool:
+    ident = _integrity_constraint_name(exc)
+    return "uq_categories_slug" in ident or "categories_slug_key" in ident or "ix_categories_slug" in ident
+
+
+def _raise_category_integrity_error(exc: IntegrityError) -> None:
+    ident = _integrity_constraint_name(exc)
+    if any(name in ident for name in _CATEGORY_NAME_CONSTRAINTS):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A category with this name already exists at this level.",
+        )
+    if _is_category_slug_conflict(exc):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Category slug conflict detected. Please retry.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Category operation conflicted with an existing database constraint.",
+    )
+
+
+def _assert_unique_category_name_at_level(
+    db: Session,
+    *,
+    parent_id: UUID | None,
+    name: str,
+    exclude_category_id: UUID | None = None,
+) -> None:
+    """Lock order Level 1: serialize category writes per parent level and enforce normalized uniqueness."""
+    level_key = f"category:level:{parent_id if parent_id is not None else 'root'}"
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": level_key},
+    )
+    stmt = select(Category.id).where(
+        Category.parent_id.is_(None) if parent_id is None else Category.parent_id == parent_id,
+        # Both expressions use the same database collation as the category name indexes.
+        func.lower(func.btrim(cast(Category.name, Text), CATEGORY_TRIM_CHARS))
+        == func.lower(func.btrim(cast(name, Text), CATEGORY_TRIM_CHARS)),
+    )
+    if exclude_category_id is not None:
+        stmt = stmt.where(Category.id != exclude_category_id)
+    if db.scalar(stmt) is not None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A category with this name already exists at this level.",
+        )
+
+
 def create_category(db: Session, payload: CategoryCreateRequest) -> CategoryResponse:
+    """Create a category with deterministic lock ordering (Level 1: parent level -> Level 2: base slug)
+    and savepoint-protected slug retry so cross-parent concurrent creations succeed even under REPEATABLE READ."""
     if payload.parent_id is not None:
         parent = db.scalar(select(Category).where(Category.id == payload.parent_id))
         if parent is None:
@@ -378,29 +497,57 @@ def create_category(db: Session, payload: CategoryCreateRequest) -> CategoryResp
                 detail="Subcategories cannot be nested more than two levels deep.",
             )
 
+    # Lock Level 1: parent level uniqueness
+    _assert_unique_category_name_at_level(db, parent_id=payload.parent_id, name=payload.name)
+
+    # Lock Level 2: global base_slug serialization (strictly ordered AFTER Level 1 -> zero deadlocks)
     base_slug = _slugify(payload.name)
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"category:slug:{base_slug}"},
+    )
+
     slug = base_slug
     suffix = 1
     while db.scalar(select(Category.id).where(Category.slug == slug)) is not None:
         suffix += 1
         slug = f"{base_slug}-{suffix}"
 
-    cat = Category(
-        name=payload.name,
-        slug=slug,
-        parent_id=payload.parent_id,
-        description=payload.description,
-        is_active=True,
-    )
-    db.add(cat)
-    try:
-        db.commit()
-    except IntegrityError:
+    cat: Category | None = None
+    for _attempt in range(_CATEGORY_SLUG_MAX_RETRIES):
+        candidate = Category(
+            name=payload.name,
+            slug=slug,
+            parent_id=payload.parent_id,
+            description=payload.description,
+            is_active=True,
+        )
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            cat = candidate
+            break
+        except IntegrityError as exc:
+            if _is_category_slug_conflict(exc):
+                suffix += 1
+                slug = f"{base_slug}-{suffix}"
+                continue
+            db.rollback()
+            _raise_category_integrity_error(exc)
+
+    if cat is None:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A category with this name already exists at this level.",
+            detail="Category slug conflict detected. Please retry.",
         )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        _raise_category_integrity_error(exc)
 
     db.refresh(cat)
     return CategoryResponse(
@@ -431,19 +578,23 @@ def update_category(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    if "name" in update_data and update_data["name"] is not None:
+        _assert_unique_category_name_at_level(
+            db,
+            parent_id=cat.parent_id,
+            name=update_data["name"],
+            exclude_category_id=cat.id,
+        )
     for field_name, field_value in update_data.items():
-        if field_name == "name" and field_value is None:
+        if field_name in {"name", "is_active"} and field_value is None:
             continue
         setattr(cat, field_name, field_value)
 
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A category with this name already exists at this level.",
-        )
+        _raise_category_integrity_error(exc)
 
     db.refresh(cat)
     return CategoryResponse(
@@ -548,12 +699,12 @@ def list_supplier_products(
         .where(Product.supplier_id == supplier.id)
     )
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        pattern = f"%{escape_like_pattern(q.strip())}%"
         base_stmt = base_stmt.where(
             or_(
-                Product.name.ilike(pattern),
-                Product.description.ilike(pattern),
-                Product.sku.ilike(pattern),
+                Product.name.ilike(pattern, escape="\\"),
+                Product.description.ilike(pattern, escape="\\"),
+                Product.sku.ilike(pattern, escape="\\"),
             )
         )
     if status_filter == "active":
@@ -578,9 +729,18 @@ def list_supplier_products(
     total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
 
+    if total == 0 or page > total_pages:
+        return PaginatedProductsResponse(
+            items=[],
+            total=int(total),
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
     items_stmt = (
         base_stmt.options(*_product_eager_options())
-        .order_by(Product.created_at.desc())
+        .order_by(Product.created_at.desc(), Product.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
@@ -900,66 +1060,404 @@ def get_supplier_inventory_dashboard(
     )
 
 
+def _assert_upload_token_valid_under_lock(
+    worker_session: Session,
+    *,
+    token_jti: str | None,
+    token_exp: float | None,
+) -> None:
+    """Validate token expiry and revocation at the lock-protected authorization decision point."""
+    if token_exp is not None and datetime.now(timezone.utc).timestamp() >= float(token_exp):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired. Please log in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if token_jti:
+        revoked = worker_session.scalar(
+            select(RevokedToken.id).where(RevokedToken.jti == token_jti)
+        )
+        if revoked is not None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has been revoked. Please log in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+
+def reconcile_orphaned_upload_files(
+    *,
+    min_age_seconds: int | None = None,
+    batch_size: int = 100,
+    clock_skew_margin_seconds: float = 5.0,
+) -> int:
+    """Safe, bounded, idempotent, multi-worker-safe orphan upload file reconciliation.
+
+    Safety invariants:
+    1. Serialized across workers via non-blocking `pg_try_advisory_xact_lock`.
+    2. Never deletes files younger than `min_age_seconds`.
+    3. Queries `pg_stat_activity` for the oldest open/unsettled transaction in the current database
+       and refuses to delete any file whose mtime is at or after `(oldest_xact_start - clock_skew_margin)`,
+       so files belonging to active or unsettled transactions can NEVER be deleted.
+    4. Queries `product_images` for durable references and deletes ONLY unreferenced files.
+    5. Fails closed (deletes nothing, returns 0) if PostgreSQL or `pg_stat_activity` is unavailable.
+    """
+    if batch_size < 1:
+        return 0
+
+    settings = get_settings()
+    effective_min_age = (
+        int(min_age_seconds)
+        if min_age_seconds is not None
+        else int(getattr(settings, "UPLOAD_ORPHAN_RECONCILE_MIN_AGE_SECONDS", 900))
+    )
+    upload_dir = get_upload_dir()
+
+    worker_session: Session | None = None
+    try:
+        worker_session = get_worker_session_factory()()
+        acquired = worker_session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))"),
+            {"k": ORPHAN_RECONCILE_LOCK_KEY},
+        )
+        if not acquired:
+            worker_session.rollback()
+            return 0
+
+        # Query PostgreSQL server time and oldest active/unsettled transaction start time.
+        db_now = worker_session.scalar(text("SELECT now()"))
+        if db_now is None:
+            worker_session.rollback()
+            return 0
+        if db_now.tzinfo is None:
+            db_now = db_now.replace(tzinfo=timezone.utc)
+
+        oldest_active_xact = worker_session.scalar(
+            text(
+                "SELECT MIN(xact_start) FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() "
+                "AND xact_start IS NOT NULL"
+            )
+        )
+        if oldest_active_xact is not None and oldest_active_xact.tzinfo is None:
+            oldest_active_xact = oldest_active_xact.replace(tzinfo=timezone.utc)
+
+        age_cutoff = min(
+            datetime.now(timezone.utc),
+            db_now,
+        ) - timedelta(seconds=effective_min_age)
+        xact_cutoff = (
+            oldest_active_xact - timedelta(seconds=clock_skew_margin_seconds)
+            if oldest_active_xact is not None
+            else None
+        )
+
+        candidates: list[tuple[str, Path]] = []
+        try:
+            entries = sorted(upload_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            worker_session.rollback()
+            return 0
+
+        for entry in entries:
+            if len(candidates) >= batch_size:
+                break
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                resolved = entry.resolve()
+                if resolved.parent != upload_dir:
+                    continue
+                stat_result = resolved.stat()
+            except OSError:
+                continue
+
+            file_mtime = datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc)
+            if file_mtime > age_cutoff:
+                continue
+            if xact_cutoff is not None and file_mtime >= xact_cutoff:
+                # An active or unsettled transaction started before/around this file's creation.
+                continue
+            candidates.append((entry.name, resolved))
+
+        if not candidates:
+            worker_session.commit()
+            return 0
+
+        candidate_names = [name for name, _ in candidates]
+        referenced = set(
+            worker_session.scalars(
+                select(ProductImage.storage_filename).where(
+                    ProductImage.storage_filename.in_(candidate_names)
+                )
+            ).all()
+        )
+
+        deleted_count = 0
+        for name, resolved_path in candidates:
+            if name in referenced:
+                continue
+            try:
+                resolved_path.unlink(missing_ok=True)
+                deleted_count += 1
+            except OSError:
+                continue
+
+        worker_session.commit()
+        return deleted_count
+    except Exception as exc:
+        if worker_session is not None:
+            try:
+                worker_session.rollback()
+            except Exception:
+                pass
+        log_structured_event(
+            marketplace_logger,
+            logging.WARNING,
+            "upload_orphan_reconcile_failed",
+            error_type=type(exc).__name__,
+        )
+        return 0
+    finally:
+        if worker_session is not None:
+            worker_session.close()
+
+
+def _persist_supplier_product_image_sync(
+    user_id: UUID,
+    product_id: UUID,
+    *,
+    token_jti: str | None = None,
+    token_exp: float | None = None,
+    reencoded_bytes: bytes,
+    original_name: str,
+    content_type: str,
+    safe_ext: str,
+    lease_lost_event: threading.Event | None = None,
+) -> ProductImageResponse:
+    """Open an independent worker DB session, revalidate token/user/role/ownership under lock, and commit atomically.
+
+    Deterministic lock order (zero deadlock cycles):
+      1. `auth_token:{jti}` shared advisory lock (`logout_user` takes exclusive lock on same key only)
+      2. `User` (`FOR SHARE OF users`)
+      3. `Product` (`FOR UPDATE`, owner-scoped)
+
+    Persistence authorization decision point:
+      Strictly AFTER acquiring ALL blocking locks (Levels 1, 2, and 3), revalidates token expiry,
+      token revocation, account activity, supplier role, product ownership, and active capacity lease
+      before writing any file or inserting a `ProductImage` row.
+
+    Three-state transaction outcome model:
+      - `DEFINITELY_ROLLED_BACK`: Failure occurred before `commit()` was sent, OR PostgreSQL
+        explicitly rejected the transaction (e.g., `IntegrityError`). Safe to delete staged file.
+      - `DEFINITELY_COMMITTED`: `commit()` returned cleanly. NEVER delete file even if post-commit
+        refresh/serialization fails.
+      - `UNKNOWN_OR_UNSETTLED`: `commit()` raised an ambiguous error (e.g., `OperationalError` /
+        connection loss). NEVER treat an absent row observed by another transaction as proof of
+        rollback; preserve the file for safe, bounded orphan reconciliation.
+    """
+    worker_session = get_worker_session_factory()()
+    storage_filename: str | None = None
+    image_id = uuid4()
+    outcome = TransactionOutcome.DEFINITELY_ROLLED_BACK
+    image_row: ProductImage | None = None
+
+    try:
+        # Level 1: Shared advisory lock on token jti serializes against concurrent logout_user()
+        if token_jti:
+            worker_session.execute(
+                text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:lock_key, 0))"),
+                {"lock_key": f"auth_token:{token_jti}"},
+            )
+
+        # Level 2: Shared row lock on User serializes against concurrent deactivation / role changes
+        user = worker_session.scalar(
+            select(User)
+            .options(joinedload(User.role))
+            .where(User.id == user_id)
+            .with_for_update(read=True, of=User)
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authenticated user account no longer exists.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is inactive.",
+            )
+        if user.role_name != RoleName.SUPPLIER.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions to access this resource.",
+            )
+
+        # Fast-fail token check before contending for the Product row lock
+        _assert_upload_token_valid_under_lock(
+            worker_session,
+            token_jti=token_jti,
+            token_exp=token_exp,
+        )
+
+        # Level 3: Owner-scoped Product FOR UPDATE lock
+        supplier = _get_supplier_profile_or_404(worker_session, user)
+        product = _get_owned_product_or_error(worker_session, product_id, supplier, for_update=True)
+
+        # Persistence authorization decision point — strictly AFTER all blocking locks (1, 2, 3):
+        if lease_lost_event is not None and lease_lost_event.is_set():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Image upload capacity reservation was lost before persistence. Please retry.",
+                headers={"Retry-After": "5"},
+            )
+        if not user.is_active or user.role_name != RoleName.SUPPLIER.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions to access this resource.",
+            )
+        if product.supplier_id != supplier.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not authorized to access or modify another supplier's product.",
+            )
+        _assert_upload_token_valid_under_lock(
+            worker_session,
+            token_jti=token_jti,
+            token_exp=token_exp,
+        )
+
+        existing_images = list(
+            worker_session.scalars(
+                select(ProductImage)
+                .where(ProductImage.product_id == product.id)
+                .order_by(ProductImage.sort_order.asc())
+            ).all()
+        )
+        if len(existing_images) >= MAX_IMAGES_PER_PRODUCT:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"A product can have at most {MAX_IMAGES_PER_PRODUCT} images.",
+            )
+
+        has_primary = any(img.is_primary for img in existing_images)
+        next_order = max((img.sort_order for img in existing_images), default=-1) + 1
+        storage_filename = write_validated_image_bytes(reencoded_bytes, safe_ext)
+
+        image_row = ProductImage(
+            id=image_id,
+            product_id=product.id,
+            storage_filename=storage_filename,
+            original_filename=original_name,
+            content_type=content_type,
+            file_size_bytes=len(reencoded_bytes),
+            is_primary=not has_primary,
+            sort_order=next_order,
+        )
+        worker_session.add(image_row)
+        outcome = TransactionOutcome.UNKNOWN_OR_UNSETTLED
+        worker_session.commit()
+        outcome = TransactionOutcome.DEFINITELY_COMMITTED
+    except Exception as exc:
+        if outcome is TransactionOutcome.UNKNOWN_OR_UNSETTLED and isinstance(exc, IntegrityError):
+            # PostgreSQL explicitly rejected the transaction due to a constraint violation.
+            outcome = TransactionOutcome.DEFINITELY_ROLLED_BACK
+
+        if outcome is not TransactionOutcome.DEFINITELY_COMMITTED:
+            try:
+                worker_session.rollback()
+            except Exception:
+                pass
+            if storage_filename is not None:
+                if outcome is TransactionOutcome.DEFINITELY_ROLLED_BACK:
+                    delete_stored_image(storage_filename)
+                else:
+                    # Outcome is UNKNOWN_OR_UNSETTLED: preserve the backing file on disk so an
+                    # unsettled or delayed commit can NEVER lose its stored image.
+                    log_structured_event(
+                        marketplace_logger,
+                        logging.WARNING,
+                        "upload_commit_outcome_unknown",
+                        image_id=str(image_id),
+                        storage_filename=storage_filename,
+                        error_type=type(exc).__name__,
+                    )
+        worker_session.close()
+        raise
+
+    # Post-commit response construction: outcome is DEFINITELY_COMMITTED; NEVER delete storage_filename.
+    try:
+        assert image_row is not None
+        worker_session.refresh(image_row)
+        return ProductImageResponse(
+            id=image_row.id,
+            original_filename=image_row.original_filename,
+            content_type=image_row.content_type,
+            file_size_bytes=image_row.file_size_bytes,
+            is_primary=image_row.is_primary,
+            sort_order=image_row.sort_order,
+            url=_image_url(image_row.id),
+        )
+    finally:
+        worker_session.close()
+
+
+async def precheck_supplier_product_upload_access(
+    user_id: UUID,
+    product_id: UUID,
+) -> None:
+    """Verify supplier owns product in an independent short-lived worker session closed before I/O."""
+
+    def _precheck_and_close() -> None:
+        worker_session = get_worker_session_factory()()
+        try:
+            supplier = worker_session.scalar(
+                select(SupplierProfile).where(SupplierProfile.user_id == user_id)
+            )
+            if supplier is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Supplier business profile not found.",
+                )
+            _get_owned_product_or_error(worker_session, product_id, supplier)
+        finally:
+            worker_session.rollback()
+            worker_session.close()
+
+    await run_in_threadpool(_precheck_and_close)
+
+
 async def upload_supplier_product_image(
-    db: Session,
-    current_user: User,
+    user_id: UUID,
     product_id: UUID,
     upload: UploadFile,
+    *,
+    token_jti: str | None = None,
+    token_exp: float | None = None,
+    skip_precheck: bool = False,
 ) -> ProductImageResponse:
-    """Validate, decode, re-encode, and serialize image metadata writes under a product row lock."""
-    supplier = _get_supplier_profile_or_404(db, current_user)
-    # Verify ownership before reading/processing upload bytes
-    _get_owned_product_or_error(db, product_id, supplier)
+    """Validate, decode, re-encode, and commit image using independent worker-thread DB sessions."""
+    if not skip_precheck:
+        await precheck_supplier_product_upload_access(user_id, product_id)
 
     reencoded_bytes, original_name, content_type, safe_ext = (
         await validate_and_reencode_product_image(upload)
     )
+    lease_lost_event = get_current_upload_lease_lost_event()
 
-    # Serialize concurrent uploads per product using SELECT ... FOR UPDATE
-    product = _get_owned_product_or_error(db, product_id, supplier, for_update=True)
-    existing_images = list(
-        db.scalars(
-            select(ProductImage)
-            .where(ProductImage.product_id == product.id)
-            .order_by(ProductImage.sort_order.asc())
-        ).all()
-    )
-    if len(existing_images) >= MAX_IMAGES_PER_PRODUCT:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"A product can have at most {MAX_IMAGES_PER_PRODUCT} images.",
-        )
-
-    has_primary = any(img.is_primary for img in existing_images)
-    next_order = max((img.sort_order for img in existing_images), default=-1) + 1
-    storage_filename = write_validated_image_bytes(reencoded_bytes, safe_ext)
-
-    image_row = ProductImage(
-        product_id=product.id,
-        storage_filename=storage_filename,
-        original_filename=original_name,
+    return await run_in_threadpool(
+        _persist_supplier_product_image_sync,
+        user_id,
+        product_id,
+        token_jti=token_jti,
+        token_exp=token_exp,
+        reencoded_bytes=reencoded_bytes,
+        original_name=original_name,
         content_type=content_type,
-        file_size_bytes=len(reencoded_bytes),
-        is_primary=not has_primary,
-        sort_order=next_order,
-    )
-    db.add(image_row)
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-        delete_stored_image(storage_filename)
-        raise
-
-    db.refresh(image_row)
-    return ProductImageResponse(
-        id=image_row.id,
-        original_filename=image_row.original_filename,
-        content_type=image_row.content_type,
-        file_size_bytes=image_row.file_size_bytes,
-        is_primary=image_row.is_primary,
-        sort_order=image_row.sort_order,
-        url=_image_url(image_row.id),
+        safe_ext=safe_ext,
+        lease_lost_event=lease_lost_event,
     )
 
 
@@ -1043,6 +1541,7 @@ def get_buyer_visible_image(db: Session, image_id: UUID) -> ProductImage:
     image = db.scalar(
         select(ProductImage)
         .options(
+            joinedload(ProductImage.product).joinedload(Product.supplier).joinedload(SupplierProfile.user),
             joinedload(ProductImage.product).joinedload(Product.inventory),
             joinedload(ProductImage.product).joinedload(Product.category),
             joinedload(ProductImage.product).joinedload(Product.subcategory),
@@ -1081,13 +1580,13 @@ def browse_marketplace_products(
     base_stmt = _buyer_visible_products_query()
 
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        pattern = f"%{escape_like_pattern(q.strip())}%"
         base_stmt = base_stmt.where(
             or_(
-                Product.name.ilike(pattern),
-                Product.description.ilike(pattern),
-                Product.sku.ilike(pattern),
-                SupplierProfile.company_name.ilike(pattern),
+                Product.name.ilike(pattern, escape="\\"),
+                Product.description.ilike(pattern, escape="\\"),
+                Product.sku.ilike(pattern, escape="\\"),
+                SupplierProfile.company_name.ilike(pattern, escape="\\"),
             )
         )
 
@@ -1106,6 +1605,15 @@ def browse_marketplace_products(
 
     total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+
+    if total == 0 or page > total_pages:
+        return PaginatedProductsResponse(
+            items=[],
+            total=int(total),
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
 
     order_clause = {
         "price_asc": Product.base_price_pkr.asc(),
@@ -1153,6 +1661,7 @@ def calculate_bulk_price(
     product = db.scalar(
         select(Product)
         .options(
+            joinedload(Product.supplier).joinedload(SupplierProfile.user),
             joinedload(Product.inventory),
             joinedload(Product.category),
             joinedload(Product.subcategory),
@@ -1164,6 +1673,9 @@ def calculate_bulk_price(
         product is None
         or not product.is_active
         or product.is_admin_suspended
+        or product.supplier is None
+        or product.supplier.user is None
+        or not product.supplier.user.is_active
         or product.category is None
         or not product.category.is_active
         or (
@@ -1267,7 +1779,11 @@ def get_public_supplier_storefront(
     db: Session,
     supplier_id: UUID,
 ) -> PublicSupplierStorefrontResponse:
-    supplier = db.scalar(select(SupplierProfile).where(SupplierProfile.id == supplier_id))
+    supplier = db.scalar(
+        select(SupplierProfile)
+        .join(User, User.id == SupplierProfile.user_id)
+        .where(SupplierProfile.id == supplier_id, User.is_active.is_(True))
+    )
     if supplier is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1359,12 +1875,12 @@ def get_admin_catalog_overview(
         .join(InventoryRecord, InventoryRecord.product_id == Product.id)
     )
     if q and q.strip():
-        pattern = f"%{q.strip()}%"
+        pattern = f"%{escape_like_pattern(q.strip())}%"
         base_stmt = base_stmt.where(
             or_(
-                Product.name.ilike(pattern),
-                Product.sku.ilike(pattern),
-                SupplierProfile.company_name.ilike(pattern),
+                Product.name.ilike(pattern, escape="\\"),
+                Product.sku.ilike(pattern, escape="\\"),
+                SupplierProfile.company_name.ilike(pattern, escape="\\"),
             )
         )
     if category_id is not None:
@@ -1379,23 +1895,29 @@ def get_admin_catalog_overview(
             Product.is_admin_suspended.is_(False),
         )
     elif status_filter == "inactive":
-        base_stmt = base_stmt.where(Product.is_active.is_(False))
+        base_stmt = base_stmt.where(
+            Product.is_active.is_(False),
+            Product.is_admin_suspended.is_(False),
+        )
     elif status_filter == "suspended":
         base_stmt = base_stmt.where(Product.is_admin_suspended.is_(True))
 
     filtered_total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
     total_pages = max(1, math.ceil(filtered_total / page_size)) if filtered_total > 0 else 1
 
-    rows = list(
-        db.scalars(
-            base_stmt.options(*_product_eager_options())
-            .order_by(Product.created_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+    if filtered_total == 0 or page > total_pages:
+        rows = []
+    else:
+        rows = list(
+            db.scalars(
+                base_stmt.options(*_product_eager_options())
+                .order_by(Product.created_at.desc(), Product.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            .unique()
+            .all()
         )
-        .unique()
-        .all()
-    )
 
     return AdminCatalogOverviewResponse(
         metrics=AdminCatalogMetrics(

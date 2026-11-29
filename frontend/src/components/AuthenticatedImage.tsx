@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Package } from "lucide-react";
-import { API_BASE_URL, getStoredToken } from "../lib/api";
+import { fetchAuthenticatedBlob } from "../lib/api";
 
 interface AuthenticatedImageProps {
   apiPath: string;
@@ -9,8 +9,9 @@ interface AuthenticatedImageProps {
 }
 
 /**
- * Fetches a protected owner/admin product image endpoint using the JWT Bearer header
- * so previews work even when the listing is inactive, out-of-stock, or admin-suspended.
+ * Fetches a protected owner/admin product image endpoint through the shared security-aware
+ * binary API helper so previews work on inactive/suspended listings AND HTTP 401 invalidates
+ * expired/revoked sessions consistently without false logouts on 403/404/network errors.
  */
 export function AuthenticatedImage({
   apiPath,
@@ -22,17 +23,9 @@ export function AuthenticatedImage({
   useEffect(() => {
     let active = true;
     let createdUrl: string | null = null;
-    const token = getStoredToken();
-    const headers: Record<string, string> = {};
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
+    const controller = new AbortController();
 
-    fetch(`${API_BASE_URL}${apiPath}`, { headers })
-      .then((res) => {
-        if (!res.ok) throw new Error("Image unavailable");
-        return res.blob();
-      })
+    fetchAuthenticatedBlob(apiPath, controller.signal)
       .then((blob) => {
         if (!active) return;
         createdUrl = URL.createObjectURL(blob);
@@ -44,6 +37,7 @@ export function AuthenticatedImage({
 
     return () => {
       active = false;
+      controller.abort();
       if (createdUrl) {
         URL.revokeObjectURL(createdUrl);
       }

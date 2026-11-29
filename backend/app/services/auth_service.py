@@ -4,11 +4,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import (
+    DUMMY_PASSWORD_HASH,
     create_access_token,
     hash_password,
     password_needs_rehash,
@@ -161,7 +163,16 @@ def register_supplier(db: Session, payload: SupplierRegisterRequest) -> TokenRes
 
 def authenticate_user(db: Session, payload: LoginRequest) -> TokenResponse:
     user = db.scalar(select(User).where(User.email == payload.email))
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        # Run constant-work Argon2id verification against dummy hash to prevent timing enumeration
+        verify_password(payload.password, DUMMY_PASSWORD_HASH)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
@@ -187,14 +198,25 @@ def logout_user(db: Session, token_payload: dict[str, Any], user: User) -> None:
     jti = str(token_payload["jti"])
     exp_ts = int(token_payload["exp"])
     expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+    now_utc = datetime.now(timezone.utc)
 
-    existing = db.scalar(select(RevokedToken).where(RevokedToken.jti == jti))
-    if existing is None:
-        db.add(
-            RevokedToken(
-                jti=jti,
-                user_id=user.id,
-                expires_at=expires_at,
-            )
+    # Acquire exclusive transaction-scoped advisory lock on this token's jti so logout
+    # strictly serializes against upload pre-commit authorization checks (shared lock on same key).
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"auth_token:{jti}"},
+    )
+
+    # Atomic idempotent upsert prevents HTTP 500 IntegrityError on concurrent logouts
+    db.execute(
+        pg_insert(RevokedToken)
+        .values(
+            jti=jti,
+            user_id=user.id,
+            expires_at=expires_at,
         )
-        db.commit()
+        .on_conflict_do_nothing(index_elements=[RevokedToken.jti])
+    )
+    # Opportunistically purge already-expired revoked tokens so the table stays bounded
+    db.execute(delete(RevokedToken).where(RevokedToken.expires_at < now_utc))
+    db.commit()

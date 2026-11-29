@@ -42,6 +42,26 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # Enforce READ COMMITTED before DDL, locks, archive restoration, or backfills so
+    # transactions running under REPEATABLE READ / SERIALIZABLE cannot miss concurrently
+    # committed RFQ or quotation writes after acquiring table locks.
+    op.execute(
+        """
+        DO $stage3b_up_iso$
+        DECLARE
+            iso TEXT;
+        BEGIN
+            iso := lower(trim(current_setting('transaction_isolation')));
+            IF iso <> 'read committed' THEN
+                RAISE EXCEPTION
+                    'Migration 0008_stage3b_multi_supplier upgrade requires READ COMMITTED transaction isolation (current: %).',
+                    iso;
+            END IF;
+        END
+        $stage3b_up_iso$;
+        """
+    )
+
     op.create_table(
         "rfq_invited_suppliers",
         sa.Column("id", postgresql.UUID(as_uuid=True), nullable=False),
@@ -77,6 +97,10 @@ def upgrade() -> None:
         unique=True,
     )
 
+    # Lock parent and child workflow tables in deterministic hierarchy order before reading
+    # archive / rfqs / quotations so concurrent writers serialize cleanly until upgrade commits.
+    op.execute("LOCK TABLE rfqs, quotations, rfq_invited_suppliers IN ACCESS EXCLUSIVE MODE;")
+
     # 1) Restore archived invitations FIRST from the exact schema owning `rfq_invited_suppliers`
     #    so original UUIDs and timestamps are preserved verbatim across 0008 -> 0007 -> 0008
     #    in both public and non-public schemas, then drop the temporary archive table.
@@ -96,6 +120,8 @@ def upgrade() -> None:
 
             archive_reg := to_regclass(format('%I.%I', target_schema, archive_table));
             IF archive_reg IS NOT NULL THEN
+                EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', target_schema, archive_table);
+
                 EXECUTE format(
                     'INSERT INTO %I.rfq_invited_suppliers (id, rfq_id, supplier_id, created_at, updated_at) '
                     'SELECT a.id, a.rfq_id, a.supplier_id, a.created_at, a.updated_at '
@@ -164,6 +190,30 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Enforce READ COMMITTED BEFORE taking locks or reading snapshots so transactions
+    # under REPEATABLE READ / SERIALIZABLE cannot miss concurrently committed invitations.
+    op.execute(
+        """
+        DO $stage3b_down_iso$
+        DECLARE
+            iso TEXT;
+        BEGIN
+            iso := lower(trim(current_setting('transaction_isolation')));
+            IF iso <> 'read committed' THEN
+                RAISE EXCEPTION
+                    'Migration 0008_stage3b_multi_supplier downgrade requires READ COMMITTED transaction isolation (current: %).',
+                    iso;
+            END IF;
+        END
+        $stage3b_down_iso$;
+        """
+    )
+
+    # Acquire write-blocking locks in deterministic hierarchy order (rfqs -> rfq_invited_suppliers -> quotations)
+    # BEFORE validating quotations or snapshotting rfq_invited_suppliers into the archive table, and hold
+    # them continuously through DROP TABLE rfq_invited_suppliers (resolves GitHub Issue #3).
+    op.execute("LOCK TABLE rfqs, rfq_invited_suppliers, quotations IN ACCESS EXCLUSIVE MODE;")
+
     # Pure SQL integrity guard (executable in both online and offline --sql migrations):
     # abort loudly if multiple ACCEPTED agreements exist for any RFQ.
     op.execute(

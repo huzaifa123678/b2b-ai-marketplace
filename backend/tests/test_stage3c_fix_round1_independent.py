@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import make_url, text
 from sqlalchemy.orm import Session
 
-from tests.conftest import TEST_DB_URL
+from tests.conftest import ALEMBIC_HEAD, TEST_DB_URL
 from tests.test_stage3a_rfq import _create_admin, _register_buyer, _register_supplier
 from tests.test_stage3b_fix_round1_independent import migration_config  # noqa: F401
 from tests.test_stage3b_quotations import _create_open_rfq
@@ -133,7 +133,7 @@ def test_downgrade_preserves_an_external_order_committed_while_waiting_for_lock(
     assert client.post(f"/api/v1/buyer/quotations/{quote}/accept", headers=buyer).status_code == 200
     db_session.rollback()
     dsn = make_url(TEST_DB_URL).set(drivername="postgresql").render_as_string(hide_password=False)
-    head = "0009_stage3c_orders"
+    head = ALEMBIC_HEAD
     parent = "0008_stage3b_multi_supplier"
     output = StringIO()
     migration_config.output_buffer = output
